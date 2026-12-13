@@ -1,5 +1,6 @@
 package com.moviebox.gui
 
+import android.animation.ValueAnimator
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
@@ -9,10 +10,12 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
@@ -37,7 +40,6 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -157,13 +159,78 @@ class PlayerActivity : AppCompatActivity() {
   private lateinit var settingsSheet: ScrollView
   private lateinit var errorBox: LinearLayout
   private lateinit var errorText: TextView
-  // Small centred buffering spinner, owned by us: the Media3
-  // built-in one was never set explicitly, so whether it showed
-  // depended on a library default — and users saw nothing at all
-  // while the player buffered. This one is driven directly from
-  // onPlaybackStateChanged, so it always shows on start / rebuffer
-  // stalls / quality switches and hides on first frame.
-  private lateinit var bufferingIndicator: ProgressBar
+  // Buffering indicator, owned by us: the Media3 built-in one was
+  // never set explicitly, so whether it showed depended on a library
+  // default — and users saw nothing at all while the player buffered.
+  // This draws the user's own pill loader natively (Canvas only, no
+  // WebView): the same animation as the `.loader` CSS in
+  // src/index.css — a 65x30 pill with a 3px white inset ring whose
+  // ring slides left pill -> full width -> right pill -> back
+  // (`l3`, 0.75s per direction, infinite alternate). It is driven
+  // directly from onPlaybackStateChanged, so it always shows on start
+  // / rebuffer stalls / quality switches and hides on first frame.
+  private lateinit var bufferingIndicator: PillLoaderView
+
+  // The pill loader, drawn with Canvas: a white rounded-rect ring
+  // (3dp stroke, inset so it sits inside the ring rect exactly like
+  // the CSS `box-shadow: 0 0 0 3px inset #fff`) on a 65x30dp canvas.
+  // The animator reproduces the CSS keyframes with the same math:
+  // phase 0 = 30dp ring at the left, 0.5 = full 65dp width,
+  // 1 = 30dp ring at the right, then it reverses (ping-pong).
+  // The animator runs only while the view is VISIBLE — it starts in
+  // setVisibility and stops on hide / detach / activity destroy, so
+  // nothing animates (or leaks) while hidden.
+  private inner class PillLoaderView(context: Context) : View(context) {
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      color = Color.WHITE
+      style = Paint.Style.STROKE
+      strokeWidth = 3f * resources.displayMetrics.density
+    }
+    private val ringRect = RectF()
+    private var phase = 0f
+    private val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+      duration = 750
+      repeatCount = ValueAnimator.INFINITE
+      repeatMode = ValueAnimator.REVERSE
+      addUpdateListener {
+        phase = it.animatedValue as Float
+        invalidate()
+      }
+    }
+
+    fun startAnimation() {
+      if (!animator.isStarted) animator.start()
+    }
+
+    fun stopAnimation() {
+      if (animator.isStarted) animator.cancel()
+    }
+
+    override fun setVisibility(visibility: Int) {
+      super.setVisibility(visibility)
+      if (visibility == View.VISIBLE) startAnimation() else stopAnimation()
+    }
+
+    override fun onDetachedFromWindow() {
+      stopAnimation()
+      super.onDetachedFromWindow()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+      super.onDraw(canvas)
+      val density = resources.displayMetrics.density
+      val halfStroke = ringPaint.strokeWidth / 2f
+      // Same math as the CSS insets (in dp): left edge
+      // 35 * max(0, 2p-1), right edge 65 - 35 * max(0, 1-2p).
+      val left = 35f * maxOf(0f, 2f * phase - 1f) * density + halfStroke
+      val right = (65f - 35f * maxOf(0f, 1f - 2f * phase)) * density - halfStroke
+      val top = halfStroke
+      val bottom = height.toFloat() - halfStroke
+      ringRect.set(left, top, right, bottom)
+      val radius = (bottom - top) / 2f
+      canvas.drawRoundRect(ringRect, radius, radius, ringPaint)
+    }
+  }
 
   // MX Player-style vertical gesture HUD + double-tap seek HUD
   private lateinit var gestureHud: LinearLayout
@@ -434,15 +501,13 @@ class PlayerActivity : AppCompatActivity() {
     }
     root.addView(playerView)
 
-    // Own the buffering spinner: never rely on Media3's built-in one
-    // (its default was never set, so it silently never showed).
-    // SHOW_BUFFERING_NEVER avoids two spinners stacked in the centre.
+    // Own the buffering indicator: never rely on Media3's built-in
+    // one (its default was never set, so it silently never showed).
+    // SHOW_BUFFERING_NEVER avoids two indicators stacked in the centre.
     playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-    bufferingIndicator = ProgressBar(this).apply {
-      isIndeterminate = true
-      indeterminateTintList = ColorStateList.valueOf(Color.WHITE)
+    bufferingIndicator = PillLoaderView(this).apply {
       visibility = View.VISIBLE // player prepares right after onCreate
-      layoutParams = FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER)
+      layoutParams = FrameLayout.LayoutParams(dp(65), dp(30), Gravity.CENTER)
     }
     root.addView(bufferingIndicator)
 
@@ -1995,7 +2060,7 @@ class PlayerActivity : AppCompatActivity() {
   private fun initializePlayer(useProxyFallback: Boolean = false) {
     releasePlayer()
     errorBox.visibility = View.GONE
-    // New media / quality switch / proxy retry: show the spinner
+    // New media / quality switch / proxy retry: show the pill loader
     // until the first frame lands (STATE_READY hides it). If the URL
     // is missing, showError below hides it again — never stuck.
     bufferingIndicator.visibility = View.VISIBLE
@@ -2185,7 +2250,7 @@ class PlayerActivity : AppCompatActivity() {
           }
         } else if (playbackState == Player.STATE_BUFFERING) {
           // Start, rebuffer stall, or quality/source switch: the
-          // spinner is the only thing on screen until frames flow.
+          // pill loader is the only thing on screen until frames flow.
           bufferingIndicator.visibility = View.VISIBLE
           ended = false
           cancelNextCountdown()
@@ -2391,6 +2456,7 @@ class PlayerActivity : AppCompatActivity() {
     closed = true
     autoNextPending = false
     uiHandler.removeCallbacksAndMessages(null)
+    if (::bufferingIndicator.isInitialized) bufferingIndicator.stopAnimation()
     if (pipReceiverRegistered) {
       try {
         unregisterReceiver(pipReceiver)
