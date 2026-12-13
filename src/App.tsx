@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { listen } from '@tauri-apps/api/event'
 import {
@@ -30,6 +30,7 @@ import {
   addTvPlaylist,
   AppUpdateInfo,
   AppUpdateProgress,
+  BuiltinPlayPayload,
   CatalogItem,
   checkAppUpdate,
   checkPreviewBuild,
@@ -111,6 +112,10 @@ import { getMaxRefreshRate, setRefreshRate, type RefreshRateMode } from './api/r
 import { MOCK_MEDIA } from './data/mockMedia'
 import { PosterArt } from './components/PosterArt'
 import { LiquidGlass } from './components/LiquidGlass'
+
+const BuiltinVideoPlayer = lazy(() =>
+  import('./components/BuiltinVideoPlayer').then((m) => ({ default: m.BuiltinVideoPlayer })),
+)
 import { AppUpdateCard, UpdateNotificationPopup, isNewerVersion } from './components/AppUpdate'
 import {
   ProminentBackButton,
@@ -374,6 +379,69 @@ function historyWatchedLabel(item: UiHistoryItem): string | null {
     month: 'short',
     year: d.getFullYear() === today.getFullYear() ? undefined : 'numeric',
   })
+}
+
+// Downloads page: raw file stems carry pack numbers, quality/codec
+// tags and bracketed audio ("18. Black Panther (2018) 1080p BluRay
+// [Hindi-English]") — show the clean title with its year, and pull
+// the audio out for the second line instead of printing the junk.
+function cleanDownloadTitle(raw: string): {
+  title: string
+  year: string | null
+  audio: string | null
+} {
+  let s = raw.replace(/_/g, ' ')
+  // Leading pack number ("18. Black Panther", "18 - Black Panther").
+  // The separator must be punctuation, so a real title like "1917"
+  // (digits followed by a bare space) is never stripped.
+  s = s.replace(/^\s*\d{1,3}[.)-]+/, '')
+  const yearMatch = s.match(/\b((?:19|20)\d{2})\b/)
+  const year = yearMatch ? yearMatch[1] : null
+  // Audio lives in brackets: [Hindi-English], [Hindi DD 5.1].
+  let audio: string | null = null
+  const audioWords =
+    /\b(hindi|english|tamil|telugu|malayalam|kannada|punjabi|dual audio|multi audio|hindi-english|eng-hindi)\b/i
+  for (const m of s.matchAll(/\[([^\]]+)\]|\(([^)]+)\)/g)) {
+    const inner = (m[1] ?? m[2] ?? '').trim()
+    if (inner && audioWords.test(inner)) {
+      audio = inner
+        .replace(/\s*(DD|DTS|AAC|5\.1|2\.0)\s*/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+      break
+    }
+  }
+  // Strip bracketed groups (except a bare year), then quality/codec
+  // tags, then tidy up. The year comes out of the title itself — the
+  // page shows it as "Title (2018)".
+  s = s.replace(/\[[^\]]*\]/g, ' ')
+  s = s.replace(/\((?!(?:19|20)\d{2}\b)[^)]*\)/g, ' ')
+  s = s.replace(
+    /\b(2160p|1080p|720p|480p|360p|4k|8k|bluray|blu-ray|brrip|web-dl|webdl|webrip|hdrip|hdcam|dvdrip|hdr|dolby|vision|x264|x265|h\.264|h\.265|hevc|avc|aac|ac3|dts|truehd|dd\+?\s?5\.1|5\.1|2\.0|esub|subbed|dubbed|uncut|proper|repack|multi|dual audio|hindi|english|tamil|telugu)\b/gi,
+    ' ',
+  )
+  if (year) {
+    s = s.replace(new RegExp(`\\(${year}\\)`), '').replace(new RegExp(`\\b${year}\\b`), '')
+  }
+  s = s.replace(/\s{2,}/g, ' ').replace(/\s*[-–—]\s*$/, '').trim()
+  return { title: s || raw, year, audio }
+}
+
+// Poster for a download when it carries one; otherwise a quiet
+// neutral tile — never a coloured initial tile.
+function DownloadTile({ coverUrl, title }: { coverUrl?: string | null; title: string }) {
+  if (coverUrl) {
+    return (
+      <div className="w-11 h-14 rounded-[12px] overflow-hidden poster-specular-frame shrink-0">
+        <PosterArt title={title} posterUrl={coverUrl} showOverlayText={false} />
+      </div>
+    )
+  }
+  return (
+    <div className="w-11 h-14 rounded-[12px] shrink-0 bg-white/[0.05] border border-white/[0.06] flex items-center justify-center">
+      <Film className="w-4 h-4 text-[#8A8F98]" />
+    </div>
+  )
 }
 
 function HistoryCard({
@@ -1118,6 +1186,8 @@ const DEFAULT_PLAYER_PREFS: PlayerPrefs = {
   volume: 1.0,
   speed: 1.0,
   auto_next: true,
+  volume_boost_pct: 100,
+  builtin_player_custom: '',
 }
 
 export default function App() {
@@ -1371,10 +1441,9 @@ export default function App() {
   const [downloads, setDownloads] = useState<UiDownloadItem[]>([])
   const [localLibrary, setLocalLibrary] = useState<LocalMediaFile[]>([])
   const [libFilter, setLibFilter] = useState<'all' | 'Movie' | 'Series'>('all')
-  const [player, setPlayer] = useState(isAndroid ? 'builtin' : 'mpv')
-  const [detectedPlayers, setDetectedPlayers] = useState<string[]>(
-    isAndroid ? ['builtin'] : ['mpv']
-  )
+  const [player, setPlayer] = useState('builtin')
+  const [detectedPlayers, setDetectedPlayers] = useState<string[]>(['builtin'])
+  const [builtinSession, setBuiltinSession] = useState<BuiltinPlayPayload | null>(null)
   const [downloadDir, setDownloadDir] = useState('~/Downloads/MovieBox-TUI')
   const [toast, setToast] = useState<string | null>(null)
 
@@ -1808,14 +1877,10 @@ export default function App() {
     }
     getSettings()
       .then((s) => {
-        const allowed = isAndroid ? ['builtin'] : ['mpv', 'vlc']
+        const allowed = isAndroid ? ['builtin'] : ['builtin', 'mpv', 'vlc']
         const filtered = (s.detected_players ?? []).filter((p) => allowed.includes(p))
-        const available = filtered.length > 0 ? filtered : isAndroid ? ['builtin'] : []
-        const fallback = isAndroid
-          ? 'builtin'
-          : available.includes('mpv')
-            ? 'mpv'
-            : available[0] ?? 'mpv'
+        const available = filtered.length > 0 ? filtered : ['builtin']
+        const fallback = 'builtin'
         setPlayer(allowed.includes(s.default_player) ? s.default_player : fallback)
         setDetectedPlayers(available)
         setDownloadDir(s.download_dir)
@@ -1974,6 +2039,33 @@ export default function App() {
       showToast(String(e))
     }
   }
+
+  // Desktop built-in WebView player launch events from play_media.
+  useEffect(() => {
+    if (!inTauri || isAndroid) return
+    let unlisten: (() => void) | undefined
+    listen<BuiltinPlayPayload>('playora://builtin-play', (event) => {
+      setBuiltinSession(event.payload)
+    })
+      .then((fn) => {
+        unlisten = fn
+      })
+      .catch(() => {})
+    return () => {
+      unlisten?.()
+    }
+  }, [inTauri, isAndroid])
+
+  // Poll torrent stream progress while the desktop built-in player plays a torrent.
+  useEffect(() => {
+    if (isAndroid || !builtinSession || !torrentActive) return
+    const timer = window.setInterval(() => {
+      getTorrentStreamStatus()
+        .then(setTorrentStatus)
+        .catch(() => {})
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [isAndroid, builtinSession, torrentActive])
 
   // Active player bridge: poll the backend every 2s while Android built-in
   // or Desktop MPV/VLC is running. On Android, saves progress every 10s;
@@ -2198,6 +2290,7 @@ export default function App() {
       // and a fresh title gets a fresh embedding attempt.
       teardownVideoEmbed(true)
       embedDisabledRef.current = false
+      setBuiltinSession((prev) => (prev && !prev.is_live && prev.subject_id !== '' ? null : prev))
       if (torrentActiveRef.current) void stopTorrentIfActive()
     }
   }, [selectedCatalog])
@@ -3227,7 +3320,7 @@ export default function App() {
       }
       if (detailSeq !== detailSeqRef.current) return
       showToast(msg)
-      if ((isAndroid && player === 'builtin') || !isAndroid) {
+      if ((isAndroid && player === 'builtin') || (!isAndroid && player !== 'builtin')) {
         const hit = historyItems.find(
           (h) =>
             h.provider === prov &&
@@ -3440,7 +3533,7 @@ export default function App() {
       }
       if (detailSeq !== detailSeqRef.current || streamSeq !== streamSeqRef.current) return
       showToast(msg)
-      if ((isAndroid && player === 'builtin') || !isAndroid) {
+      if ((isAndroid && player === 'builtin') || (!isAndroid && player !== 'builtin')) {
         androidTrackRef.current = {
           provider: (res.served_by ?? item.id.provider) as ProviderKind,
           subjectId: res.served_id ?? item.id.value,
@@ -3495,6 +3588,9 @@ export default function App() {
     }
     // Torrent sources download in-app now (same engine as streaming)
     // — no refusal, progress shows in Downloads like any other file.
+    // Retries and re-taps reuse the one entry for this file
+    // (start_download is idempotent per destination), so the cascade
+    // below can never pile up phantom entries.
     const start = async () => {
       try {
         const isSeries = details.media_type === 'series' || details.seasons.length > 0
@@ -3505,8 +3601,13 @@ export default function App() {
           season: selectedSeason,
           episode: selectedEpisode,
           release: rel,
+          cover_url: details.poster_url ?? null,
         })
-        showToast(`Download started: ${item.title}`)
+        if (item.status === 'Completed') {
+          showToast('Already downloaded — find it in Downloads')
+        } else {
+          showToast(`Download started: ${item.title}`)
+        }
         // After the started toast so the quiet mobile-data note is
         // the one that stays visible (first attempt only).
         if (recovery.sameTries === 0 && recovery.triedUrls.length === 0) {
@@ -4487,7 +4588,7 @@ export default function App() {
   return (
     <div
       style={visualViewportHeight ? { height: `${visualViewportHeight}px` } : undefined}
-      className="h-[100dvh] w-screen flex flex-col linear-canvas text-[#F7F8F8] overflow-hidden select-none relative"
+      className="h-[100dvh] w-full flex flex-col linear-canvas text-[#F7F8F8] overflow-hidden select-none relative"
     >
       {/* Drifting Subtle Ambient Light Orbs — gradients only, NO filter
           blur: the radial gradients already fade to transparent, so the
@@ -4521,7 +4622,11 @@ export default function App() {
           a filled pill, other tabs icon-only) + red resume-play button that
           replaces the old round + button and resumes the last video watched. */}
       <header
-        className={`fixed bottom-3 inset-x-3 sm:static sm:pt-5 sm:px-6 items-center justify-center shrink-0 z-30 pointer-events-none pb-[env(safe-area-inset-bottom)] sm:pb-0 ${
+        className={`${
+          isAndroid
+            ? 'fixed bottom-3 inset-x-3 sm:static sm:pt-5 sm:px-6 pb-[env(safe-area-inset-bottom)] sm:pb-0'
+            : 'static pt-4 px-4 sm:pt-5 sm:px-6'
+        } items-center justify-center shrink-0 z-30 pointer-events-none ${
           keyboardOpen ? 'hidden sm:flex' : 'flex'
         }`}
       >
@@ -6337,7 +6442,7 @@ export default function App() {
             <motion.div
               key="downloads"
               {...PAGE_TRANSITION}
-              className="max-w-5xl mx-auto pt-8 space-y-8"
+              className="max-w-5xl mx-auto pt-8 pb-24 sm:pb-10 space-y-8"
             >
               {/* Active Queue */}
               {downloads.length > 0 && (
@@ -6354,12 +6459,32 @@ export default function App() {
                         const isPausedOrFailed =
                           dl.status === 'Paused' || dl.status.startsWith('Failed')
                         const isCompleted = dl.status === 'Completed'
+                        const clean = cleanDownloadTitle(dl.title)
+                        const subtitleParts = dl.subtitle.split('·').map((p) => p.trim())
+                        const quality = subtitleParts[0] || ''
+                        const provider = subtitleParts[1] || ''
+                        const detailLine = [
+                          quality,
+                          dl.total ? formatBytes(dl.total) : null,
+                          clean.audio ?? provider,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')
                         return (
-                          <div key={dl.id} className="p-4 flex items-center justify-between gap-4">
+                          <div key={dl.id} className="p-4 flex items-center gap-4">
+                            <DownloadTile coverUrl={dl.cover_url} title={clean.title} />
                             <div className="min-w-0 flex-1">
-                              <p className="text-sm font-medium text-white truncate">{dl.title}</p>
-                              <p className="font-mono text-[11px] text-[#8A8F98] mt-0.5 truncate">
-                                {dl.subtitle} · {formatBytes(dl.downloaded)}
+                              <p className="text-sm font-medium text-white leading-snug">
+                                {clean.title}
+                                {clean.year ? ` (${clean.year})` : ''}
+                              </p>
+                              {detailLine && (
+                                <p className="font-mono text-[11px] text-[#8A8F98] mt-0.5">
+                                  {detailLine}
+                                </p>
+                              )}
+                              <p className="font-mono text-[11px] text-[#8A8F98] mt-0.5">
+                                {formatBytes(dl.downloaded)}
                                 {dl.total ? ` / ${formatBytes(dl.total)}` : ''} ·{' '}
                                 {dl.bytes_per_second > 0
                                   ? `${formatBytes(dl.bytes_per_second)}/s`
@@ -6370,7 +6495,7 @@ export default function App() {
                             <div className="w-36 shrink-0">
                               <div className="flex justify-between font-mono text-[10px] text-[#8A8F98] mb-1">
                                 <span>{Math.max(0, Math.min(100, dl.percent)).toFixed(0)}%</span>
-                                <span className="truncate ml-2">{dl.status}</span>
+                                <span className="ml-2 text-right">{dl.status}</span>
                               </div>
                               <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
                                 <div
@@ -6418,7 +6543,7 @@ export default function App() {
                                       provider: 'moviebox',
                                       subject_id: '',
                                       title: dl.title,
-                                      cover_url: null,
+                                      cover_url: dl.cover_url ?? null,
                                       media_type: 'movie',
                                       year: null,
                                       season: 0,
@@ -6442,7 +6567,7 @@ export default function App() {
                                 onClick={() =>
                                   setConfirmAction({
                                     title: 'Delete this download?',
-                                    body: `“${dl.title}” and its file will be deleted from this device.`,
+                                    body: `“${clean.title}${clean.year ? ` (${clean.year})` : ''}” and its file will be deleted from this device.`,
                                     confirmLabel: 'Delete',
                                     onConfirm: () =>
                                       deleteDownload(dl.id, true)
@@ -6514,9 +6639,7 @@ export default function App() {
                           refract
                         >
                           <div className="flex items-start gap-3.5">
-                            <div className="w-11 h-14 rounded-[12px] overflow-hidden poster-specular-frame shrink-0">
-                              <PosterArt title={file.group || file.title} showOverlayText={false} />
-                            </div>
+                            <DownloadTile title={file.group || file.title} />
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1.5 mb-1">
                                 <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-white/[0.07] text-[#8A8F98] inline-flex items-center gap-1">
@@ -6531,8 +6654,11 @@ export default function App() {
                                   {formatBytes(file.size_bytes)}
                                 </span>
                               </div>
-                              <p className="text-xs font-medium text-white line-clamp-2 leading-snug">
-                                {file.title}
+                              <p className="text-xs font-medium text-white leading-snug">
+                                {(() => {
+                                  const clean = cleanDownloadTitle(file.title)
+                                  return `${clean.title}${clean.year ? ` (${clean.year})` : ''}`
+                                })()}
                               </p>
                             </div>
                           </div>
@@ -6671,7 +6797,7 @@ export default function App() {
                   </SettingsSection>
 
                   <SettingsSection title="Storage & Updates">
-                    <SettingsRow label="Download location" value={isAndroid ? 'Download/MovieBox' : downloadDir} />
+                    <SettingsRow label="Download location" value={isAndroid ? 'Download/Playora' : downloadDir} />
                     <SettingsRow
                       label="Storage used"
                       value={storageInfo ? formatBytes(storageInfo.bytes) : '…'}
@@ -6735,7 +6861,7 @@ export default function App() {
                       {/* Everything player-related in ONE place — no
                           hunting across Settings / Advanced / the player. */}
                       <SettingsSection title="Player">
-                        {(isAndroid ? (['builtin'] as const) : (['mpv', 'vlc'] as const)).map(
+                        {(isAndroid ? (['builtin'] as const) : (['builtin', 'mpv', 'vlc'] as const)).map(
                           (p) => (
                             <SettingsOptionRow
                               key={p}
@@ -6743,9 +6869,11 @@ export default function App() {
                               hint={
                                 isAndroid
                                   ? 'Built-in Android Media3 player'
-                                  : p === 'mpv'
-                                    ? 'Built-in player — bundled with Playora, plays inside the app'
-                                    : 'External desktop player'
+                                  : p === 'builtin'
+                                    ? 'Built-in player — plays inside Playora with customisable controls'
+                                    : p === 'mpv'
+                                    ? 'MPV player — in-window on X11, separate window otherwise'
+                                    : 'External VLC player'
                               }
                               selected={player === p}
                               onSelect={() => persistSettings(p, provider, downloadDir)}
@@ -7050,7 +7178,7 @@ export default function App() {
                               : 'Unknown'
                           }
                         />
-                        <SettingsRow label="Download location" value={isAndroid ? 'Download/MovieBox' : downloadDir} />
+                        <SettingsRow label="Download location" value={isAndroid ? 'Download/Playora' : downloadDir} />
                         <SettingsRow
                           label="Clear cache"
                           value="Not available yet"
@@ -8334,6 +8462,72 @@ export default function App() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Full-window Built-in WebView video player (Desktop) */}
+      {!isAndroid && builtinSession && (
+        <Suspense fallback={null}>
+          <BuiltinVideoPlayer
+            session={builtinSession}
+            playerPrefs={playerPrefs}
+            hasMpvFallback={detectedPlayers.includes('mpv')}
+            onClose={() => {
+              setBuiltinSession(null)
+              void stopTorrentIfActive()
+            }}
+            onNextEpisode={
+              builtinSession.next_season &&
+              builtinSession.next_episode &&
+              selectedCatalog &&
+              !builtinSession.is_live
+                ? () => void handlePlayNextEpisode()
+                : undefined
+            }
+            onPrevEpisode={
+              builtinSession.prev_season &&
+              builtinSession.prev_episode &&
+              selectedCatalog &&
+              !builtinSession.is_live
+                ? () => void handlePlayPrevEpisode()
+                : undefined
+            }
+            onFallbackMpv={() => {
+              const s = builtinSession
+              setBuiltinSession(null)
+              const useRelease = Boolean(selectedCatalog && !s.is_live && selectedRelease)
+              // Same in-window prepare handlePlay does for mpv, so the
+              // fallback embeds instead of opening a separate window.
+              void prepareEmbedForPlayback()
+                .catch(() => {})
+                .then(() =>
+                  playMedia({
+                    player: 'mpv',
+                    provider: s.provider,
+                    subject_id: s.subject_id,
+                    title: s.title,
+                    cover_url: s.cover_url,
+                    media_type: s.media_type,
+                    year: s.year,
+                    season: s.season,
+                    episode: s.episode,
+                    release: useRelease ? selectedRelease : null,
+                    direct_url: useRelease ? null : s.stream_url,
+                    subtitle_url: useRelease ? (selectedSubtitle?.url ?? null) : null,
+                    resume_seconds: s.resume_seconds || null,
+                  }),
+                )
+                .then((msg) => {
+                  showToast(msg)
+                  if (selectedCatalog && !s.is_live) setPlayerPolling(true)
+                })
+                .catch((err) => showToast(String(err)))
+            }}
+            onUpdatePrefs={updatePlayerPrefs}
+            onProgressSaved={() => {
+              getHistory().then(setHistoryItems).catch(() => {})
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }
