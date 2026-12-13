@@ -14,6 +14,17 @@ on:
         type: boolean
         default: false
   workflow_dispatch:
+    inputs:
+      tag_name:
+        description: Release tag name
+        required: false
+        type: string
+        default: 'v__VERSION__'
+      upload_as_artifact:
+        description: Upload bundles as workflow artifacts instead of publishing immediately
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
