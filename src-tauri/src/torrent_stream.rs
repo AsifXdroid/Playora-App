@@ -105,6 +105,17 @@ const READ_CHUNK: usize = 64 * 1024;
 
 const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "m2ts"];
 
+/// Plain-words reason when a finished file cannot be saved: a full
+/// disk says so outright, anything else stays generic (the technical
+/// detail goes in the log, not the user's face).
+pub(crate) fn save_failed_message(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::StorageFull || e.raw_os_error() == Some(28) {
+        "Couldn't save — your storage may be full".to_string()
+    } else {
+        "Couldn't save the finished file".to_string()
+    }
+}
+
 /// Torrent currently starting (metadata/peers resolving), before its
 /// session is stored in AppState, so status/stop see it during the
 /// peer-finding wait instead of reporting idle.
@@ -1089,10 +1100,27 @@ where
     let final_dest = dest.with_extension(ext);
     if src != final_dest {
         if std::fs::rename(&src, &final_dest).is_err() {
-            std::fs::copy(&src, &final_dest)
-                .map_err(|e| format!("Could not save the downloaded file: {e}"))?;
+            if let Err(e) = std::fs::copy(&src, &final_dest) {
+                // The finished file may already be at the destination
+                // (a previous attempt copied it, then failed later) —
+                // that is a success, never a failure. Only a genuinely
+                // missing/short destination is an error, and it says so
+                // in plain words. The work folder is left in place so
+                // Retry resumes from the pieces, not from scratch.
+                let landed = std::fs::metadata(&final_dest).map(|m| m.len()).unwrap_or(0);
+                if landed < file_len {
+                    return Err(save_failed_message(&e));
+                }
+            }
             let _ = std::fs::remove_file(&src);
         }
+    }
+    // The download reached 100% — verify the finished file really
+    // landed before reporting success, so a failed move can never
+    // flip a complete download to Failed.
+    let landed = std::fs::metadata(&final_dest).map(|m| m.len()).unwrap_or(0);
+    if landed < file_len {
+        return Err("Couldn't save the finished file".to_string());
     }
     if let Some((_, sub_name, _)) = &subtitle {
         let sub_src = work_dir.join(sub_name);
