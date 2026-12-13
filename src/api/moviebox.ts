@@ -157,6 +157,7 @@ export interface UiDownloadItem {
   bytes_per_second: number
   status: string
   path: string
+  cover_url: string | null
 }
 
 export interface LocalMediaFile {
@@ -349,6 +350,11 @@ export interface PlayerPrefs {
   volume: number
   speed: number
   auto_next: boolean
+  /** Desktop built-in player volume boost, 100 = off, up to 200. */
+  volume_boost_pct: number
+  /** Desktop built-in player customisation (accent, surface, seek step,
+   * filters, caption style…) as JSON. Empty string = defaults. */
+  builtin_player_custom: string
 }
 
 export async function getPlayerPrefs(): Promise<PlayerPrefs> {
@@ -468,6 +474,7 @@ export async function startDownload(req: {
   season: number
   episode: number
   release: Release
+  cover_url?: string | null
 }): Promise<UiDownloadItem> {
   return invoke<UiDownloadItem>('start_download', { req })
 }
@@ -791,4 +798,44 @@ export async function desktopPlayerControl(
   value?: number,
 ): Promise<void> {
   return invoke<void>('desktop_player_control', { action, value: value ?? null })
+}
+
+// --- Built-in WebView video player (Desktop: HTML5 + hls.js + dashjs + ffmpeg) ---
+
+export interface BuiltinQualityOption {
+  label: string
+  streamUrl: string
+  remuxUrl: string | null
+  probeUrl: string | null
+  subTrackBase: string | null
+  streamKind: 'hls' | 'dash' | 'video' | 'remux'
+  isPreview?: boolean
+}
+
+export interface BuiltinPlayPayload {
+  session_id: number
+  provider: string
+  subject_id: string
+  title: string
+  display_title: string
+  cover_url: string | null
+  media_type: string
+  year: string | null
+  season: number
+  episode: number
+  stream_url: string
+  remux_url: string | null
+  probe_url: string | null
+  sub_track_base: string | null
+  subtitle_url: string | null
+  stream_kind: 'hls' | 'dash' | 'video' | 'remux'
+  is_local: boolean
+  is_live: boolean
+  resume_seconds: number
+  next_season: number | null
+  next_episode: number | null
+  prev_season: number | null
+  prev_episode: number | null
+  auto_next: boolean
+  quality_options: BuiltinQualityOption[]
 }
