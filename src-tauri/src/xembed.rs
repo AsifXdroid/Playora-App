@@ -33,6 +33,7 @@ use std::os::raw::c_ulong;
 use std::sync::Mutex;
 
 use serde::Deserialize;
+use tauri::Manager;
 
 /// Viewport rectangle in physical pixels, as measured by the frontend
 /// (`getBoundingClientRect() * devicePixelRatio`). `inner_*` is the
