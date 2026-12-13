@@ -373,6 +373,21 @@ fn ffmpeg_binary(name: &str) -> String {
     name.to_string()
 }
 
+/// Candidate ffmpeg/ffprobe binaries to try, in order: the bundled
+/// one first (MOVIEBOX_FFMPEG_PATH / MOVIEBOX_FFPROBE_PATH), then the
+/// plain name so the system copy on PATH is tried. A bundled Ubuntu
+/// binary that cannot run on this distro (wrong libs) spawns but
+/// never produces output — without the system fallback the player
+/// would hang on it forever.
+fn ffmpeg_candidates(name: &str) -> Vec<String> {
+    let first = ffmpeg_binary(name);
+    if first == name {
+        vec![first]
+    } else {
+        vec![first, name.to_string()]
+    }
+}
+
 /// Library path a bundled ffmpeg/ffprobe needs on Linux: the desktop
 /// bundle stages ffmpeg next to mpv (`<resource_dir>/mpv/ffmpeg`) and
 /// its shared libs in the sibling `lib/` dir (same staging as mpv).
@@ -727,49 +742,70 @@ async fn handle_connection(
             return Ok(());
         };
 
-        let ffprobe_bin = ffmpeg_binary("ffprobe");
-        let mut cmd = Command::new(&ffprobe_bin);
-        with_ffmpeg_env(&mut cmd, &ffprobe_bin);
-        cmd.args(["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams"]);
-        if !is_local_path(&entry.url) {
-            if let Some(hdrs) = format_ffmpeg_headers(&entry.headers) {
-                cmd.arg("-headers").arg(hdrs);
+        // Try the bundled ffprobe first, then the system one on PATH:
+        // a bundled binary that cannot run on this distro fails (or
+        // hangs until the 12 s cap) while the system copy works fine.
+        let mut resp_json = ProbeResponse {
+            ffmpeg_available: false,
+            duration_seconds: 0.0,
+            video_codec: None,
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+        };
+        for ffprobe_bin in ffmpeg_candidates("ffprobe") {
+            let mut cmd = Command::new(&ffprobe_bin);
+            with_ffmpeg_env(&mut cmd, &ffprobe_bin);
+            cmd.args(["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams"]);
+            if !is_local_path(&entry.url) {
+                if let Some(hdrs) = format_ffmpeg_headers(&entry.headers) {
+                    cmd.arg("-headers").arg(hdrs);
+                }
+            }
+            cmd.arg(&entry.url);
+            cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                cmd.output(),
+            )
+            .await
+            {
+                Ok(Ok(out)) if out.status.success() => {
+                    let raw = String::from_utf8_lossy(&out.stdout);
+                    resp_json = parse_ffprobe_json(&raw).unwrap_or(ProbeResponse {
+                        ffmpeg_available: true,
+                        duration_seconds: 0.0,
+                        video_codec: None,
+                        audio_tracks: Vec::new(),
+                        subtitle_tracks: Vec::new(),
+                    });
+                    break;
+                }
+                Ok(Ok(_)) => {
+                    // Ran but errored on this media: keep the old
+                    // "available, no tracks" answer unless the system
+                    // copy does better.
+                    resp_json = ProbeResponse {
+                        ffmpeg_available: true,
+                        duration_seconds: 0.0,
+                        video_codec: None,
+                        audio_tracks: Vec::new(),
+                        subtitle_tracks: Vec::new(),
+                    };
+                }
+                _ => {
+                    // Spawn failed or timed out (broken bundled
+                    // binary): try the next candidate before giving up.
+                    resp_json = ProbeResponse {
+                        ffmpeg_available: false,
+                        duration_seconds: 0.0,
+                        video_codec: None,
+                        audio_tracks: Vec::new(),
+                        subtitle_tracks: Vec::new(),
+                    };
+                }
             }
         }
-        cmd.arg(&entry.url);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-
-        let resp_json = match tokio::time::timeout(
-            std::time::Duration::from_secs(12),
-            cmd.output(),
-        )
-        .await
-        {
-            Ok(Ok(out)) if out.status.success() => {
-                let raw = String::from_utf8_lossy(&out.stdout);
-                parse_ffprobe_json(&raw).unwrap_or(ProbeResponse {
-                    ffmpeg_available: true,
-                    duration_seconds: 0.0,
-                    video_codec: None,
-                    audio_tracks: Vec::new(),
-                    subtitle_tracks: Vec::new(),
-                })
-            }
-            Ok(Ok(_)) => ProbeResponse {
-                ffmpeg_available: true,
-                duration_seconds: 0.0,
-                video_codec: None,
-                audio_tracks: Vec::new(),
-                subtitle_tracks: Vec::new(),
-            },
-            _ => ProbeResponse {
-                ffmpeg_available: false,
-                duration_seconds: 0.0,
-                video_codec: None,
-                audio_tracks: Vec::new(),
-                subtitle_tracks: Vec::new(),
-            },
-        };
         let body = serde_json::to_string(&resp_json)?;
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
@@ -792,30 +828,35 @@ async fn handle_connection(
                         .await?;
                     return Ok(());
                 };
-                let ffmpeg_bin = ffmpeg_binary("ffmpeg");
-                let mut cmd = Command::new(&ffmpeg_bin);
-                with_ffmpeg_env(&mut cmd, &ffmpeg_bin);
-                cmd.args(["-v", "error"]);
-                if !is_local_path(&entry.url) {
-                    if let Some(hdrs) = format_ffmpeg_headers(&entry.headers) {
-                        cmd.arg("-headers").arg(hdrs);
+                // Bundled ffmpeg first, system copy on PATH as fallback
+                // (same broken-bundled-binary case as probe/remux).
+                let mut vtt = String::from("WEBVTT\n\n");
+                for ffmpeg_bin in ffmpeg_candidates("ffmpeg") {
+                    let mut cmd = Command::new(&ffmpeg_bin);
+                    with_ffmpeg_env(&mut cmd, &ffmpeg_bin);
+                    cmd.args(["-v", "error"]);
+                    if !is_local_path(&entry.url) {
+                        if let Some(hdrs) = format_ffmpeg_headers(&entry.headers) {
+                            cmd.arg("-headers").arg(hdrs);
+                        }
+                    }
+                    cmd.arg("-i").arg(&entry.url);
+                    cmd.args(["-map", &format!("0:s:{sub_idx}"), "-f", "webvtt", "pipe:1"]);
+                    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        cmd.output(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(out)) if out.status.success() => {
+                            vtt = String::from_utf8_lossy(&out.stdout).into_owned();
+                            break;
+                        }
+                        _ => {}
                     }
                 }
-                cmd.arg("-i").arg(&entry.url);
-                cmd.args(["-map", &format!("0:s:{sub_idx}"), "-f", "webvtt", "pipe:1"]);
-                cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-
-                let vtt = match tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    cmd.output(),
-                )
-                .await
-                {
-                    Ok(Ok(out)) if out.status.success() => {
-                        String::from_utf8_lossy(&out.stdout).into_owned()
-                    }
-                    _ => String::from("WEBVTT\n\n"),
-                };
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
                     vtt.len()
@@ -861,62 +902,109 @@ async fn handle_connection(
             let audio_codec = query.get("ac").map(|s| s.as_str()).unwrap_or("");
             let copy_audio = audio_codec.eq_ignore_ascii_case("aac");
 
-            let ffmpeg_bin = ffmpeg_binary("ffmpeg");
-            let mut cmd = Command::new(&ffmpeg_bin);
-            with_ffmpeg_env(&mut cmd, &ffmpeg_bin);
-            cmd.kill_on_drop(true);
-            cmd.args(["-v", "error"]);
-            if start_secs > 0.05 {
-                cmd.args(["-ss", &format!("{start_secs:.3}")]);
-            }
-            if !is_local_path(&entry.url) {
-                if let Some(hdrs) = format_ffmpeg_headers(&entry.headers) {
-                    cmd.arg("-headers").arg(hdrs);
+            // Build the ffmpeg command for one candidate binary — the
+            // same args every time, only the binary path changes.
+            let build_cmd = |bin: &str| {
+                let mut cmd = Command::new(bin);
+                with_ffmpeg_env(&mut cmd, bin);
+                cmd.kill_on_drop(true);
+                cmd.args(["-v", "error"]);
+                if start_secs > 0.05 {
+                    cmd.args(["-ss", &format!("{start_secs:.3}")]);
+                }
+                if !is_local_path(&entry.url) {
+                    if let Some(hdrs) = format_ffmpeg_headers(&entry.headers) {
+                        cmd.arg("-headers").arg(hdrs);
+                    }
+                }
+                cmd.arg("-i").arg(&entry.url);
+                cmd.args([
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    &format!("0:a:{audio_idx}?"),
+                    "-sn",
+                ]);
+                if transcode_video {
+                    cmd.args([
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-crf",
+                        "22",
+                        "-pix_fmt",
+                        "yuv420p",
+                    ]);
+                } else {
+                    cmd.args(["-c:v", "copy"]);
+                }
+                if copy_audio {
+                    cmd.args(["-c:a", "copy"]);
+                } else {
+                    cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+                }
+                cmd.args([
+                    "-movflags",
+                    "frag_keyframe+empty_moov+default_base_moof",
+                    "-reset_timestamps",
+                    "1",
+                    "-f",
+                    "mp4",
+                    "pipe:1",
+                ]);
+                cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+                cmd
+            };
+
+            // Spawn a candidate and wait for its first bytes BEFORE
+            // answering 200: a bundled ffmpeg that cannot run on this
+            // distro spawns but never emits anything, and an open 200
+            // response with zero bytes leaves the <video> element
+            // holding forever — no error event, buffering forever.
+            // Candidates: bundled first, then the system copy on PATH.
+            // No output for 15 s means the candidate is unusable.
+            let mut ready: Option<(
+                tokio::process::Child,
+                tokio::process::ChildStdout,
+                Vec<u8>,
+                usize,
+            )> = None;
+            for bin in ffmpeg_candidates("ffmpeg") {
+                let mut cmd = build_cmd(&bin);
+                let Ok(mut child) = cmd.spawn() else {
+                    continue;
+                };
+                let Some(mut stdout) = child.stdout.take() else {
+                    let _ = child.kill().await;
+                    continue;
+                };
+                let mut first = vec![0u8; 32 * 1024];
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    stdout.read(&mut first),
+                )
+                .await
+                {
+                    Ok(Ok(n)) if n > 0 => {
+                        ready = Some((child, stdout, first, n));
+                        break;
+                    }
+                    _ => {
+                        let _ = child.kill().await;
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            child.wait(),
+                        )
+                        .await;
+                    }
                 }
             }
-            cmd.arg("-i").arg(&entry.url);
-            cmd.args([
-                "-map",
-                "0:v:0",
-                "-map",
-                &format!("0:a:{audio_idx}?"),
-                "-sn",
-            ]);
-            if transcode_video {
-                cmd.args([
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-crf",
-                    "22",
-                    "-pix_fmt",
-                    "yuv420p",
-                ]);
-            } else {
-                cmd.args(["-c:v", "copy"]);
-            }
-            if copy_audio {
-                cmd.args(["-c:a", "copy"]);
-            } else {
-                cmd.args(["-c:a", "aac", "-b:a", "192k"]);
-            }
-            cmd.args([
-                "-movflags",
-                "frag_keyframe+empty_moov+default_base_moof",
-                "-reset_timestamps",
-                "1",
-                "-f",
-                "mp4",
-                "pipe:1",
-            ]);
-            cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-
-            let Ok(mut child) = cmd.spawn() else {
-                // ffmpeg is missing entirely (no bundled copy, none on
-                // PATH). Never fail silently: the body says so in plain
-                // words, and the player shows the same message from the
-                // probe result instead of a bare spinner.
+            let Some((mut child, mut stdout, first_buf, first_len)) = ready else {
+                // No ffmpeg at all, or every candidate spawned but
+                // produced nothing. Never fail silently: the body says
+                // so in plain words, and the player shows the same
+                // message from the probe result instead of a bare spinner.
                 let body = b"{\"error\":\"ffmpeg_missing\",\"message\":\"FFmpeg is not installed on this computer, so this video format cannot be played in the built-in player. Install FFmpeg, or open it in MPV.\"}";
                 let header = format!(
                     "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
@@ -926,29 +1014,46 @@ async fn handle_connection(
                 writer.write_all(body).await?;
                 return Ok(());
             };
-            let Some(mut stdout) = child.stdout.take() else {
-                let _ = child.kill().await;
-                return Ok(());
-            };
 
             let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
             if writer.write_all(header.as_bytes()).await.is_err() {
                 let _ = child.kill().await;
                 return Ok(());
             }
+            // The first chunk is already in hand — send it, then stream
+            // the rest. A read that stalls for 15 s mid-stream means
+            // ffmpeg is stuck: kill it and close the connection so the
+            // player errors (and the 30 s watchdog shows a message)
+            // instead of spinning on a dead stream forever.
+            if write_http_chunk(&mut writer, &first_buf[..first_len])
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+                return Ok(());
+            }
 
             let mut buf = vec![0u8; 32 * 1024];
             loop {
-                match stdout.read(&mut buf).await {
-                    Ok(0) => {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    stdout.read(&mut buf),
+                )
+                .await
+                {
+                    Ok(Ok(0)) => {
                         let _ = writer.write_all(b"0\r\n\r\n").await;
                         break;
                     }
-                    Ok(n) => {
+                    Ok(Ok(n)) => {
                         if write_http_chunk(&mut writer, &buf[..n]).await.is_err() {
                             let _ = child.kill().await;
                             break;
                         }
+                    }
+                    Ok(Err(_)) => {
+                        let _ = child.kill().await;
+                        break;
                     }
                     Err(_) => {
                         let _ = child.kill().await;
@@ -956,7 +1061,9 @@ async fn handle_connection(
                     }
                 }
             }
-            let _ = child.wait().await;
+            // Bounded wait: a stuck child must not hang the handler.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+            let _ = child.kill().await;
             return Ok(());
         }
     }
