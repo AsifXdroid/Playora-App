@@ -8,7 +8,12 @@
 // from controlled inputs (e.g. a text field).
 import React from 'react'
 import { Check, ChevronLeft, ChevronRight } from 'lucide-react'
+import { LiquidSwitch } from './bencho/LiquidSwitch'
 
+// Bencho liquid toggle (bencho.dev, MIT): the droplet stretches as it
+// slides across the track, and it can be dragged, not just tapped. Same
+// behaviour as before (controlled checked + onToggle, role="switch"),
+// same 46x23 footprint in the row — only the visuals changed.
 export function SettingsSwitch({
   checked,
   onToggle,
@@ -18,27 +23,7 @@ export function SettingsSwitch({
   onToggle: () => void
   label: string
 }) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      onClick={(e) => {
-        e.stopPropagation()
-        onToggle()
-      }}
-      className={`w-11 h-6 rounded-full relative transition-colors shrink-0 before:content-[''] before:absolute before:-inset-2 ${
-        checked ? 'bg-white' : 'bg-white/[0.15]'
-      }`}
-    >
-      <span
-        className={`absolute top-0.5 w-5 h-5 rounded-full bg-[#08090A] transition-all ${
-          checked ? 'left-[22px]' : 'left-0.5'
-        }`}
-      />
-    </button>
-  )
+  return <LiquidSwitch checked={checked} onChange={onToggle} label={label} />
 }
 
 export function SettingsRow({
