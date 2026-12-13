@@ -416,15 +416,66 @@ function cleanDownloadTitle(raw: string): {
   // page shows it as "Title (2018)".
   s = s.replace(/\[[^\]]*\]/g, ' ')
   s = s.replace(/\((?!(?:19|20)\d{2}\b)[^)]*\)/g, ' ')
+  // Release group after "~": "Movie 10bit MSubs ~ TombDoc (2018)".
+  s = s.replace(/\s*~\s*\S+/g, ' ')
   s = s.replace(
-    /\b(2160p|1080p|720p|480p|360p|4k|8k|bluray|blu-ray|brrip|web-dl|webdl|webrip|hdrip|hdcam|dvdrip|hdr|dolby|vision|x264|x265|h\.264|h\.265|hevc|avc|aac|ac3|dts|truehd|dd\+?\s?5\.1|5\.1|2\.0|esub|subbed|dubbed|uncut|proper|repack|multi|dual audio|hindi|english|tamil|telugu)\b/gi,
+    /\b(2160p|1080p|720p|480p|360p|4k|8k|bluray|blu-ray|brrip|web-dl|webdl|webrip|hdrip|hdcam|dvdrip|hdr|dolby|vision|x264|x265|h\.264|h\.265|hevc|avc|aac|ac3|dts|truehd|dd\+?\s?5\.1|5\.1|2\.0|\d{1,2}bit|esub|subs|[emh]subs|subbed|dubbed|uncut|proper|repack|multi|dual audio|hindi|english|tamil|telugu)\b/gi,
     ' ',
   )
   if (year) {
     s = s.replace(new RegExp(`\\(${year}\\)`), '').replace(new RegExp(`\\b${year}\\b`), '')
   }
+  // Trailing release group after "-": "Thor - Ragnarok - TombDoc".
+  // Only a group-shaped token (CamelCase hump, or 3+ all-caps/digits) —
+  // a plain title word like "War" in "Avengers - Infinity War" must stay.
+  s = s.replace(/\s+-\s+([A-Z][a-z]+[A-Z]\w*|[A-Z0-9]{3,})$/, '')
   s = s.replace(/\s{2,}/g, ' ').replace(/\s*[-–—]\s*$/, '').trim()
   return { title: s || raw, year, audio }
+}
+
+// Old builds stored raw Rust/OS errors as the download status
+// ("Failed: Could not save the downloaded file: No such file or
+// directory (os error 2)"); the backend normalises at restore, but a
+// live entry can still carry a raw string. Never show "(os error N)".
+function displayDownloadStatus(status: string): string {
+  if (!status.startsWith('Failed')) return status
+  const raw = status.slice('Failed:'.length).trim()
+  const low = raw.toLowerCase()
+  if (
+    low.includes('could not save') ||
+    low.includes("couldn't save") ||
+    low.includes('no space') ||
+    low.includes('storage full') ||
+    low.includes('storagefull') ||
+    low.includes('os error 28')
+  ) {
+    return low.includes('no space') ||
+      low.includes('storage full') ||
+      low.includes('storagefull') ||
+      low.includes('os error 28')
+      ? "Failed: Couldn't save — your storage may be full"
+      : "Failed: Couldn't save the finished file"
+  }
+  const cleaned = raw.replace(/\s*\(os error \d+\)\s*$/i, '').trim()
+  return cleaned ? `Failed: ${cleaned}` : 'Failed'
+}
+
+// Queue rows show the status in tight spots (the size line, the
+// progress header) — a sentence wraps one word per line there on phone
+// width. One-word label for the tight spots; the reason goes on a
+// full-width line underneath, shown once.
+function shortDownloadStatus(status: string): string {
+  if (status === 'Completed') return 'Completed'
+  if (status === 'Downloading') return 'Downloading'
+  if (status === 'Paused') return 'Paused'
+  if (status.startsWith('Failed')) return 'Failed'
+  return status
+}
+
+function downloadFailureReason(status: string): string | null {
+  if (!status.startsWith('Failed')) return null
+  const reason = status.slice('Failed:'.length).trim()
+  return reason || 'Download failed'
 }
 
 // Poster for a download when it carries one; otherwise a quiet
@@ -6460,6 +6511,12 @@ export default function App() {
                           dl.status === 'Paused' || dl.status.startsWith('Failed')
                         const isCompleted = dl.status === 'Completed'
                         const clean = cleanDownloadTitle(dl.title)
+                        // Display status: old builds stored raw OS errors;
+                        // never show "(os error N)". Short label for the
+                        // tight spots, reason once on a full-width line.
+                        const displayStatus = displayDownloadStatus(dl.status)
+                        const shortStatus = shortDownloadStatus(displayStatus)
+                        const failureReason = downloadFailureReason(displayStatus)
                         const subtitleParts = dl.subtitle.split('·').map((p) => p.trim())
                         const quality = subtitleParts[0] || ''
                         const provider = subtitleParts[1] || ''
@@ -6471,8 +6528,13 @@ export default function App() {
                           .filter(Boolean)
                           .join(' · ')
                         return (
-                          <div key={dl.id} className="p-4 flex items-center gap-4">
-                            <DownloadTile coverUrl={dl.cover_url} title={clean.title} />
+                          <div key={dl.id} className="p-4">
+                            {/* Top line: tile + text + actions. On phone
+                                width the progress block below is full
+                                width, so this line never squeezes the
+                                text into a one-word column. */}
+                            <div className="flex items-center gap-4">
+                              <DownloadTile coverUrl={dl.cover_url} title={clean.title} />
                             <div className="min-w-0 flex-1">
                               <p className="text-sm font-medium text-white leading-snug">
                                 {clean.title}
@@ -6488,14 +6550,19 @@ export default function App() {
                                 {dl.total ? ` / ${formatBytes(dl.total)}` : ''} ·{' '}
                                 {dl.bytes_per_second > 0
                                   ? `${formatBytes(dl.bytes_per_second)}/s`
-                                  : dl.status}
+                                  : shortStatus}
                               </p>
                             </div>
 
-                            <div className="w-36 shrink-0">
+                            {/* Desktop progress column (sm+ only): the
+                                short one-word label only — never a
+                                sentence, it wraps one word per line
+                                in 144px. Phones use the full-width
+                                block below instead. */}
+                            <div className="hidden sm:block w-36 shrink-0">
                               <div className="flex justify-between font-mono text-[10px] text-[#8A8F98] mb-1">
                                 <span>{Math.max(0, Math.min(100, dl.percent)).toFixed(0)}%</span>
-                                <span className="ml-2 text-right">{dl.status}</span>
+                                <span className="ml-2 text-right">{shortStatus}</span>
                               </div>
                               <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
                                 <div
@@ -6583,6 +6650,30 @@ export default function App() {
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             </div>
+                            </div>
+                            {/* Phone progress block (sm+ uses the column
+                                above): full width, so the bar and the
+                                one-word label never squeeze the text. */}
+                            <div className="sm:hidden mt-3">
+                              <div className="flex justify-between font-mono text-[10px] text-[#8A8F98] mb-1">
+                                <span>{Math.max(0, Math.min(100, dl.percent)).toFixed(0)}%</span>
+                                <span>{shortStatus}</span>
+                              </div>
+                              <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+                                <div
+                                  className="h-full w-full origin-left rounded-full bg-white transition-transform duration-300"
+                                  style={{ transform: `scaleX(${Math.max(0, Math.min(100, dl.percent)) / 100})` }}
+                                />
+                              </div>
+                            </div>
+                            {/* Failure reason, once, on a full-width line
+                                that wraps normally — never inside a narrow
+                                column, never a raw OS error. */}
+                            {failureReason && (
+                              <p className="mt-2 text-[11px] leading-snug text-rose-300/90">
+                                {failureReason}
+                              </p>
+                            )}
                           </div>
                         )
                       })}
