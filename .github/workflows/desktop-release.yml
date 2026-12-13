@@ -14,17 +14,6 @@ on:
         type: boolean
         default: false
   workflow_dispatch:
-    inputs:
-      tag_name:
-        description: Release tag name (only used when upload_as_artifact is off)
-        required: false
-        type: string
-        default: 'v__VERSION__'
-      upload_as_artifact:
-        description: Upload bundles as workflow artifacts instead of publishing a release
-        required: false
-        type: boolean
-        default: true
 
 permissions:
   contents: write
@@ -77,9 +66,17 @@ jobs:
         run: |
           sudo apt-get install -y mpv ffmpeg
           mpv --version | head -1
+          ffmpeg -version | head -1
           DEST=src-tauri/resources/mpv
           mkdir -p "$DEST/lib" "$DEST/licenses"
           cp -L "$(command -v mpv)" "$DEST/mpv"
+          # The WebView built-in player falls back to ffmpeg for formats
+          # WebKitGTK cannot decode (remux/transcode), so bundle the
+          # same ffmpeg/ffprobe the host package provides alongside
+          # mpv. The app finds them via bundled_ffmpeg_paths() and
+          # prefers them over any system ffmpeg.
+          cp -L "$(command -v ffmpeg)" "$DEST/ffmpeg"
+          cp -L "$(command -v ffprobe)" "$DEST/ffprobe"
           # Bundle mpv's libraries except host-conflicting ones (GL,
           # X11/Wayland, audio, fontconfig, glibc, libstdc++): those must
           # come from the user's system or ABI errors follow. The app
@@ -102,13 +99,15 @@ jobs:
               cp -L "$lib" "$DEST/lib/$base"
             fi
           done
-          # Transitive deps, to a fixpoint: libs of bundled libs (ffmpeg
-          # deps etc.), then libs of those, until a pass adds nothing.
-          # The old code did only one extra level, so deeper deps of
-          # bundled libs were silently left to the host.
+          # Transitive deps, to a fixpoint: libs of the bundled
+          # binaries (mpv, ffmpeg, ffprobe) and of bundled libs, then
+          # libs of those, until a pass adds nothing. The old code did
+          # only one extra level, so deeper deps of bundled libs were
+          # silently left to the host.
           for _pass in 1 2 3 4 5; do
             before=$(ls "$DEST"/lib | wc -l)
-            for f in "$DEST"/lib/*.so*; do
+            for f in "$DEST/mpv" "$DEST/ffmpeg" "$DEST/ffprobe" "$DEST"/lib/*.so*; do
+              [ -f "$f" ] || continue
               ldd "$f" 2>/dev/null | awk '/=> \// {print $3}'
             done | sort -u | while read -r lib; do
               base=$(basename "$lib")
@@ -119,21 +118,24 @@ jobs:
             after=$(ls "$DEST"/lib | wc -l)
             [ "$after" = "$before" ] && break
           done
-          strip "$DEST/mpv" "$DEST"/lib/*.so* 2>/dev/null || true
-          chmod +x "$DEST/mpv"
+          strip "$DEST/mpv" "$DEST/ffmpeg" "$DEST/ffprobe" "$DEST"/lib/*.so* 2>/dev/null || true
+          chmod +x "$DEST/mpv" "$DEST/ffmpeg" "$DEST/ffprobe"
           cp /usr/share/doc/mpv/copyright "$DEST/licenses/mpv-copyright.txt" || true
+          cp /usr/share/doc/ffmpeg/copyright "$DEST/licenses/ffmpeg-copyright.txt" || true
+          cp /usr/share/doc/libavcodec*/copyright "$DEST/licenses/libavcodec-copyright.txt" 2>/dev/null || true
           for pkg in libavcodec libavformat libavutil libswscale libswresample libass; do
             cp /usr/share/doc/${pkg}*/copyright "$DEST/licenses/${pkg}-copyright.txt" 2>/dev/null || true
           done
           cat > "$DEST/licenses/SOURCE-OFFER.txt" <<'EOF'
           The bundled mpv player is free software under the GNU GPL
           v2 or later (parts LGPL v2.1 or later); bundled FFmpeg
-          libraries are under the LGPL v2.1 or later. Corresponding
-          source: https://github.com/mpv-player/mpv and
-          https://ffmpeg.org (Ubuntu source packages for the exact
-          versions in this build are available from
-          https://packages.ubuntu.com). A written offer for the
-          corresponding source is available from the Playora project.
+          libraries and the bundled ffmpeg/ffprobe binaries are under
+          the LGPL v2.1 or later. Corresponding source:
+          https://github.com/mpv-player/mpv and https://ffmpeg.org
+          (Ubuntu source packages for the exact versions in this
+          build are available from https://packages.ubuntu.com).
+          A written offer for the corresponding source is available
+          from the Playora project.
           EOF
           du -sh "$DEST"
           ls "$DEST" "$DEST/lib" | head -50
@@ -152,7 +154,7 @@ jobs:
           DEST=src-tauri/resources/mpv
           EXCLUDE='^(libc\.so|libm\.so|libdl\.so|libpthread\.so|librt\.so|libresolv\.so|ld-linux|libstdc\+\+\.so|libgcc_s\.so|libGL\.so|libEGL\.so|libGLX\.so|libGLdispatch\.so|libOpenGL\.so|libX11\.so|libXext\.so|libXrandr\.so|libXss\.so|libXpresent\.so|libxcb\.so|libxkbcommon\.so|libwayland|libdrm\.so|libgbm\.so|libasound\.so|libpulse\.so|libfontconfig\.so|libfreetype\.so|libharfbuzz\.so|libexpat\.so|libuuid\.so|libsystemd\.so|libz\.so|libffi\.so|libpcre2)'
           missing=0
-          for obj in "$DEST/mpv" "$DEST"/lib/*.so*; do
+          for obj in "$DEST/mpv" "$DEST/ffmpeg" "$DEST/ffprobe" "$DEST"/lib/*.so*; do
             [ -f "$obj" ] || continue
             for needed in $(readelf -d "$obj" 2>/dev/null | awk '/NEEDED/ {gsub(/[\[\]]/, "", $5); print $5}'); do
               if [ -e "$DEST/lib/$needed" ]; then continue; fi
@@ -188,6 +190,13 @@ jobs:
           # digest verified against the GitHub release asset.
           MPV_URL: https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-x86_64-20261210-git-afd386480c.7z
           MPV_SHA256: f91b579ecbbf620c7dcd4de100e5a79589fb5ea224e9d2e95c78c792d5eea63a
+          # FFmpeg 9.1 essentials (gyan.dev), fetched 2026-12-13 and
+          # verified against the published .sha256 file. If gyan.dev
+          # updates the release, this hash will (correctly) fail and
+          # must be refreshed from
+          # https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z.sha256
+          FFMPEG_URL: https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z
+          FFMPEG_SHA256: 835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c
         run: |
           Invoke-WebRequest -Uri $env:MPV_URL -OutFile mpv.7z
           $hash = (Get-FileHash mpv.7z -Algorithm SHA256).Hash.ToLower()
@@ -198,14 +207,31 @@ jobs:
           Copy-Item mpv-extract/mpv.exe "$dest/mpv.exe"
           Copy-Item mpv-extract/*.dll "$dest/" -ErrorAction SilentlyContinue
           Get-ChildItem mpv-extract -Filter "*.txt" | Copy-Item -Destination "$dest/licenses/"
+          # The WebView built-in player falls back to ffmpeg for
+          # formats the system WebView cannot decode, so bundle
+          # ffmpeg.exe + ffprobe.exe from the pinned gyan.dev
+          # essentials build next to mpv.exe. The essentials build is
+          # self-contained (no extra DLLs), but copy any bin DLLs if
+          # a future build ships them.
+          Invoke-WebRequest -Uri $env:FFMPEG_URL -OutFile ffmpeg.7z
+          $fhash = (Get-FileHash ffmpeg.7z -Algorithm SHA256).Hash.ToLower()
+          if ($fhash -ne $env:FFMPEG_SHA256) { throw "ffmpeg sha256 mismatch: $fhash" }
+          7z x ffmpeg.7z -offmpeg-extract | Out-Null
+          Copy-Item ffmpeg-extract/*/bin/ffmpeg.exe "$dest/ffmpeg.exe"
+          Copy-Item ffmpeg-extract/*/bin/ffprobe.exe "$dest/ffprobe.exe"
+          Copy-Item ffmpeg-extract/*/bin/*.dll "$dest/" -ErrorAction SilentlyContinue
+          & "$dest/ffmpeg.exe" -version | Select-Object -First 1
           @"
           The bundled mpv player is free software under the GNU GPL
           v2 or later (parts LGPL v2.1 or later); bundled FFmpeg
-          libraries are under the LGPL v2.1 or later. Corresponding
-          source: https://github.com/mpv-player/mpv and
-          https://ffmpeg.org. Build: shinchiro/mpv-winbuild-cmake
-          release 20261210. A written offer for the corresponding
-          source is available from the Playora project.
+          libraries and the bundled ffmpeg/ffprobe binaries are under
+          the LGPL v2.1 or later. Corresponding source:
+          https://github.com/mpv-player/mpv and https://ffmpeg.org.
+          Build: shinchiro/mpv-winbuild-cmake release 20261210;
+          FFmpeg: gyan.dev release essentials 9.1
+          (https://www.gyan.dev/ffmpeg/builds/). A written offer for
+          the corresponding source is available from the Playora
+          project.
           "@ | Set-Content "$dest/licenses/SOURCE-OFFER.txt"
           Get-ChildItem -Recurse $dest | Measure-Object Length -Sum
           & "$dest/mpv.exe" --version | Select-Object -First 1
