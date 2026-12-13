@@ -132,7 +132,7 @@ class DownloadService : Service() {
         .setSmallIcon(R.drawable.ic_download)
         .setContentTitle(title)
         .setContentText(
-          if (success) "Download complete — in Download/MovieBox"
+          if (success) "Download complete — in Download/Playora"
           else "Download stopped — open Playora to retry",
         )
         .setAutoCancel(true)
