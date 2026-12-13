@@ -35,6 +35,15 @@ pub struct Config {
     pub player_volume: f32,
     pub playback_speed: f32,
     pub auto_next: bool,
+    /// Desktop built-in player volume boost (100 = off, up to 200).
+    /// Android keeps its own SharedPreferences copy; this is the
+    /// shared pref the WebView player reads and writes.
+    pub volume_boost_pct: u32,
+    /// Desktop built-in player customisation (accent, surface, seek
+    /// step, filters, caption style…) as JSON. One shared prefs store
+    /// instead of the player's own localStorage key, so it syncs with
+    /// Settings like every other player pref. Empty = defaults.
+    pub builtin_player_custom: String,
     /// Automatic provider switching (design Part 3 §5): when true, a
     /// preview-only / no-streams title is retried on the next provider in
     /// the §2 order instead of dead-ending. Default ON.
@@ -76,6 +85,8 @@ impl Default for Config {
             player_volume: 1.0,
             playback_speed: 1.0,
             auto_next: true,
+            volume_boost_pct: 100,
+            builtin_player_custom: String::new(),
             auto_switch: true,
             provider_pins: HashMap::new(),
             download_dir: None,
