@@ -78,6 +78,11 @@ const ACCENT_HEX: Record<BuiltinPlayerCustomConfig['accent'], string> = {
 const FFMPEG_MISSING_MSG =
   'This video format needs FFmpeg to play, and FFmpeg is not installed on this computer. Install FFmpeg, or open it in MPV instead.'
 
+// Same wording as the mpv "player didn't start" path in App.tsx:
+// shown by the builtin watchdog when ~30 s pass with no data at all.
+const PLAYER_DIDNT_START_MSG =
+  'The player didn’t start — check your connection, then try again.'
+
 interface ProbedTrack {
   index: number
   stream_index: number
@@ -271,6 +276,9 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const hlsRef = useRef<Hls | null>(null)
+  // Fatal hls.js network errors retried so far for the current load.
+  // Uncapped startLoad() retries spin forever on a dead stream.
+  const hlsNetRetriesRef = useRef(0)
   const dashRef = useRef<MediaPlayerClass | null>(null)
   const audioCtxRef = useRef<AudioContext | null>(null)
   const gainNodeRef = useRef<GainNode | null>(null)
@@ -330,6 +338,18 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [modeNote, setModeNote] = useState<string | null>(null)
+  // Watchdog state: whether this error came from the "no data at
+  // all" timer (Retry / Dismiss, like the mpv path), and whether any
+  // data has arrived since the current engine attach.
+  const [startFailed, setStartFailed] = useState(false)
+  const [hasData, setHasData] = useState(false)
+  const hasDataRef = useRef(false)
+  const markDataReceived = useCallback(() => {
+    if (!hasDataRef.current) {
+      hasDataRef.current = true
+      setHasData(true)
+    }
+  }, [])
 
   // UI visibility & menus
   const [controlsVisible, setControlsVisible] = useState(true)
@@ -380,6 +400,10 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
     setRemuxReloadNonce(0)
     setErrorMsg(null)
     setModeNote(null)
+    setStartFailed(false)
+    hasDataRef.current = false
+    setHasData(false)
+    hlsNetRetriesRef.current = 0
     setBuffering(true)
     setCurrentTime(session.resume_seconds || 0)
     setDuration(0)
@@ -666,6 +690,12 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
 
     setErrorMsg(null)
     setBuffering(true)
+    // New attempt, new watchdog window: a seek / audio switch /
+    // remux fallback that hangs must surface an error too.
+    setStartFailed(false)
+    hasDataRef.current = false
+    setHasData(false)
+    hlsNetRetriesRef.current = 0
 
     const tryRemuxFallback = (reason: string) => {
       // No ffmpeg at all: a remux cannot work, so say so plainly
@@ -732,7 +762,20 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
         hls.on(Hls.Events.ERROR, (_, data) => {
           if (!data.fatal) return
           if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            hls.startLoad()
+            // Uncapped startLoad() retries spin forever on a dead
+            // stream (the player never errors, the loader never
+            // stops). Three tries, then the remux fallback, then a
+            // plain error — same shape as the other fatal branches.
+            if (hlsNetRetriesRef.current < 3) {
+              hlsNetRetriesRef.current += 1
+              hls.startLoad()
+            } else if (probed && probed.ffmpeg_available === false) {
+              setErrorMsg(FFMPEG_MISSING_MSG)
+              setBuffering(false)
+            } else if (!tryRemuxFallback('Switched to FFmpeg compatibility stream')) {
+              setErrorMsg('The video stream could not be loaded — check your connection, then try again.')
+              setBuffering(false)
+            }
           } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
             hls.recoverMediaError()
           } else if (!tryRemuxFallback('Switched to FFmpeg compatibility stream')) {
@@ -843,6 +886,24 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
     // state for the ffmpeg-missing case.
   ])
 
+  // Never spin forever: if the player mounts (or restarts after a
+  // seek / audio switch / remux fallback) and ~30 s pass with no data
+  // at all — no canPlay, no playback, no time advancing — say so
+  // plainly with Retry / Dismiss. Mirrors the 30 s mpv "player
+  // didn't start" timer in App.tsx, which only runs when
+  // player !== 'builtin'. Re-arms on every attach (deps below match
+  // the attach effect's attempt-changing deps).
+  useEffect(() => {
+    if (hasData || errorMsg) return
+    const timer = window.setTimeout(() => {
+      if (hasDataRef.current) return
+      setStartFailed(true)
+      setErrorMsg(PLAYER_DIDNT_START_MSG)
+      setBuffering(false)
+    }, 30_000)
+    return () => window.clearTimeout(timer)
+  }, [hasData, errorMsg, activeKind, remuxOffset, remuxAudioIdx, remuxReloadNonce, useTranscodeVideo])
+
   // Native <video> event wiring
   const handleLoadedMetadata = () => {
     const video = videoRef.current
@@ -850,6 +911,8 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
     if (Number.isFinite(video.duration) && video.duration > 0 && activeKind !== 'remux') {
       setDuration(video.duration)
     }
+    // Metadata arrived: the stream is producing data.
+    markDataReceived()
     video.playbackRate = speed
     if (
       activeKind === 'video' &&
@@ -894,6 +957,8 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
     const video = videoRef.current
     if (!video) return
     setCurrentTime(video.currentTime)
+    // Time is actually advancing: data is flowing.
+    if (video.currentTime > 0) markDataReceived()
     if (video.buffered.length > 0) {
       const bEnd = video.buffered.end(video.buffered.length - 1)
       setBufferedEnd(activeKind === 'remux' ? remuxOffset + bEnd : bEnd)
@@ -1278,8 +1343,14 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
           persistProgress(true)
         }}
         onWaiting={() => setBuffering(true)}
-        onPlaying={() => setBuffering(false)}
-        onCanPlay={() => setBuffering(false)}
+        onPlaying={() => {
+          setBuffering(false)
+          markDataReceived()
+        }}
+        onCanPlay={() => {
+          setBuffering(false)
+          markDataReceived()
+        }}
         onEnded={handleEnded}
         onError={handleVideoError}
         style={{
@@ -1345,12 +1416,21 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
               <button
                 onClick={() => {
                   setErrorMsg(null)
+                  setStartFailed(false)
                   setRemuxReloadNonce((n) => n + 1)
                 }}
                 className="h-8 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium"
               >
                 Retry
               </button>
+              {startFailed && (
+                <button
+                  onClick={onClose}
+                  className="h-8 px-4 rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-xs text-white"
+                >
+                  Dismiss
+                </button>
+              )}
               {activeKind !== 'remux' && activeRemuxUrl && (
                 <button
                   onClick={() => {
