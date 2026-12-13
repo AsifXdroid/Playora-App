@@ -28,7 +28,7 @@ export function SettingsSwitch({
         e.stopPropagation()
         onToggle()
       }}
-      className={`w-11 h-6 rounded-full relative transition-colors shrink-0 ${
+      className={`w-11 h-6 rounded-full relative transition-colors shrink-0 before:content-[''] before:absolute before:-inset-2 ${
         checked ? 'bg-white' : 'bg-white/[0.15]'
       }`}
     >
