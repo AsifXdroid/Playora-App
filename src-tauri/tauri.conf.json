@@ -27,8 +27,8 @@
         "title": "Playora",
         "width": 1200,
         "height": 780,
-        "minWidth": 900,
-        "minHeight": 600,
+        "minWidth": 360,
+        "minHeight": 420,
         "backgroundColor": "#08090A",
         "decorations": true
       }
