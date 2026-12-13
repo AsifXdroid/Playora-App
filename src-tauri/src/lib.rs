@@ -1109,6 +1109,170 @@ async fn play_media(
 
     #[cfg(not(target_os = "android"))]
     {
+        if req.player.eq_ignore_ascii_case("builtin") {
+            let proxy = {
+                let mut guard = state.proxy.lock().await;
+                if guard.is_none() {
+                    *guard = Some(LocalStreamProxy::start().await?);
+                }
+                guard.clone().ok_or("Stream proxy unavailable")?
+            };
+
+            let display_title = if req.season > 0 && req.episode > 0 {
+                format!("{} · S{:02}E{:02}", req.title, req.season, req.episode)
+            } else {
+                req.title.clone()
+            };
+            let is_local = stream_proxy::is_local_path(&stream_url);
+            let is_live = req.provider == "live";
+            let (proxied_url, proxied_sub) = proxy
+                .register(StreamEntry {
+                    url: stream_url.clone(),
+                    headers: headers.clone(),
+                    subtitle_url: req.subtitle_url.clone(),
+                })
+                .await;
+            let token = stream_proxy::token_from_proxy_url(&proxied_url);
+            let remux_url = token.as_deref().map(|t| proxy.remux_url(t));
+            let probe_url = token.as_deref().map(|t| proxy.probe_url(t));
+            let sub_track_base = token.as_deref().map(|t| proxy.sub_track_base_url(t));
+
+            let infer_kind = |u: &str| -> String {
+                let clean = u.split(['?', '#']).next().unwrap_or(u).to_ascii_lowercase();
+                if clean.ends_with(".m3u8") {
+                    "hls".to_string()
+                } else if clean.ends_with(".mpd") {
+                    "dash".to_string()
+                } else if clean.ends_with(".mkv")
+                    || clean.ends_with(".avi")
+                    || clean.ends_with(".wmv")
+                    || clean.ends_with(".flv")
+                    || clean.ends_with(".ts")
+                    || clean.ends_with(".mov")
+                {
+                    "remux".to_string()
+                } else {
+                    "video".to_string()
+                }
+            };
+
+            let mut quality_opts: Vec<serde_json::Value> = Vec::new();
+            let mut seen_labels = std::collections::HashSet::new();
+            if let Some(all_rels) = req.all_releases.as_ref() {
+                for rel in all_rels {
+                    if rel.provider == ProviderKind::FourKHdHub || rel.is_torrent() {
+                        continue;
+                    }
+                    let Some(mirror) = rel.mirrors.first() else {
+                        continue;
+                    };
+                    let r_url = mirror.resolver_url.clone();
+                    let base_label = rel
+                        .quality
+                        .clone()
+                        .filter(|q| !q.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            let h = rel.resolution_u64();
+                            if h > 0 {
+                                format!("{h}p")
+                            } else {
+                                "Auto".to_string()
+                            }
+                        });
+                    let is_preview = rel.is_preview();
+                    let label = if is_preview {
+                        format!("{base_label} (Preview)")
+                    } else {
+                        base_label
+                    };
+                    if !seen_labels.insert(label.clone()) {
+                        continue;
+                    }
+                    let (r_proxy_url, _) = proxy
+                        .register(StreamEntry {
+                            url: r_url.clone(),
+                            headers: mirror.headers.clone(),
+                            subtitle_url: req.subtitle_url.clone(),
+                        })
+                        .await;
+                    let r_tok = stream_proxy::token_from_proxy_url(&r_proxy_url);
+                    quality_opts.push(serde_json::json!({
+                        "label": label,
+                        "streamUrl": r_proxy_url,
+                        "remuxUrl": r_tok.as_deref().map(|t| proxy.remux_url(t)),
+                        "probeUrl": r_tok.as_deref().map(|t| proxy.probe_url(t)),
+                        "subTrackBase": r_tok.as_deref().map(|t| proxy.sub_track_base_url(t)),
+                        "streamKind": infer_kind(&r_url),
+                        "isPreview": is_preview,
+                    }));
+                }
+            }
+
+            let cfg = config::load();
+            let session_id = DESKTOP_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+            let initial_pos = req.resume_seconds.unwrap_or(0);
+            if !req.subject_id.is_empty() && !is_live {
+                let mut hist = HistoryManager::new();
+                let stype = if req.media_type.eq_ignore_ascii_case("series") {
+                    2
+                } else {
+                    1
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let entry = WatchHistoryItem {
+                    provider: kind.cache_key().to_string(),
+                    subject_id: req.subject_id.clone(),
+                    title: req.title.clone(),
+                    cover_url: req.cover_url.clone(),
+                    stype,
+                    release_year: req.year.clone().unwrap_or_default(),
+                    season: req.season,
+                    episode: req.episode,
+                    timestamp: now,
+                    duration_seconds: None,
+                    progress_seconds: initial_pos,
+                    completed: false,
+                    stream_filename: None,
+                };
+                hist.record_start(&entry, initial_pos);
+                hist.save();
+            }
+
+            let payload = serde_json::json!({
+                "session_id": session_id,
+                "provider": kind.cache_key(),
+                "subject_id": req.subject_id,
+                "title": req.title,
+                "display_title": display_title,
+                "cover_url": req.cover_url,
+                "media_type": req.media_type,
+                "year": req.year,
+                "season": req.season,
+                "episode": req.episode,
+                "stream_url": proxied_url,
+                "remux_url": remux_url,
+                "probe_url": probe_url,
+                "sub_track_base": sub_track_base,
+                "subtitle_url": proxied_sub,
+                "stream_kind": infer_kind(&stream_url),
+                "is_local": is_local,
+                "is_live": is_live,
+                "resume_seconds": initial_pos,
+                "next_season": req.next_season,
+                "next_episode": req.next_episode,
+                "prev_season": req.prev_season,
+                "prev_episode": req.prev_episode,
+                "auto_next": req.auto_next.unwrap_or(cfg.auto_next),
+                "quality_options": quality_opts,
+            });
+            app.emit("playora://builtin-play", payload)
+                .map_err(|e| format!("Failed to launch built-in player: {e}"))?;
+            return Ok("Opened in Built-in Player".to_string());
+        }
+
         let subtitle_path = if let Some(sub_url) = req.subtitle_url.as_deref() {
             if !sub_url.is_empty() {
                 state
@@ -2623,22 +2787,10 @@ async fn add_tv_playlist(url: String) -> Result<usize, String> {
     Ok(count)
 }
 
-/// Built-in/default player name for this target ("builtin" on Android,
-/// "mpv" or "vlc" on desktop).
+/// Built-in/default player name for this target ("builtin" on both
+/// Android and Desktop WebView player).
 fn builtin_player_name() -> String {
-    #[cfg(target_os = "android")]
-    return "builtin".to_string();
-    #[cfg(not(target_os = "android"))]
-    {
-        let detected = player::detect();
-        if detected.iter().any(|k| *k == PlayerKind::Mpv) {
-            "mpv".to_string()
-        } else if detected.iter().any(|k| *k == PlayerKind::Vlc) {
-            "vlc".to_string()
-        } else {
-            "mpv".to_string()
-        }
-    }
+    "builtin".to_string()
 }
 
 /// Normalize legacy or platform-mismatched player values cleanly.
@@ -2650,6 +2802,7 @@ fn normalize_default_player(value: &str) -> String {
     }
     #[cfg(not(target_os = "android"))]
     match value.to_ascii_lowercase().as_str() {
+        "builtin" => "builtin".to_string(),
         "mpv" => "mpv".to_string(),
         "vlc" => "vlc".to_string(),
         _ => builtin_player_name(),
@@ -2695,14 +2848,15 @@ fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
             player::clear_cached_player_executables();
             found = player::detect();
         }
-        found
-            .into_iter()
-            .filter_map(|k| match k {
-                PlayerKind::Mpv => Some("mpv".to_string()),
-                PlayerKind::Vlc => Some("vlc".to_string()),
-                _ => None,
-            })
-            .collect()
+        let mut players = vec!["builtin".to_string()];
+        for k in found {
+            match k {
+                PlayerKind::Mpv => players.push("mpv".to_string()),
+                PlayerKind::Vlc => players.push("vlc".to_string()),
+                _ => {}
+            }
+        }
+        players
     };
 
     let dl_dir = moviebox_tui::service::resolve_download_dir(

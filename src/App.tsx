@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { listen } from '@tauri-apps/api/event'
 import {
@@ -30,6 +30,7 @@ import {
   addTvPlaylist,
   AppUpdateInfo,
   AppUpdateProgress,
+  BuiltinPlayPayload,
   CatalogItem,
   checkAppUpdate,
   checkPreviewBuild,
@@ -121,6 +122,9 @@ import {
   SettingsSubHeader,
   SettingsSwitch,
 } from './components/SettingsList'
+const BuiltinVideoPlayer = lazy(() =>
+  import('./components/BuiltinVideoPlayer').then((m) => ({ default: m.BuiltinVideoPlayer })),
+)
 
 type Page = 'home' | 'browse' | 'history' | 'live' | 'downloads' | 'settings'
 type BrowseFilter = 'all' | 'movie' | 'series' | 'anime' | 'favorites' | 'live'
@@ -1371,10 +1375,9 @@ export default function App() {
   const [downloads, setDownloads] = useState<UiDownloadItem[]>([])
   const [localLibrary, setLocalLibrary] = useState<LocalMediaFile[]>([])
   const [libFilter, setLibFilter] = useState<'all' | 'Movie' | 'Series'>('all')
-  const [player, setPlayer] = useState(isAndroid ? 'builtin' : 'mpv')
-  const [detectedPlayers, setDetectedPlayers] = useState<string[]>(
-    isAndroid ? ['builtin'] : ['mpv']
-  )
+  const [player, setPlayer] = useState('builtin')
+  const [detectedPlayers, setDetectedPlayers] = useState<string[]>(['builtin'])
+  const [builtinSession, setBuiltinSession] = useState<BuiltinPlayPayload | null>(null)
   const [downloadDir, setDownloadDir] = useState('~/Downloads/MovieBox-TUI')
   const [toast, setToast] = useState<string | null>(null)
 
@@ -1808,14 +1811,10 @@ export default function App() {
     }
     getSettings()
       .then((s) => {
-        const allowed = isAndroid ? ['builtin'] : ['mpv', 'vlc']
+        const allowed = isAndroid ? ['builtin'] : ['builtin', 'mpv', 'vlc']
         const filtered = (s.detected_players ?? []).filter((p) => allowed.includes(p))
-        const available = filtered.length > 0 ? filtered : isAndroid ? ['builtin'] : []
-        const fallback = isAndroid
-          ? 'builtin'
-          : available.includes('mpv')
-            ? 'mpv'
-            : available[0] ?? 'mpv'
+        const available = filtered.length > 0 ? filtered : ['builtin']
+        const fallback = 'builtin'
         setPlayer(allowed.includes(s.default_player) ? s.default_player : fallback)
         setDetectedPlayers(available)
         setDownloadDir(s.download_dir)
@@ -1974,6 +1973,33 @@ export default function App() {
       showToast(String(e))
     }
   }
+
+  // Desktop built-in WebView player launch events from play_media.
+  useEffect(() => {
+    if (!inTauri || isAndroid) return
+    let unlisten: (() => void) | undefined
+    listen<BuiltinPlayPayload>('playora://builtin-play', (event) => {
+      setBuiltinSession(event.payload)
+    })
+      .then((fn) => {
+        unlisten = fn
+      })
+      .catch(() => {})
+    return () => {
+      unlisten?.()
+    }
+  }, [inTauri, isAndroid])
+
+  // Poll torrent stream progress while the desktop built-in player plays a torrent.
+  useEffect(() => {
+    if (isAndroid || !builtinSession || !torrentActive) return
+    const timer = window.setInterval(() => {
+      getTorrentStreamStatus()
+        .then(setTorrentStatus)
+        .catch(() => {})
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [isAndroid, builtinSession, torrentActive])
 
   // Active player bridge: poll the backend every 2s while Android built-in
   // or Desktop MPV/VLC is running. On Android, saves progress every 10s;
@@ -2194,6 +2220,7 @@ export default function App() {
     if (!selectedCatalog) {
       setPlayerPolling(false)
       setDesktopStartFailed(false)
+      setBuiltinSession((prev) => (prev && !prev.is_live && prev.subject_id !== '' ? null : prev))
       // Detail closed: the embedded video window goes away with it,
       // and a fresh title gets a fresh embedding attempt.
       teardownVideoEmbed(true)
@@ -3227,7 +3254,7 @@ export default function App() {
       }
       if (detailSeq !== detailSeqRef.current) return
       showToast(msg)
-      if ((isAndroid && player === 'builtin') || !isAndroid) {
+      if ((isAndroid && player === 'builtin') || (!isAndroid && player !== 'builtin')) {
         const hit = historyItems.find(
           (h) =>
             h.provider === prov &&
@@ -3440,7 +3467,7 @@ export default function App() {
       }
       if (detailSeq !== detailSeqRef.current || streamSeq !== streamSeqRef.current) return
       showToast(msg)
-      if ((isAndroid && player === 'builtin') || !isAndroid) {
+      if ((isAndroid && player === 'builtin') || (!isAndroid && player !== 'builtin')) {
         androidTrackRef.current = {
           provider: (res.served_by ?? item.id.provider) as ProviderKind,
           subjectId: res.served_id ?? item.id.value,
@@ -4487,7 +4514,7 @@ export default function App() {
   return (
     <div
       style={visualViewportHeight ? { height: `${visualViewportHeight}px` } : undefined}
-      className="h-[100dvh] w-screen flex flex-col linear-canvas text-[#F7F8F8] overflow-hidden select-none relative"
+      className="h-[100dvh] w-full flex flex-col linear-canvas text-[#F7F8F8] overflow-hidden select-none relative"
     >
       {/* Drifting Subtle Ambient Light Orbs — gradients only, NO filter
           blur: the radial gradients already fade to transparent, so the
@@ -4521,7 +4548,11 @@ export default function App() {
           a filled pill, other tabs icon-only) + red resume-play button that
           replaces the old round + button and resumes the last video watched. */}
       <header
-        className={`fixed bottom-3 inset-x-3 sm:static sm:pt-5 sm:px-6 items-center justify-center shrink-0 z-30 pointer-events-none pb-[env(safe-area-inset-bottom)] sm:pb-0 ${
+        className={`${
+          isAndroid
+            ? 'fixed bottom-3 inset-x-3 sm:static sm:pt-5 sm:px-6 pb-[env(safe-area-inset-bottom)] sm:pb-0'
+            : 'static pt-4 px-4 sm:pt-5 sm:px-6'
+        } items-center justify-center shrink-0 z-30 pointer-events-none ${
           keyboardOpen ? 'hidden sm:flex' : 'flex'
         }`}
       >
@@ -6735,7 +6766,7 @@ export default function App() {
                       {/* Everything player-related in ONE place — no
                           hunting across Settings / Advanced / the player. */}
                       <SettingsSection title="Player">
-                        {(isAndroid ? (['builtin'] as const) : (['mpv', 'vlc'] as const)).map(
+                        {(isAndroid ? (['builtin'] as const) : (['builtin', 'mpv', 'vlc'] as const)).map(
                           (p) => (
                             <SettingsOptionRow
                               key={p}
@@ -6743,9 +6774,11 @@ export default function App() {
                               hint={
                                 isAndroid
                                   ? 'Built-in Android Media3 player'
-                                  : p === 'mpv'
-                                    ? 'Built-in player — bundled with Playora, plays inside the app'
-                                    : 'External desktop player'
+                                  : p === 'builtin'
+                                    ? 'Built-in player — plays inside Playora with customisable controls'
+                                    : p === 'mpv'
+                                      ? 'External MPV player'
+                                      : 'External VLC player'
                               }
                               selected={player === p}
                               onSelect={() => persistSettings(p, provider, downloadDir)}
@@ -8334,6 +8367,65 @@ export default function App() {
           </motion.div>
         )}
       </AnimatePresence>
+      {/* Full-window Built-in WebView video player (Desktop) */}
+      {!isAndroid && builtinSession && (
+        <Suspense fallback={null}>
+          <BuiltinVideoPlayer
+            session={builtinSession}
+          playerPrefs={playerPrefs}
+          hasMpvFallback={detectedPlayers.includes('mpv')}
+          onClose={() => {
+            setBuiltinSession(null)
+            void stopTorrentIfActive()
+          }}
+          onNextEpisode={
+            builtinSession.next_season &&
+            builtinSession.next_episode &&
+            selectedCatalog &&
+            !builtinSession.is_live
+              ? () => void handlePlayNextEpisode()
+              : undefined
+          }
+          onPrevEpisode={
+            builtinSession.prev_season &&
+            builtinSession.prev_episode &&
+            selectedCatalog &&
+            !builtinSession.is_live
+              ? () => void handlePlayPrevEpisode()
+              : undefined
+          }
+          onFallbackMpv={() => {
+            const s = builtinSession
+            setBuiltinSession(null)
+            const useRelease = Boolean(selectedCatalog && !s.is_live && selectedRelease)
+            void playMedia({
+              player: 'mpv',
+              provider: s.provider,
+              subject_id: s.subject_id,
+              title: s.title,
+              cover_url: s.cover_url,
+              media_type: s.media_type,
+              year: s.year,
+              season: s.season,
+              episode: s.episode,
+              release: useRelease ? selectedRelease : null,
+              direct_url: useRelease ? null : s.stream_url,
+              subtitle_url: useRelease ? (selectedSubtitle?.url ?? null) : null,
+              resume_seconds: s.resume_seconds || null,
+            })
+              .then((msg) => {
+                showToast(msg)
+                if (selectedCatalog && !s.is_live) setPlayerPolling(true)
+              })
+              .catch((err) => showToast(String(err)))
+          }}
+          onUpdatePrefs={updatePlayerPrefs}
+            onProgressSaved={() => {
+              getHistory().then(setHistoryItems).catch(() => {})
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }
