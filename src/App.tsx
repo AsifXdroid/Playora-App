@@ -55,6 +55,10 @@ import {
   getPlayerState,
   getDesktopTracks,
   desktopPlayerControl,
+  prepareVideoEmbed,
+  setVideoViewport,
+  destroyVideoEmbed,
+  VideoViewportRect,
   DesktopPlayerTracks,
   DesktopTrack,
   getPreviewToken,
@@ -1395,6 +1399,78 @@ export default function App() {
     setDesktopStartFailed(false)
   }
 
+  // In-window desktop video (Linux/X11): the video plays inside the
+  // app, in an X11 child window over the viewport div below, instead
+  // of mpv's own separate window. showVideoViewport mounts the div,
+  // embedActive means the backend child window exists. Any failure
+  // (Wayland, geometry mismatch, no X11) falls back to a separate
+  // mpv window — never a hard error. embedDisabledRef remembers a
+  // launch that failed while embedded, so Retry plays separate-window
+  // instead of failing the same way again; it resets on detail close.
+  const [showVideoViewport, setShowVideoViewport] = useState(false)
+  const [embedActive, setEmbedActive] = useState(false)
+  const videoViewportRef = useRef<HTMLDivElement | null>(null)
+  const embedActiveRef = useRef(false)
+  const embedDisabledRef = useRef(false)
+  const lastViewportRectRef = useRef<VideoViewportRect | null>(null)
+  const setEmbedActiveBoth = (v: boolean) => {
+    embedActiveRef.current = v
+    setEmbedActive(v)
+  }
+  const measureVideoViewport = (): VideoViewportRect | null => {
+    const el = videoViewportRef.current
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    const dpr = window.devicePixelRatio || 1
+    return {
+      x: Math.round(r.left * dpr),
+      y: Math.round(r.top * dpr),
+      width: Math.max(1, Math.round(r.width * dpr)),
+      height: Math.max(1, Math.round(r.height * dpr)),
+      inner_width: Math.round(window.innerWidth * dpr),
+      inner_height: Math.round(window.innerHeight * dpr),
+    }
+  }
+  // Mount the viewport div, measure it, and ask the backend to create
+  // the X11 child window over it. Returns true when the video will
+  // play inside the app. False (fallback) unmounts the div again so
+  // no empty black box is left behind.
+  const prepareEmbedForPlayback = async (): Promise<boolean> => {
+    if (isAndroid || player !== 'mpv' || embedDisabledRef.current) return false
+    setShowVideoViewport(true)
+    // Two frames so the div is laid out before measuring it.
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+    })
+    const rect = measureVideoViewport()
+    if (!rect) {
+      setShowVideoViewport(false)
+      return false
+    }
+    try {
+      await prepareVideoEmbed(rect)
+      lastViewportRectRef.current = rect
+      setEmbedActiveBoth(true)
+      return true
+    } catch {
+      setShowVideoViewport(false)
+      return false
+    }
+  }
+  // Hide the viewport div; destroy the backend child window too when
+  // asked (detail closed / launch failed). When playback just ended,
+  // the child is only unmapped, not destroyed, so the next Play reuses
+  // it without a fresh prepare round-trip.
+  const teardownVideoEmbed = (destroyBackend: boolean) => {
+    setShowVideoViewport(false)
+    setEmbedActiveBoth(false)
+    if (destroyBackend) {
+      void destroyVideoEmbed().catch(() => {})
+    } else if (lastViewportRectRef.current) {
+      void setVideoViewport(lastViewportRectRef.current, false).catch(() => {})
+    }
+  }
+
   // In-app torrent streaming: true while a torrent stream feeds the
   // player. The ref mirrors the state for the polling interval, which
   // must not restart every time the status updates.
@@ -2044,9 +2120,58 @@ export default function App() {
       desktopStartingRef.current = false
       setDesktopStarting(false)
       setDesktopStartFailed(true)
+      // The embedded launch itself failed (mpv never attached): drop
+      // the child window and remember not to embed on Retry, so the
+      // next attempt plays in a separate window instead of failing
+      // the same way again.
+      if (embedActiveRef.current) {
+        teardownVideoEmbed(true)
+        embedDisabledRef.current = true
+      }
     }, 30_000)
     return () => window.clearTimeout(timer)
   }, [desktopStarting])
+
+  // In-window video: keep the X11 child window over the viewport div
+  // while it is shown — on window resize, page scroll, or layout
+  // change. Hidden (unmapped, audio continues) while the viewport is
+  // scrolled out of view; mapped again when it comes back.
+  useEffect(() => {
+    if (!showVideoViewport || isAndroid) return
+    let raf = 0
+    let lastKey = ''
+    const report = () => {
+      raf = 0
+      const rect = measureVideoViewport()
+      if (!rect) return
+      const key = `${rect.x},${rect.y},${rect.width},${rect.height}`
+      const el = videoViewportRef.current
+      const visible =
+        !!el &&
+        el.getBoundingClientRect().bottom > 0 &&
+        el.getBoundingClientRect().top < window.innerHeight
+      // Move even when hidden (scrolling changes the rect), so the
+      // window is already in the right place when it comes back.
+      if (key === lastKey && visible) return
+      lastKey = key
+      lastViewportRectRef.current = rect
+      void setVideoViewport(rect, visible).catch(() => {})
+    }
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(report)
+    }
+    const ro = new ResizeObserver(schedule)
+    if (videoViewportRef.current) ro.observe(videoViewportRef.current)
+    window.addEventListener('resize', schedule)
+    window.addEventListener('scroll', schedule, true)
+    schedule()
+    return () => {
+      if (raf) cancelAnimationFrame(raf)
+      ro.disconnect()
+      window.removeEventListener('resize', schedule)
+      window.removeEventListener('scroll', schedule, true)
+    }
+  }, [showVideoViewport, isAndroid])
 
   // Player polling stopped (closed / ended / detail left): the
   // desktop loading state ends with it.
@@ -2054,6 +2179,11 @@ export default function App() {
     if (!playerPolling) {
       desktopStartingRef.current = false
       setDesktopStarting(false)
+      // Playback ended: hide the viewport and unmap the child window,
+      // but keep it alive — the next Play reuses it. Destroying here
+      // would race the next-episode launch, which prepares again
+      // before its own playMedia call.
+      if (showVideoViewport) teardownVideoEmbed(false)
     }
   }, [playerPolling])
 
@@ -2064,6 +2194,10 @@ export default function App() {
     if (!selectedCatalog) {
       setPlayerPolling(false)
       setDesktopStartFailed(false)
+      // Detail closed: the embedded video window goes away with it,
+      // and a fresh title gets a fresh embedding attempt.
+      teardownVideoEmbed(true)
+      embedDisabledRef.current = false
       if (torrentActiveRef.current) void stopTorrentIfActive()
     }
   }, [selectedCatalog])
@@ -3074,6 +3208,12 @@ export default function App() {
         all_releases: allReleases,
       }
 
+      // Desktop mpv: try in-window playback first — the video renders
+      // inside the app over the viewport div. Any failure falls back
+      // to a separate mpv window; playMedia runs either way.
+      if (!isAndroid && player === 'mpv') {
+        await prepareEmbedForPlayback()
+      }
       const msg = await playMedia({
         ...req,
         player,
@@ -3108,6 +3248,9 @@ export default function App() {
         markDesktopStarting()
       }
     } catch (e) {
+      // Launch failed: drop the embedded video window too, so a
+      // later Play starts from a clean state.
+      teardownVideoEmbed(true)
       // If the player failed to launch after the torrent stream started,
       // stop the stream so it doesn't keep downloading unseen. Direct
       // stop (not stopTorrentIfActive): the active flag is only set
@@ -3280,6 +3423,11 @@ export default function App() {
         quality: cappedQuality(nextRel.quality, playerPrefs.quality),
         all_releases: res.releases,
       }
+      // Next/previous episode: same in-window prepare as handlePlay —
+      // the existing embedded window is reused when there is one.
+      if (!isAndroid && player === 'mpv') {
+        await prepareEmbedForPlayback()
+      }
       const msg = await playMedia({
         ...req,
         player,
@@ -3306,6 +3454,8 @@ export default function App() {
         markDesktopStarting()
       }
     } catch (e) {
+      // Episode switch failed: drop the embedded video window too.
+      teardownVideoEmbed(true)
       if (nextDirectUrl) {
         torrentActiveRef.current = false
         setTorrentActive(false)
@@ -4921,6 +5071,23 @@ export default function App() {
                       </div>
                     )}
 
+
+                    {/* In-window desktop video (Linux/X11): the black
+                        box the X11 child window sits over — mpv draws
+                        inside it, so the video plays inside the app
+                        instead of a separate window. Square corners on
+                        purpose: the native window is rectangular. The
+                        controls panel below stays plain HTML, always
+                        clickable above the video. Hidden until the
+                        embed is ready; gone entirely on fallback. */}
+                    {!isAndroid && showVideoViewport && (
+                      <div
+                        ref={videoViewportRef}
+                        className="mt-4 aspect-video w-full bg-black"
+                        style={{ visibility: embedActive ? 'visible' : 'hidden' }}
+                        aria-hidden="true"
+                      />
+                    )}
 
                     {/* Desktop player loading: from Play until mpv
                         reports real playback. Before this, tapping Play
@@ -6576,7 +6743,9 @@ export default function App() {
                               hint={
                                 isAndroid
                                   ? 'Built-in Android Media3 player'
-                                  : 'External desktop player'
+                                  : p === 'mpv'
+                                    ? 'Built-in player — bundled with Playora, plays inside the app'
+                                    : 'External desktop player'
                               }
                               selected={player === p}
                               onSelect={() => persistSettings(p, provider, downloadDir)}
