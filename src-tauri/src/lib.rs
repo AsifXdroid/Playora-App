@@ -129,6 +129,44 @@ async fn persist_downloads(
     }
 }
 
+/// Normalise a stored download status to plain words. Old builds saved
+/// raw Rust/OS errors ("Failed: Could not save the downloaded file: No
+/// such file or directory (os error 2)"); the user must never see an
+/// "(os error N)" string. Only the displayed text changes.
+fn plain_failed_status(status: &str) -> String {
+    let Some(raw) = status.strip_prefix("Failed:") else {
+        return status.to_string();
+    };
+    let raw = raw.trim();
+    let low = raw.to_lowercase();
+    if low.contains("could not save")
+        || low.contains("couldn't save")
+        || low.contains("no space")
+        || low.contains("storage full")
+        || low.contains("storagefull")
+        || low.contains("os error 28")
+    {
+        if low.contains("no space")
+            || low.contains("storage full")
+            || low.contains("storagefull")
+            || low.contains("os error 28")
+        {
+            return "Failed: Couldn't save — your storage may be full".to_string();
+        }
+        return "Failed: Couldn't save the finished file".to_string();
+    }
+    // Any other raw OS error: drop the "(os error N)" tail, keep the words.
+    let cleaned = match raw.find("(os error") {
+        Some(idx) => raw[..idx].trim(),
+        None => raw,
+    };
+    if cleaned.is_empty() {
+        "Failed".to_string()
+    } else {
+        format!("Failed: {cleaned}")
+    }
+}
+
 async fn restore_downloads(state: &AppState) {
     {
         let list = state.downloads.lock().await;
@@ -157,6 +195,11 @@ async fn restore_downloads(state: &AppState) {
             p.item.status = "Paused".to_string();
             p.item.bytes_per_second = 0.0;
         }
+        // Old builds stored raw OS errors as the status — normalise to
+        // plain words at restore. Only the displayed text changes; id
+        // and dest are untouched. (The "Failed" prefix is kept, so the
+        // dedup ranking below still treats it as failed.)
+        p.item.status = plain_failed_status(&p.item.status);
         // Entries saved before the Playora rename point at the old
         // public folder — the files moved, so rewrite the path.
         #[cfg(target_os = "android")]
