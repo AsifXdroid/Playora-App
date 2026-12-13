@@ -753,6 +753,39 @@ export async function getDesktopTracks(): Promise<DesktopPlayerTracks> {
   return invoke<DesktopPlayerTracks>('get_desktop_tracks')
 }
 
+// --- In-window desktop video (Linux/X11) -----------------------
+// The video viewport's rectangle in physical pixels (CSS px *
+// devicePixelRatio), plus the full webview size for the backend's
+// geometry self-check. Any failure means embedding is unavailable
+// (Wayland, geometry mismatch, no X11) and playback falls back to a
+// separate mpv window.
+export interface VideoViewportRect {
+  x: number
+  y: number
+  width: number
+  height: number
+  inner_width: number
+  inner_height: number
+}
+
+/** Create (or reuse) the X11 child window mpv draws into; returns its XID. */
+export async function prepareVideoEmbed(rect: VideoViewportRect): Promise<number> {
+  return invoke<number>('prepare_video_embed', { rect })
+}
+
+/** Move/resize the embedded video window; hide it when scrolled out of view. */
+export async function setVideoViewport(
+  rect: VideoViewportRect,
+  visible: boolean,
+): Promise<void> {
+  return invoke<void>('set_video_viewport', { rect, visible })
+}
+
+/** Destroy the embedded video window. */
+export async function destroyVideoEmbed(): Promise<void> {
+  return invoke<void>('destroy_video_embed')
+}
+
 export async function desktopPlayerControl(
   action: string,
   value?: number,
