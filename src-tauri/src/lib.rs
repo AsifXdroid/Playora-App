@@ -4,6 +4,8 @@ mod mpv_ipc;
 mod preview_channel;
 mod stream_proxy;
 mod torrent_stream;
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+mod xembed;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1258,6 +1260,18 @@ async fn play_media(
             // Hindi first, like the Android player; mpv falls back to
             // the file default when no Hindi track exists.
             extra_mpv_args.push("--alang=hin,hi,eng,en".to_string());
+            // In-window playback (Linux/X11): the frontend prepared an
+            // X11 child window over the video viewport — mpv draws into
+            // it instead of opening its own window. --osc=no also tells
+            // the core player code to skip its default --osc=yes, so
+            // mpv's own controls never draw over the video; our HTML
+            // panel is the controls. No embed prepared (Wayland, or
+            // prepare failed) means a separate mpv window, as before.
+            #[cfg(all(target_os = "linux", not(target_os = "android")))]
+            if let Some(child) = xembed::active_child() {
+                extra_mpv_args.push(format!("--wid={child}"));
+                extra_mpv_args.push("--osc=no".to_string());
+            }
             extra_mpv_args.push(format!("--force-media-title={display_title}"));
             let vol_pct = (vol * 100.0).round() as i32;
             extra_mpv_args.push(format!("--volume={vol_pct}"));
@@ -3164,6 +3178,56 @@ fn desktop_player_control(
     Err("Desktop player control is not available on Android".to_string())
 }
 
+/// In-window desktop video (Linux/X11 only): create or reuse the X11
+/// child window mpv draws into, over the frontend video viewport.
+/// Returns the child XID. Any error means embedding is unavailable
+/// (Wayland, geometry mismatch, no X11) and the frontend falls back
+/// to the separate mpv window — never a hard failure.
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[tauri::command]
+fn prepare_video_embed(
+    app: tauri::AppHandle,
+    rect: xembed::ViewportRect,
+) -> Result<u64, String> {
+    xembed::prepare(&app, rect)
+}
+
+/// Move/resize the embedded video window over the viewport, and map
+/// or unmap it (hidden while scrolled out of view; audio continues).
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[tauri::command]
+fn set_video_viewport(rect: xembed::ViewportRect, visible: bool) -> Result<(), String> {
+    xembed::set_rect(rect, visible)
+}
+
+/// Destroy the embedded video window (detail closed / playback failed).
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[tauri::command]
+fn destroy_video_embed() {
+    xembed::destroy()
+}
+
+// Other platforms have no X11 window to embed into: the same commands
+// exist so the frontend needs no platform check — they just refuse,
+// and playback falls back to a separate mpv window.
+#[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+#[tauri::command]
+fn prepare_video_embed(rect: serde_json::Value) -> Result<u64, String> {
+    let _ = rect;
+    Err("In-window video is only available on Linux (X11)".to_string())
+}
+
+#[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+#[tauri::command]
+fn set_video_viewport(rect: serde_json::Value, visible: bool) -> Result<(), String> {
+    let _ = (rect, visible);
+    Err("In-window video is only available on Linux (X11)".to_string())
+}
+
+#[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+#[tauri::command]
+fn destroy_video_embed() {}
+
 #[cfg(target_os = "android")]
 fn init_android_player_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("android-player")
@@ -3260,6 +3324,9 @@ pub fn run() {
             get_player_state,
             get_desktop_tracks,
             desktop_player_control,
+            prepare_video_embed,
+            set_video_viewport,
+            destroy_video_embed,
             app_update::check_app_update,
             app_update::download_app_update,
             app_update::install_app_update,
