@@ -112,6 +112,9 @@ import { getMaxRefreshRate, setRefreshRate, type RefreshRateMode } from './api/r
 import { MOCK_MEDIA } from './data/mockMedia'
 import { PosterArt } from './components/PosterArt'
 import { LiquidGlass } from './components/LiquidGlass'
+import { MagneticButton } from './components/beui/magnetic-button'
+import { SlideConfirm } from './components/bencho/SlideConfirm'
+import { PopInNumber } from './components/PopInNumber'
 
 const BuiltinVideoPlayer = lazy(() =>
   import('./components/BuiltinVideoPlayer').then((m) => ({ default: m.BuiltinVideoPlayer })),
@@ -132,11 +135,27 @@ type BrowseFilter = 'all' | 'movie' | 'series' | 'anime' | 'favorites' | 'live'
 
 const SPRING_SOFT = { type: 'spring' as const, stiffness: 360, damping: 32, mass: 0.85 }
 const SPRING_SNAPPY = { type: 'spring' as const, stiffness: 460, damping: 34, mass: 0.75 }
+// transitions.dev 08 page side-by-side tokens (src/index.css): the list ↔
+// detail navigation slides 8px with a 3px cross-blur over 250ms, same ease.
+// The exiting page leaves left while the new one enters from the right.
 const PAGE_TRANSITION = {
-  initial: { opacity: 0, y: 10 },
-  animate: { opacity: 1, y: 0 },
-  exit: { opacity: 0, y: -6 },
-  transition: { duration: 0.28, ease: [0.22, 1, 0.36, 1] as const },
+  initial: { opacity: 0, x: 8, filter: 'blur(3px)' },
+  animate: { opacity: 1, x: 0, filter: 'blur(0px)' },
+  exit: { opacity: 0, x: -8, filter: 'blur(3px)' },
+  transition: { duration: 0.25, ease: [0.22, 1, 0.36, 1] as const },
+}
+// transitions.dev 06 modal tokens (src/index.css): modals scale up from
+// 0.96 over 250ms and close faster (150ms) back to 0.96, same ease.
+// Used by the confirm dialog and the download options sheet.
+const MODAL_TRANSITION = {
+  initial: { opacity: 0, scale: 0.96 },
+  animate: { opacity: 1, scale: 1 },
+  exit: {
+    opacity: 0,
+    scale: 0.96,
+    transition: { duration: 0.15, ease: [0.22, 1, 0.36, 1] as const },
+  },
+  transition: { duration: 0.25, ease: [0.22, 1, 0.36, 1] as const },
 }
 
 const PROVIDERS: { id: ProviderKind; label: string }[] = [
@@ -1690,6 +1709,10 @@ export default function App() {
     title: string
     body: string
     confirmLabel: string
+    // Destructive confirms (delete a download / file) use the Bencho
+    // slide-to-confirm instead of a tap button, so a stray tap can't
+    // delete anything. Everything else keeps the plain button.
+    destructive?: boolean
     onConfirm: () => void
     onCancel?: () => void
   } | null>(null)
@@ -1767,14 +1790,28 @@ export default function App() {
   const prevKeyboardOpenRef = useRef(false)
 
   const toastTimerRef = useRef<number | null>(null)
+  const toastCloseTimerRef = useRef<number | null>(null)
+  // transitions.dev 22 toast: the toast is pure CSS (.t-toast in
+  // src/index.css). `toastClosing` drops `.is-open` so the faster close
+  // clock (250ms) runs before the toast unmounts.
+  const [toastClosing, setToastClosing] = useState(false)
   const showToast = (msg: string) => {
-    setToast(msg)
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current)
     }
+    if (toastCloseTimerRef.current !== null) {
+      window.clearTimeout(toastCloseTimerRef.current)
+    }
+    setToastClosing(false)
+    setToast(msg)
     toastTimerRef.current = window.setTimeout(() => {
       toastTimerRef.current = null
-      setToast(null)
+      setToastClosing(true)
+      toastCloseTimerRef.current = window.setTimeout(() => {
+        toastCloseTimerRef.current = null
+        setToastClosing(false)
+        setToast(null)
+      }, 250)
     }, 3000)
   }
 
@@ -4712,15 +4749,18 @@ export default function App() {
               )
             })}
           </nav>
-          <button
+          {/* beUI magnetic button: pulls toward the cursor on desktop
+              (off on touch / reduced motion), spring press on tap. */}
+          <MagneticButton
             onClick={handleResumeLast}
             disabled={!lastWatched}
             title={lastWatched ? `Resume ${lastWatched.title}` : 'Nothing watched yet'}
             aria-label="Resume last watched"
-            className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-[#FF3B30] hover:bg-[#ff5147] disabled:opacity-40 disabled:pointer-events-none text-white flex items-center justify-center shadow-[0_10px_28px_rgba(255,59,48,0.45)] transition-all active:scale-95 shrink-0"
+            magneticClassName="shrink-0"
+            className="w-12 h-12 sm:w-14 sm:h-14 bg-[#FF3B30] hover:bg-[#ff5147] disabled:opacity-40 text-white shadow-[0_10px_28px_rgba(255,59,48,0.45)]"
           >
             <Play className="w-5 h-5 fill-current ml-0.5" />
-          </button>
+          </MagneticButton>
         </div>
       </header>
 
@@ -5054,14 +5094,14 @@ export default function App() {
                     })()}
 
                     <div className="flex flex-wrap items-center gap-2.5 mt-7 min-w-0 max-w-full">
-                      <motion.button
+                      {/* beUI magnetic button: the main Play action. Spring
+                          press (0.97) on tap; magnetic pull on desktop
+                          hover only — on touch it is a plain button. */}
+                      <MagneticButton
                         autoFocus={!isAndroid}
-                        whileHover={{ scale: 1.02 }}
-                        whileTap={{ scale: 0.97 }}
-                        transition={SPRING_SNAPPY}
                         onClick={() => handlePlay()}
                         disabled={launchingPlayer || detailsLoading || !details}
-                        className="h-9 px-5 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 disabled:opacity-60 text-xs font-medium inline-flex items-center gap-2 transition-colors shadow-lg"
+                        className="h-9 px-5 text-xs shadow-lg disabled:opacity-60"
                       >
                         {launchingPlayer || streamsLoading || detailsLoading ? (
                           <PillLoader />
@@ -5079,7 +5119,7 @@ export default function App() {
                                 : selectedRelease && isTorrentRelease(selectedRelease)
                                   ? 'Play in torrent app'
                                   : `Play in ${formatPlayerName(player)}`}
-                      </motion.button>
+                      </MagneticButton>
 
                       {activeSeasons.length > 0 && (
                         <motion.button
@@ -5730,18 +5770,23 @@ export default function App() {
                           {homeSearching && homeResults.length === 0 && (
                             <div className="py-1">
                               <PillLoader label="Searching…" />
-                              {Array.from({ length: 4 }).map((_, i) => (
-                                <div
-                                  key={i}
-                                  className="px-3 py-2.5 flex items-center gap-3"
-                                >
-                                  <div className="w-7 h-10 rounded-md bg-white/[0.08] animate-pulse shrink-0" />
-                                  <div className="flex-1 min-w-0 space-y-2">
-                                    <div className="h-2.5 w-3/4 rounded bg-white/[0.08] animate-pulse" />
-                                    <div className="h-2 w-1/3 rounded bg-white/[0.06] animate-pulse" />
+                              <div
+                                className="t-skel-skeleton is-pulsing"
+                                style={{ '--pulse-count': 'infinite' } as React.CSSProperties}
+                              >
+                                {Array.from({ length: 4 }).map((_, i) => (
+                                  <div
+                                    key={i}
+                                    className="px-3 py-2.5 flex items-center gap-3"
+                                  >
+                                    <div className="w-7 h-10 rounded-md bg-white/[0.08] shrink-0" />
+                                    <div className="flex-1 min-w-0 space-y-2">
+                                      <div className="h-2.5 w-3/4 rounded bg-white/[0.08]" />
+                                      <div className="h-2 w-1/3 rounded bg-white/[0.06]" />
+                                    </div>
                                   </div>
-                                </div>
-                              ))}
+                                ))}
+                              </div>
                             </div>
                           )}
                           {!homeSearching && homeResults.length === 0 && (
@@ -6228,11 +6273,19 @@ export default function App() {
                       : 'Loading…'
                   }
                 />
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+                {/* transitions.dev 14 skeleton pulse: the grid itself is
+                    the pulsing skeleton layer; --pulse-count is infinite
+                    here because the load has no known end (the snippet's
+                    default of 1 pulse is for a reveal that follows at
+                    once). */}
+                <div
+                  className="t-skel-skeleton is-pulsing grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4"
+                  style={{ '--pulse-count': 'infinite' } as React.CSSProperties}
+                >
                   {Array.from({ length: 10 }).map((_, i) => (
                     <div
                       key={i}
-                      className="aspect-[2/3] rounded-[22px] bg-white/[0.06] animate-pulse"
+                      className="aspect-[2/3] rounded-[22px] bg-white/[0.06]"
                     />
                   ))}
                 </div>
@@ -6340,7 +6393,9 @@ export default function App() {
                     </button>
                   </div>
                   <span className="text-xs font-normal text-[#8A8F98] whitespace-nowrap">
-                    {selectedHistoryKeys.length} selected
+                    {/* transitions.dev 02 number pop-in: the count swaps on
+                        a drum when items are selected / deselected. */}
+                    <PopInNumber value={selectedHistoryKeys.length} /> selected
                   </span>
                   <div className="flex justify-end">
                     <button
@@ -6636,6 +6691,7 @@ export default function App() {
                                     title: 'Delete this download?',
                                     body: `“${clean.title}${clean.year ? ` (${clean.year})` : ''}” and its file will be deleted from this device.`,
                                     confirmLabel: 'Delete',
+                                    destructive: true,
                                     onConfirm: () =>
                                       deleteDownload(dl.id, true)
                                         .then(() => {
@@ -6797,6 +6853,7 @@ export default function App() {
                                     title: 'Delete this file?',
                                     body: `“${file.title}” will be deleted from this device.`,
                                     confirmLabel: 'Delete',
+                                    destructive: true,
                                     onConfirm: () =>
                                       deleteLocalFile(file.path)
                                         .then(() => {
@@ -7897,22 +7954,18 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* Spring Toast */}
-      <AnimatePresence>
-        {toast && (
-          <motion.div
-            initial={{ opacity: 0, y: 16, scale: 0.94 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 12, scale: 0.95 }}
-            transition={SPRING_SNAPPY}
-            className="fixed bottom-20 sm:bottom-6 inset-x-4 sm:inset-x-auto sm:right-6 z-50 flex justify-center sm:block"
-          >
-            <div className="liquid-glass-pill rounded-full px-4 py-2.5 text-xs text-white">
-              {toast}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {/* transitions.dev 22 toast: pure CSS (.t-toast in src/index.css) —
+          rises 16px with fade + cross-blur, slower in (350ms) than out
+          (250ms). showToast drops .is-open first, then unmounts. */}
+      {toast && (
+        <div
+          className={`t-toast ${toastClosing ? '' : 'is-open'} fixed bottom-20 sm:bottom-6 inset-x-4 sm:inset-x-auto sm:right-6 z-50 flex justify-center sm:block`}
+        >
+          <div className="liquid-glass-pill rounded-full px-4 py-2.5 text-xs text-white">
+            {toast}
+          </div>
+        </div>
+      )}
 
       {showUpdatePopup && updateInfo && (
         <UpdateNotificationPopup
@@ -8251,10 +8304,7 @@ export default function App() {
             onClick={() => setDownloadSheetOpen(false)}
           >
             <motion.div
-              initial={{ opacity: 0, y: 24, scale: 0.98 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 16, scale: 0.98 }}
-              transition={SPRING_SOFT}
+              {...MODAL_TRANSITION}
               className="liquid-glass-pill w-full max-w-md max-h-[86dvh] rounded-[26px] flex flex-col overflow-hidden shadow-2xl"
               onClick={(e) => e.stopPropagation()}
               role="dialog"
@@ -8484,14 +8534,15 @@ export default function App() {
                       : ''}
                   </p>
                 )}
-                <button
+                {/* beUI magnetic button: the sheet's primary action. */}
+                <MagneticButton
                   onClick={confirmDownloadPick}
                   disabled={!downloadPick}
-                  className="w-full h-12 rounded-full bg-white text-[#08090A] text-sm font-semibold hover:bg-zinc-200 active:scale-[0.98] transition disabled:opacity-40 disabled:pointer-events-none inline-flex items-center justify-center gap-2"
+                  className="w-full h-12 text-sm font-semibold disabled:opacity-40"
                 >
                   <Download className="w-4 h-4" />
                   Download
-                </button>
+                </MagneticButton>
                 <button
                   onClick={() => setDownloadSheetOpen(false)}
                   className="mt-1.5 w-full h-9 rounded-full text-xs text-[#8A8F98] hover:text-white transition-colors"
@@ -8519,26 +8570,42 @@ export default function App() {
             }}
           >
             <motion.div
-              initial={{ opacity: 0, y: 16, scale: 0.97 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 12, scale: 0.97 }}
-              transition={SPRING_SNAPPY}
+              {...MODAL_TRANSITION}
               className="w-full max-w-sm rounded-[22px] bg-[#141518] border border-white/[0.1] p-5 space-y-3 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
               <p className="text-sm font-medium text-white">{confirmAction.title}</p>
               <p className="text-xs text-[#8A8F98] leading-relaxed">{confirmAction.body}</p>
               <div className="flex flex-col gap-2 pt-1">
-                <button
-                  onClick={() => {
-                    const action = confirmAction.onConfirm
-                    setConfirmAction(null)
-                    action()
-                  }}
-                  className="h-10 rounded-full bg-[#FF3B30] hover:bg-[#ff5147] text-white text-xs font-medium transition-colors"
-                >
-                  {confirmAction.confirmLabel}
-                </button>
+                {confirmAction.destructive ? (
+                  /* Bencho slide to confirm: a stray tap can't delete —
+                     the handle has to be dragged all the way across.
+                     240px so it fits a 320px phone inside this dialog. */
+                  <div className="flex justify-center pt-1">
+                    <SlideConfirm
+                      width={240}
+                      label="Slide to delete"
+                      doneLabel="Deleted"
+                      tone="danger"
+                      onConfirm={() => {
+                        const action = confirmAction.onConfirm
+                        setConfirmAction(null)
+                        action()
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <MagneticButton
+                    onClick={() => {
+                      const action = confirmAction.onConfirm
+                      setConfirmAction(null)
+                      action()
+                    }}
+                    className="h-10 text-xs bg-[#FF3B30] hover:bg-[#ff5147] text-white"
+                  >
+                    {confirmAction.confirmLabel}
+                  </MagneticButton>
+                )}
                 <button
                   onClick={() => {
                     confirmAction.onCancel?.()
