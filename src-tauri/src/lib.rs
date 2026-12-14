@@ -3221,7 +3221,20 @@ fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
     let dl_dir = moviebox_tui::service::resolve_download_dir(
         cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
     );
+    // Fresh-install default player: on desktop the inbuilt WebView player
+    // is crash-prone, so prefer a detected external player (mpv first,
+    // then vlc) and only fall back to "builtin" when neither is installed.
+    // Android always uses "builtin" (its detected list holds only that).
+    #[cfg(target_os = "android")]
     let fallback_player = builtin_player_name();
+    #[cfg(not(target_os = "android"))]
+    let fallback_player = if detected.iter().any(|p| p == "mpv") {
+        "mpv".to_string()
+    } else if detected.iter().any(|p| p == "vlc") {
+        "vlc".to_string()
+    } else {
+        builtin_player_name()
+    };
 
     Ok(UiSettings {
         default_player: cfg
