@@ -6,11 +6,13 @@
 // (the original hardcodes "Slide to confirm" / "Confirmed"), `tone`
 // (`danger` paints the handle red for destructive confirms, via the block's
 // own --bencho-fill-on token scoped to this instance), and `width`.
-// The drag physics, morph and comments are the block's own, unchanged.
+// The drag physics are the block's own, unchanged. The done morph is
+// Playora's own: on commit the track collapses to a circle and a tick
+// draws in (the block's unfurl is gone).
 import "./SlideConfirm.css";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { animate, motion, useMotionValue, useTransform } from "framer-motion";
-import { ArrowRight, Check } from "lucide-react";
+import { ArrowRight } from "lucide-react";
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
@@ -84,18 +86,15 @@ export function SlideConfirm({
 
   const x = useMotionValue(0);
   /* ── where the handle planted itself ─────────────────────
-     Zero except while it is unfurling, and then it is the
-     offset the handle had when it committed. The width is
-     `GRIP + (anchor - x)`, so PAD + x + width comes to
-     PAD + GRIP + anchor — a number with no x in it. The right
-     edge is therefore stationary BY ARITHMETIC rather than by
-     two animations agreeing. */
+     Zero always now: the done morph collapses the track
+     instead of unfurling the handle, so nothing is ever
+     anchored. Kept because `wide` below is derived from it. */
   const anchor = useMotionValue(0);
   /* ── the settle ──────────────────────────────────────────
-     The unfurl ends with the handle exactly filling the track
-     and nothing else happening, which reads as the animation
-     stopping rather than as the thing landing. A dip of about
-     three per cent and back gives it somewhere to arrive. */
+     The commit ends with the track a circle and the tick drawn
+     in, which reads as the animation stopping rather than as
+     the thing landing. A dip of about three per cent and back
+     gives it somewhere to arrive. */
   const pulse = useMotionValue(1);
   /* the arrow's own fade, so it can leave on the COMMIT rather
      than on x — see where it is read */
@@ -109,6 +108,12 @@ export function SlideConfirm({
      changes. Nothing here has to be told the width moved. */
   const span = clamp(Math.round(width), MIN, MAX);
   const TRAVEL = span - PAD * 2 - GRIP;
+
+  /* ── the track's own width, for the done morph ───────────
+     At rest it is the span; on commit it animates to H, so the
+     whole control collapses to a circle centred in the space
+     the pill occupied. The reset animates it back to the span. */
+  const trackW = useMotionValue(span);
 
   const r = clamp(corner, 0, CORNER);
   /* ── the handle's corner is DERIVED ──────────────────────
@@ -200,10 +205,11 @@ export function SlideConfirm({
   const wash = useTransform(seen, (v) => v + GRIP);
   const say = useTransform(seen, [0, TRAVEL * 0.55], [1, 0]);
   /* ── AND IT ANSWERS THE COMMIT, not just x ───────────────
-     Read off x alone this faded back IN during the unfurl:
-     committing sends x home to zero, so the arrow reappeared
-     underneath the word it had just been replaced by. `shown`
-     is switched by the commit itself. */
+     Read off x alone the arrow would come back during the
+     reset while the tick is still showing: x rides home to
+     zero, so the arrow's fade — read off x — rises as the
+     track widens. `shown` is switched by the commit itself,
+     so the arrow stays away until the reset is under way. */
   const arrow = useTransform([seen, shown], ([v, on]: number[]) =>
     on * clamp(1 - (v - TRAVEL * 0.55) / (TRAVEL * 0.4), 0, 1));
 
@@ -228,38 +234,37 @@ export function SlideConfirm({
   };
 
   const finish = () => {
+    if (done) return;
     setDone(true);
     /* Playora: the commit fires the action once, at the commit. */
     onConfirm?.();
-    /* ── x goes to ZERO, and that is the whole morph ────────
-       The handle is placed by `x` and sized by `width`, and on
-       commit they move by the same amount in opposite
-       directions: x loses TRAVEL, width gains it. Their sum is
-       the right edge, so the right edge does not move — the
-       handle plants itself where it arrived and opens out
-       behind it. Both values ride the same spring, which is
-       what keeps them in step frame by frame rather than
-       merely landing together. */
-    anchor.set(x.get());
+    /* ── the track becomes a CIRCLE, and a tick draws in ────
+       The track's width animates from the span to H, centred
+       by auto margins, so the whole pill collapses into a
+       circle where it stood. The wash (ink, full track width)
+       covers the visible circle, the handle at the far end is
+       clipped out of sight by the track's overflow, and the
+       tick — slab-coloured, drawn by pathLength — lands on
+       top of it. `x` is left at the mark: the label and arrow
+       are already faded, and the reset sends it home. */
     animate(shown, 0, { duration: 0.16 });
-    animate(x, 0, spring);
+    animate(trackW, H, { type: "spring", stiffness: 380, damping: 34, mass: 0.9 });
     animate(pulse, [1, 0.974, 1], {
       duration: 0.42,
       times: [0, 0.62, 1],
       ease: [0.33, 0.55, 0.2, 1],
-      /* a beat behind the unfurl, so it is the landing that
+      /* a beat behind the collapse, so it is the landing that
          dips rather than the take-off */
       delay: 0.1,
     });
     beat.current = window.setTimeout(() => {
       setDone(false);
       animate(shown, 1, { duration: 0.22, delay: 0.12 });
-      /* and the reset is the anchor coming home with x already
-         at zero: the width shrinks from the full track back to
-         the handle, so the RIGHT edge sweeps left to the start.
-         The unfurl played backwards, which is what it should
-         look like. */
-      animate(anchor, 0, { type: "spring", stiffness: 380, damping: 34, mass: 0.9 });
+      /* and the reset is the track widening back to the span
+         while the handle rides home: the circle opens back
+         into the pill it came from. */
+      animate(trackW, span, { type: "spring", stiffness: 380, damping: 34, mass: 0.9 });
+      animate(x, 0, home);
     }, HOLD);
   };
 
@@ -327,7 +332,7 @@ export function SlideConfirm({
       <motion.div
         className="sld-track"
         ref={track}
-        style={{ borderRadius: r, scale: pulse }}
+        style={{ borderRadius: r, scale: pulse, width: trackW, marginLeft: 'auto', marginRight: 'auto' }}
         data-held={held || undefined}
         data-done={done || undefined}
         onPointerDown={down}
@@ -354,13 +359,13 @@ export function SlideConfirm({
             x: seen,
             scaleX: sx,
             scaleY: sy,
-            /* ── the morph, and it is ONE number ───────────
-                `wide` is read off x and the anchor, so the
-                width is not being animated at all — it is
-                arithmetic on the value the spring is already
-                moving. A scale would have dragged the corner
-                radius with it, which is the one thing this
-                shape cannot afford. */
+            /* ── the handle keeps its size ───────────────────
+                `wide` is read off x and the anchor, and the
+                anchor now stays at zero — so the width is
+                always GRIP. The morph lives on the track
+                (trackW), not on the handle: a scale would have
+                dragged the corner radius with it, which is the
+                one thing this shape cannot afford. */
             width: wide,
             borderRadius: gripR,
           }}
@@ -374,20 +379,32 @@ export function SlideConfirm({
           >
             <ArrowRight size={20} strokeWidth={2} />
           </motion.span>
-
-          {/* the word only exists once there is room for it, and
-              it arrives with the width rather than after it */}
-          <motion.span
-            className="sld-done"
-            aria-hidden="true"
-            initial={false}
-            animate={{ opacity: done ? 1 : 0, scale: done ? 1 : 0.7 }}
-            transition={{ duration: 0.16, ease: [0.33, 0.55, 0.2, 1] }}
-          >
-            <Check size={20} strokeWidth={2} />
-            {doneLabel}
-          </motion.span>
         </motion.button>
+
+        {/* the done tick: it draws itself in once the track has
+            become a circle — pathLength 0 → 1, a beat behind
+            the collapse, so the circle lands first. Slab
+            coloured, on the ink circle the wash leaves behind. */}
+        <motion.span
+          className="sld-tick"
+          aria-hidden="true"
+          initial={false}
+          animate={{ opacity: done ? 1 : 0, scale: done ? 1 : 0.5 }}
+          transition={{ duration: 0.18, ease: "easeOut" }}
+        >
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+            <motion.path
+              d="M4.5 12.5l5 5L19.5 7"
+              stroke="currentColor"
+              strokeWidth={2.5}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              initial={false}
+              animate={{ pathLength: done ? 1 : 0 }}
+              transition={{ duration: 0.35, delay: done ? 0.12 : 0, ease: "easeOut" }}
+            />
+          </svg>
+        </motion.span>
       </motion.div>
     </div>
   );
