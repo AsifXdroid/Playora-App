@@ -13,6 +13,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
+#[cfg(target_os = "android")]
+use std::sync::OnceLock;
 
 use stream_proxy::{LocalStreamProxy, StreamEntry};
 
@@ -1794,23 +1796,41 @@ async fn play_media(
 /// Android background downloads: drive the foreground service +
 /// notification from Rust (the worker's owner), so it works while the
 /// WebView is backgrounded. No-op off Android. Never fails the download.
-fn set_download_service(app: &tauri::AppHandle, active: bool, title: &str, percent: i64) {
+/// `state` is one of "downloading" | "paused" | "failed": the
+/// notification shows exactly one action button matching it (Pause /
+/// Resume / Retry — see DownloadService.kt). `download_id` is the
+/// entry the button acts on.
+fn set_download_service(
+    app: &tauri::AppHandle,
+    active: bool,
+    download_id: &str,
+    state: &str,
+    title: &str,
+    percent: i64,
+) {
     #[cfg(target_os = "android")]
     {
         let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
         let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin(
             "setDownloadService",
-            serde_json::json!({ "active": active, "title": title, "percent": percent }),
+            serde_json::json!({ "active": active, "downloadId": download_id, "state": state, "title": title, "percent": percent }),
         );
         let _ = res;
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (app, active, title, percent);
+        let _ = (app, active, download_id, state, title, percent);
     }
 }
 
 fn notify_download_done(app: &tauri::AppHandle, title: &str, success: bool) {
+    // Failures post no separate notice: the main download notification
+    // stays up with a Retry button for the failed entry (see
+    // refresh_download_service), so a second "Download stopped" notice
+    // would only duplicate it.
+    if !success {
+        return;
+    }
     #[cfg(target_os = "android")]
     {
         let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
@@ -1828,20 +1848,42 @@ fn notify_download_done(app: &tauri::AppHandle, title: &str, success: bool) {
 
 /// Recompute the foreground-service state from the download list: keep
 /// it running (with the first active title) while anything downloads,
-/// stop it when nothing does.
+/// stop it when nothing does. The notification follows ONE download —
+/// the first Downloading, else the first Paused, else the first Failed
+/// — and its single action button always matches that download's
+/// state, so a paused download keeps a Resume button and a failed one
+/// keeps a Retry button instead of the service going quiet.
 async fn refresh_download_service(
     app: &tauri::AppHandle,
     downloads_ref: &Arc<Mutex<Vec<UiDownloadItem>>>,
 ) {
-    let active = {
+    let primary = {
         let list = downloads_ref.lock().await;
-        list.iter()
-            .find(|d| d.status == "Downloading")
-            .map(|d| (d.title.clone(), d.percent.round() as i64))
+        let pick = |pred: &dyn Fn(&UiDownloadItem) -> bool| {
+            list.iter().find(|d| pred(d)).map(|d| {
+                (
+                    d.id.clone(),
+                    d.title.clone(),
+                    d.percent.round() as i64,
+                )
+            })
+        };
+        pick(&|d: &UiDownloadItem| d.status == "Downloading")
+            .map(|(id, title, percent)| ("downloading", id, title, percent))
+            .or_else(|| {
+                pick(&|d: &UiDownloadItem| d.status == "Paused")
+                    .map(|(id, title, percent)| ("paused", id, title, percent))
+            })
+            .or_else(|| {
+                pick(&|d: &UiDownloadItem| d.status.starts_with("Failed"))
+                    .map(|(id, title, percent)| ("failed", id, title, percent))
+            })
     };
-    match active {
-        Some((title, percent)) => set_download_service(app, true, &title, percent),
-        None => set_download_service(app, false, "", -1),
+    match primary {
+        Some((state, id, title, percent)) => {
+            set_download_service(app, true, &id, state, &title, percent)
+        }
+        None => set_download_service(app, false, "", "", "", -1),
     }
 }
 
@@ -2062,7 +2104,7 @@ async fn spawn_download_worker(
                                 }
                             }
                             if let Some((title, pct)) = notify {
-                                set_download_service(&app_inner, true, &title, pct);
+                                set_download_service(&app_inner, true, &id_inner, "downloading", &title, pct);
                             }
                         });
                     },
@@ -2330,7 +2372,7 @@ async fn spawn_download_worker(
                             }
                         }
                         if let Some((title, pct)) = notify {
-                            set_download_service(&app_inner, true, &title, pct);
+                            set_download_service(&app_inner, true, &id_inner, "downloading", &title, pct);
                         }
                     });
                 },
@@ -2527,7 +2569,7 @@ async fn start_download(
 
     // Foreground service from the first byte: backgrounding the app
     // (or swiping it from Recents) must not kill the download.
-    set_download_service(&app, true, &item.title, 0);
+    set_download_service(&app, true, &item.id, "downloading", &item.title, 0);
     if let Err(e) = spawn_download_worker(
         app.clone(),
         Arc::clone(&state.service),
@@ -2559,11 +2601,14 @@ async fn start_download(
     Ok(item)
 }
 
-#[tauri::command]
-async fn pause_download(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    id: String,
+/// The pause core, shared by the frontend `pause_download` command
+/// and the notification action (JNI — see below). Same rules: only a
+/// Downloading entry can pause; cancelling the control stops the
+/// worker (and any external downloader pid) at the next check.
+async fn pause_download_inner(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    id: &str,
 ) -> Result<(), String> {
     {
         let mut list = state.downloads.lock().await;
@@ -2576,7 +2621,7 @@ async fn pause_download(
         entry.status = "Paused".to_string();
         entry.bytes_per_second = 0.0;
     }
-    let ctrl = state.download_controls.lock().await.get(&id).cloned();
+    let ctrl = state.download_controls.lock().await.get(id).cloned();
     if let Some(c) = ctrl {
         c.cancel.store(true, Ordering::SeqCst);
         if let Some(pid) = *c.pid.lock().await {
@@ -2586,15 +2631,28 @@ async fn pause_download(
         }
     }
     persist_downloads(&state.downloads, &state.download_controls).await;
-    refresh_download_service(&app, &state.downloads).await;
+    refresh_download_service(app, &state.downloads).await;
     Ok(())
 }
 
 #[tauri::command]
-async fn retry_download(
+async fn pause_download(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: String,
+) -> Result<(), String> {
+    pause_download_inner(&app, &state, &id).await
+}
+
+/// The retry/resume core, shared by the frontend `retry_download`
+/// command and the notification action (JNI — see below). Resuming a
+/// paused download IS a retry: the worker restarts against the same
+/// partial file and the engine resumes via HTTP Range where the
+/// server supports it (see moviebox-core download.rs).
+async fn retry_download_inner(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    id: &str,
 ) -> Result<(), String> {
     {
         let mut list = state.downloads.lock().await;
@@ -2614,7 +2672,7 @@ async fn retry_download(
         .download_controls
         .lock()
         .await
-        .get(&id)
+        .get(id)
         .cloned()
         .ok_or_else(|| "Download entry not found".to_string())?;
     // Pause→Retry race: the old worker must fully exit before its
@@ -2633,15 +2691,15 @@ async fn retry_download(
         .download_controls
         .lock()
         .await
-        .insert(id.clone(), control);
+        .insert(id.to_string(), control);
     persist_downloads(&state.downloads, &state.download_controls).await;
-    refresh_download_service(&app, &state.downloads).await;
+    refresh_download_service(app, &state.downloads).await;
     if let Err(e) = spawn_download_worker(
         app.clone(),
         Arc::clone(&state.service),
         Arc::clone(&state.downloads),
         Arc::clone(&state.proxy),
-        id.clone(),
+        id.to_string(),
         dest,
         req,
         cancel,
@@ -2659,10 +2717,77 @@ async fn retry_download(
                 entry.bytes_per_second = 0.0;
             }
         }
-        refresh_download_service(&app, &state.downloads).await;
+        refresh_download_service(app, &state.downloads).await;
         return Err(e);
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn retry_download(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    retry_download_inner(&app, &state, &id).await
+}
+
+/// The AppHandle for the download notification's JNI action path
+/// (below). Set once in `setup` on Android; the JNI call runs on an
+/// Android thread, not a Tauri thread, so it cannot take a State.
+#[cfg(target_os = "android")]
+static NOTIFICATION_APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+/// JNI entry point for the download notification's single action
+/// button (DownloadActionBridge.kt in the Android plugin). Tauri has
+/// no Kotlin→Rust call, so the button reaches Rust through JNI — the
+/// exact path Tauri's own mobile-plugin docs bless ("using JNI on
+/// Android … allows plugins to call shared code, even when the
+/// application WebView is suspended"). The app's .so is already loaded
+/// by the Tauri runtime, so no System.loadLibrary is needed: the JVM
+/// resolves the native against the loaded library.
+/// `action` is "pause" | "resume" | "retry"; "resume" and "retry" are
+/// the same core (a paused download resumes by retrying against its
+/// partial file). Runs the same pause/retry core as the frontend
+/// commands, on the Tauri runtime — the notification button flips
+/// when that core's refresh re-posts it. Returns false when the
+/// handle isn't ready, the strings don't parse, or the action is
+/// unknown; the Kotlin side then falls back to opening the app, so
+/// the button is never silently dead.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_moviebox_gui_DownloadActionBridge_requestDownloadAction(
+    mut env: jni::JNIEnv,
+    _obj: jni::objects::JObject,
+    action: jni::objects::JString,
+    id: jni::objects::JString,
+) -> jni::sys::jboolean {
+    // get_string returns a JavaStr in jni 0.21 (not a String); the
+    // crate's own docs say `.into()` converts it into a Rust String.
+    let action: String = match env.get_string(&action) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+    let id: String = match env.get_string(&id) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+    if action != "pause" && action != "resume" && action != "retry" {
+        return 0;
+    }
+    let Some(handle) = NOTIFICATION_APP_HANDLE.get() else {
+        return 0;
+    };
+    let handle = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = handle.state::<AppState>();
+        let res = match action.as_str() {
+            "pause" => pause_download_inner(&handle, &state, &id).await,
+            _ => retry_download_inner(&handle, &state, &id).await,
+        };
+        let _ = res;
+    });
+    1
 }
 
 #[tauri::command]
@@ -3656,6 +3781,10 @@ pub fn run() {
     let builder = tauri::Builder::default().manage(state).setup(|app| {
         #[cfg(target_os = "android")]
         {
+            // The download notification's action button reaches Rust
+            // through JNI (see the DownloadActionBridge export) — it
+            // needs the AppHandle, so keep one here.
+            let _ = NOTIFICATION_APP_HANDLE.set(app.handle().clone());
             // Move already-downloaded files from the old public
             // Download/MovieBox folder to Download/Playora (rename,
             // not copy — nothing is lost or duplicated).
