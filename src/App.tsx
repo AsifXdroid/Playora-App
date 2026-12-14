@@ -4987,9 +4987,50 @@ export default function App() {
                 </div>
               )}
               {/* Prominent icon-only back button (global rule) — no
-                  "Back" / parent-page text next to it. */}
-              <div className="relative z-10 mb-6">
+                  "Back" / parent-page text next to it. Floating
+                  actions at the top-right, stacked vertically:
+                  Favourite (heart) on top, Download below — the old
+                  Download / Favourite row under the Sources pill is
+                  gone. Same behaviour: download opens the options
+                  popup first, heart pops + buzzes. Icon-only, no
+                  text; they float over the poster's top-half
+                  background and never touch the back button (left)
+                  or the title (below). */}
+              <div className="relative z-10 mb-6 flex items-start justify-between gap-3">
                 <ProminentBackButton onBack={closeDetail} />
+                <div className="flex flex-col items-center gap-2 shrink-0">
+                  <GlassButton
+                    material="tinted"
+                    size="lg"
+                    onClick={() => void handleToggleFavorite()}
+                    aria-label={isFavorited ? 'Remove from favourites' : 'Add to favourites'}
+                    className={`w-12 !px-0 bg-neutral-900 ${
+                      isFavorited ? 'text-rose-300' : 'text-white'
+                    }`}
+                  >
+                    <motion.span
+                      key={String(isFavorited)}
+                      initial={{ scale: 0.4 }}
+                      animate={{ scale: 1 }}
+                      transition={{ type: 'spring', stiffness: 500, damping: 18 }}
+                      className="flex shrink-0"
+                    >
+                      <Heart
+                        className={`${isFavorited ? 'fill-current text-rose-400' : ''}`}
+                      />
+                    </motion.span>
+                  </GlassButton>
+
+                  <GlassButton
+                    material="tinted"
+                    size="lg"
+                    onClick={openDownloadSheet}
+                    aria-label="Download options"
+                    className="w-12 !px-0 bg-neutral-900 text-white"
+                  >
+                    <Download className="shrink-0" />
+                  </GlassButton>
+                </div>
               </div>
 
               {/* Detail page is open — no big plate holding everything
@@ -5229,45 +5270,9 @@ export default function App() {
                       <ChevronDown className="w-4 h-4 shrink-0 text-[#8A8F98]" />
                     </GlassButton>
 
-                    {/* Download / Favourite, icons only: just the
-                        download icon and the heart — no text on the
-                        page. Tapping download opens the options popup
-                        first (quality, language, …); the
-                        slide-to-download lives inside that popup.
-                        Favourite pops + buzzes (item 13). */}
-                    <div className="flex items-center gap-2 mt-3 min-w-0 max-w-full">
-                      <GlassButton
-                        material="tinted"
-                        size="lg"
-                        onClick={openDownloadSheet}
-                        aria-label="Download options"
-                        className="w-12 !px-0 bg-neutral-900 text-white"
-                      >
-                        <Download className="shrink-0" />
-                      </GlassButton>
-
-                      <GlassButton
-                        material="tinted"
-                        size="lg"
-                        onClick={() => void handleToggleFavorite()}
-                        aria-label={isFavorited ? 'Remove from favourites' : 'Add to favourites'}
-                        className={`w-12 !px-0 bg-neutral-900 ${
-                          isFavorited ? 'text-rose-300' : 'text-white'
-                        }`}
-                      >
-                        <motion.span
-                          key={String(isFavorited)}
-                          initial={{ scale: 0.4 }}
-                          animate={{ scale: 1 }}
-                          transition={{ type: 'spring', stiffness: 500, damping: 18 }}
-                          className="flex shrink-0"
-                        >
-                          <Heart
-                            className={`${isFavorited ? 'fill-current text-rose-400' : ''}`}
-                          />
-                        </motion.span>
-                      </GlassButton>
-                    </div>
+                    {/* Download / Favourite now float at the
+                        top-right (heart on top, download below) —
+                        this row under the Sources pill is gone. */}
 
                     {/* Landed switch, in plain words (§4 visibility): the
                         transient "Checking Dramachi…" line is gone by now,
@@ -6686,7 +6691,21 @@ export default function App() {
                           className="rounded-[22px] bg-white/3 p-4 flex flex-col justify-between gap-4"
                         >
                           <div className="flex items-start gap-3.5">
-                            <DownloadTile title={file.group || file.title} />
+                            {/* Poster from the download record: the
+                                library is scanned from disk by
+                                filename, so it has no cover of its
+                                own — match the file to its download
+                                entry by exact path and use the cover
+                                saved when the download started
+                                (details.poster_url). Old entries
+                                without one fall back to the neutral
+                                tile, never an invented poster. */}
+                            <DownloadTile
+                              coverUrl={
+                                downloads.find((d) => d.path === file.path)?.cover_url ?? null
+                              }
+                              title={file.group || file.title}
+                            />
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1.5 mb-1">
                                 <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-white/[0.07] text-[#8A8F98] inline-flex items-center gap-1">
