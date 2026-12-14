@@ -2040,7 +2040,16 @@ export default function App() {
         const allowed = isAndroid ? ['builtin'] : ['builtin', 'mpv', 'vlc']
         const filtered = (s.detected_players ?? []).filter((p) => allowed.includes(p))
         const available = filtered.length > 0 ? filtered : ['builtin']
-        const fallback = 'builtin'
+        // Fresh-install default: on desktop prefer a detected external
+        // player (mpv, then vlc) — the inbuilt player crashes on PC.
+        // Mobile stays on the inbuilt player.
+        const fallback = isAndroid
+          ? 'builtin'
+          : available.includes('mpv')
+            ? 'mpv'
+            : available.includes('vlc')
+              ? 'vlc'
+              : 'builtin'
         setPlayer(allowed.includes(s.default_player) ? s.default_player : fallback)
         setDetectedPlayers(available)
         setDownloadDir(s.download_dir)
