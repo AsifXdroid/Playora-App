@@ -68,6 +68,8 @@ class OpenUrlArgs {
 @InvokeArg
 class SetDownloadServiceArgs {
   var active: Boolean = false
+  var downloadId: String? = null
+  var state: String? = null
   var title: String? = null
   var percent: Int? = null
 }
@@ -548,19 +550,23 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
   // foreground service (process stays alive backgrounded / swiped from
   // Recents, progress notification showing), percent updates re-post
   // the notification, active=false stops it. Never rejects — a failed
-  // service start must not fail the download itself.
+  // service start must not fail the download itself. The download id
+  // and state ride along so the notification's single action button
+  // always matches the download it controls (Pause / Resume / Retry).
   @Command
   fun setDownloadService(invoke: Invoke) {
     val args = invoke.parseArgs(SetDownloadServiceArgs::class.java)
     try {
       if (args.active) {
         requestNotificationPermissionIfNeeded()
+        val downloadId = args.downloadId ?: ""
+        val state = args.state ?: ""
         val title = args.title?.takeIf { it.isNotBlank() } ?: "Downloading"
         val percent = args.percent ?: -1
         if (downloadServiceRunning) {
-          DownloadService.update(activity, title, percent)
+          DownloadService.update(activity, downloadId, state, title, percent)
         } else {
-          DownloadService.start(activity, title, percent)
+          DownloadService.start(activity, downloadId, state, title, percent)
           downloadServiceRunning = true
         }
       } else {
