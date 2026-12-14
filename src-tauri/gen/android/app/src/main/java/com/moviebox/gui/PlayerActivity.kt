@@ -415,8 +415,9 @@ class PlayerActivity : AppCompatActivity() {
   // the icon is already big enough — the circle plate under it was
   // the problem). 48dp touch target, glyph size unchanged (16sp),
   // white with a soft shadow so it stays readable over bright
-  // video. Only the back button is bare; the other top-bar buttons
-  // keep their glass plates.
+  // video. The top-bar buttons are all bare now — back, PiP and
+  // settings are raw icons; the glass only appears when the
+  // settings panel itself opens (user 2026-12-14).
   private fun makeBareBackButton(onClick: () -> Unit): TextView {
     return TextView(this).apply {
       text = "←"
@@ -430,17 +431,29 @@ class PlayerActivity : AppCompatActivity() {
     }
   }
 
-  private fun makeIconGlassButton(label: String, sizeDp: Int = 40, onClick: () -> Unit): TextView {
+  // Bare icon button — no glass plate behind it (user 2026-12-14:
+  // the settings gear is a raw icon like the back icon; the glass
+  // only appears when the settings panel itself opens). White with
+  // a soft shadow so it stays readable over bright video; the top
+  // bar's dark gradient scrim does the rest.
+  private fun makeBareIconButton(label: String, sizeDp: Int = 40, onClick: () -> Unit): TextView {
     return TextView(this).apply {
       text = label
       textSize = 16f
       setTextColor(Color.WHITE)
       setTypeface(null, Typeface.BOLD)
       gravity = Gravity.CENTER
-      background = glassSurfaceDrawable(999)
+      setShadowLayer(6f, 0f, 1f, 0x88000000.toInt())
       layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
       setOnClickListener { onClick() }
     }
+  }
+
+  // The bare settings gear shows its active state by brightness
+  // only — full white while its panel is open, slightly dimmed
+  // otherwise. Never a background: the gear stays a raw icon.
+  private fun styleBareGear(active: Boolean) {
+    settingsBtn.setTextColor(if (active) Color.WHITE else 0xB3FFFFFF.toInt())
   }
 
   // Standard picture-in-picture glyph (big screen outline + small
@@ -448,7 +461,9 @@ class PlayerActivity : AppCompatActivity() {
   // code in the same premium white line style as ic_brightness /
   // ic_volume — users did not understand a "PiP" text label.
   // LayerDrawable.setLayerInset exists since API 23 (minSdk 24).
-  private fun makePipGlassButton(onClick: () -> Unit): ImageView {
+  // Bare icon — no glass plate behind it (user 2026-12-14); the
+  // top bar's dark gradient scrim keeps it readable.
+  private fun makePipButton(onClick: () -> Unit): ImageView {
     val outer = GradientDrawable().apply {
       shape = GradientDrawable.RECTANGLE
       cornerRadius = dp(3).toFloat()
@@ -474,7 +489,6 @@ class PlayerActivity : AppCompatActivity() {
       setImageDrawable(glyph)
       scaleType = ImageView.ScaleType.FIT_CENTER
       setPadding(dp(9), dp(9), dp(9), dp(9))
-      background = glassSurfaceDrawable(999)
       contentDescription = "Picture-in-picture"
       layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
       setOnClickListener { onClick() }
@@ -534,8 +548,9 @@ class PlayerActivity : AppCompatActivity() {
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_settings)?.visibility = View.GONE
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_fullscreen)?.visibility = View.GONE
 
-    // Restyle ExoPlayer's controller to the new glass look (dark
-    // translucent surfaces, white icons/text). The progress bar
+    // Controller surfaces are plain — no glass on the centre
+    // controls or the bottom bar (user 2026-12-14: keep the
+    // previous player). White icons/text only. The progress bar
     // (exo_progress) AND bottom bar (exo_bottom_bar) are shifted up
     // so there is zero overlap between the scrubber, timestamps, and episodeBar.
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_progress)?.let { progress ->
@@ -565,20 +580,28 @@ class PlayerActivity : AppCompatActivity() {
         lp.rightMargin = dp(18)
         bar.layoutParams = lp
       }
-      // Dark glass strip behind the timestamps instead of the
-      // stock black bar (was: background = null).
-      bar.background = glassSurfaceDrawable(18)
-      bar.setPadding(dp(10), 0, dp(10), 0)
+      // Plain — no glass strip behind the timestamps (user
+      // 2026-12-14: the bottom bar stays plain, like the
+      // previous player; a glass strip was added in #107).
+      bar.background = null
+      bar.setPadding(dp(4), 0, dp(4), 0)
     }
-    // Timestamps in white on the glass strip.
-    playerView.findViewById<TextView>(androidx.media3.ui.R.id.exo_position)
-      ?.setTextColor(Color.WHITE)
-    playerView.findViewById<TextView>(androidx.media3.ui.R.id.exo_duration)
-      ?.setTextColor(Color.WHITE)
-    // Centre controls (play/pause, ±10s) float on one dark glass
-    // pill so the white icons stay readable over bright video.
+    // Timestamps in white with a soft shadow — the glass strip
+    // behind them is gone, so the shadow keeps them readable
+    // over bright video.
+    playerView.findViewById<TextView>(androidx.media3.ui.R.id.exo_position)?.apply {
+      setTextColor(Color.WHITE)
+      setShadowLayer(6f, 0f, 1f, 0x88000000.toInt())
+    }
+    playerView.findViewById<TextView>(androidx.media3.ui.R.id.exo_duration)?.apply {
+      setTextColor(Color.WHITE)
+      setShadowLayer(6f, 0f, 1f, 0x88000000.toInt())
+    }
+    // Centre controls (play/pause, ±10s) are plain — no glass
+    // pill behind them (user 2026-12-14: keep the previous
+    // player; the pill was added in #107). White icons only.
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_center_controls)?.let { center ->
-      center.background = glassSurfaceDrawable(999, elevated = true)
+      center.background = null
       listOf(
         androidx.media3.ui.R.id.exo_play_pause,
         androidx.media3.ui.R.id.exo_rew,
@@ -621,14 +644,15 @@ class PlayerActivity : AppCompatActivity() {
     // PiP icon button (standard glyph, no text); hidden entirely
     // where PiP is unavailable (pre-Android 8 or no
     // FEATURE_PICTURE_IN_PICTURE).
-    pipBtn = makePipGlassButton { enterPip() }.apply {
+    pipBtn = makePipButton { enterPip() }.apply {
       (layoutParams as LinearLayout.LayoutParams).rightMargin = dp(8)
       visibility = if (pipSupported()) View.VISIBLE else View.GONE
     }
 
-    settingsBtn = makeIconGlassButton("⚙") {
+    settingsBtn = makeBareIconButton("⚙") {
       toggleSettingsSheet()
     }
+    styleBareGear(active = false)
 
     topBar.addView(backBtn)
     topBar.addView(titleView)
@@ -894,9 +918,16 @@ class PlayerActivity : AppCompatActivity() {
       visibility = View.GONE
       isVerticalScrollBarEnabled = false
       background = glassSurfaceDrawable(22, elevated = true)
+      // MATCH_PARENT height (not WRAP_CONTENT): a ScrollView
+      // sized to its content grows past the bottom margin on a
+      // short landscape screen, so the last rows (Playback Speed,
+      // Aspect Ratio) were clipped behind the time bar. Bounded
+      // by the top/bottom margins, the panel fills the space
+      // between them and scrolls inside it instead — every row
+      // stays fully visible and tappable.
       layoutParams = FrameLayout.LayoutParams(
         dp(320),
-        FrameLayout.LayoutParams.WRAP_CONTENT,
+        FrameLayout.LayoutParams.MATCH_PARENT,
         Gravity.TOP or Gravity.END,
       ).apply {
         setMargins(dp(16), dp(60), dp(16), dp(124))
@@ -1489,11 +1520,11 @@ class PlayerActivity : AppCompatActivity() {
     if (show) {
       refreshSettingsSelections()
       settingsSheet.visibility = View.VISIBLE
-      styleGlassPill(settingsBtn, active = true)
+      styleBareGear(active = true)
       keepControlsAwakeForSettings()
     } else {
       settingsSheet.visibility = View.GONE
-      styleGlassPill(settingsBtn, active = false)
+      styleBareGear(active = false)
       // Restore the normal auto-hide countdown (restarted from now)
       // so controls don't stay on screen forever after closing.
       playerView.controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS
@@ -2443,7 +2474,7 @@ class PlayerActivity : AppCompatActivity() {
       topBar.visibility = View.GONE
       episodeBar.visibility = View.GONE
       settingsSheet.visibility = View.GONE
-      styleGlassPill(settingsBtn, active = false)
+      styleBareGear(active = false)
       playerView.controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS
       gestureHud.visibility = View.GONE
       seekHud.visibility = View.GONE
