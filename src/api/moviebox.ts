@@ -157,6 +157,7 @@ export interface UiDownloadItem {
   bytes_per_second: number
   status: string
   path: string
+  cover_url: string | null
 }
 
 export interface LocalMediaFile {
@@ -166,15 +167,6 @@ export interface LocalMediaFile {
   path: string
   size_bytes: number
   modified: number
-}
-
-export interface LiveChannelItem {
-  id: string
-  name: string
-  group: string
-  logo: string
-  stream_url: string
-  playlist: string
 }
 
 export interface UiSettings {
@@ -349,6 +341,11 @@ export interface PlayerPrefs {
   volume: number
   speed: number
   auto_next: boolean
+  /** Desktop built-in player volume boost, 100 = off, up to 200. */
+  volume_boost_pct: number
+  /** Desktop built-in player customisation (accent, surface, seek step,
+   * filters, caption style…) as JSON. Empty string = defaults. */
+  builtin_player_custom: string
 }
 
 export async function getPlayerPrefs(): Promise<PlayerPrefs> {
@@ -468,6 +465,7 @@ export async function startDownload(req: {
   season: number
   episode: number
   release: Release
+  cover_url?: string | null
 }): Promise<UiDownloadItem> {
   return invoke<UiDownloadItem>('start_download', { req })
 }
@@ -527,14 +525,6 @@ export async function getFavorites(): Promise<FavoriteItem[]> {
 
 export async function toggleFavorite(provider: string, details: MediaDetails): Promise<boolean> {
   return invoke<boolean>('toggle_favorite', { provider, details })
-}
-
-export async function getLiveChannels(): Promise<LiveChannelItem[]> {
-  return invoke<LiveChannelItem[]>('get_live_channels')
-}
-
-export async function addTvPlaylist(url: string): Promise<number> {
-  return invoke<number>('add_tv_playlist', { url })
 }
 
 export async function getSettings(): Promise<UiSettings> {
@@ -753,9 +743,82 @@ export async function getDesktopTracks(): Promise<DesktopPlayerTracks> {
   return invoke<DesktopPlayerTracks>('get_desktop_tracks')
 }
 
+// --- In-window desktop video (Linux/X11) -----------------------
+// The video viewport's rectangle in physical pixels (CSS px *
+// devicePixelRatio), plus the full webview size for the backend's
+// geometry self-check. Any failure means embedding is unavailable
+// (Wayland, geometry mismatch, no X11) and playback falls back to a
+// separate mpv window.
+export interface VideoViewportRect {
+  x: number
+  y: number
+  width: number
+  height: number
+  inner_width: number
+  inner_height: number
+}
+
+/** Create (or reuse) the X11 child window mpv draws into; returns its XID. */
+export async function prepareVideoEmbed(rect: VideoViewportRect): Promise<number> {
+  return invoke<number>('prepare_video_embed', { rect })
+}
+
+/** Move/resize the embedded video window; hide it when scrolled out of view. */
+export async function setVideoViewport(
+  rect: VideoViewportRect,
+  visible: boolean,
+): Promise<void> {
+  return invoke<void>('set_video_viewport', { rect, visible })
+}
+
+/** Destroy the embedded video window. */
+export async function destroyVideoEmbed(): Promise<void> {
+  return invoke<void>('destroy_video_embed')
+}
+
 export async function desktopPlayerControl(
   action: string,
   value?: number,
 ): Promise<void> {
   return invoke<void>('desktop_player_control', { action, value: value ?? null })
+}
+
+// --- Built-in WebView video player (Desktop: HTML5 + hls.js + dashjs + ffmpeg) ---
+
+export interface BuiltinQualityOption {
+  label: string
+  streamUrl: string
+  remuxUrl: string | null
+  probeUrl: string | null
+  subTrackBase: string | null
+  streamKind: 'hls' | 'dash' | 'video' | 'remux'
+  isPreview?: boolean
+}
+
+export interface BuiltinPlayPayload {
+  session_id: number
+  provider: string
+  subject_id: string
+  title: string
+  display_title: string
+  cover_url: string | null
+  media_type: string
+  year: string | null
+  season: number
+  episode: number
+  stream_url: string
+  remux_url: string | null
+  probe_url: string | null
+  sub_track_base: string | null
+  subtitle_url: string | null
+  stream_kind: 'hls' | 'dash' | 'video' | 'remux'
+  is_local: boolean
+  is_live: boolean
+  resume_seconds: number
+  next_season: number | null
+  next_episode: number | null
+  prev_season: number | null
+  prev_episode: number | null
+  auto_next: boolean
+  quality_options: BuiltinQualityOption[]
 }
