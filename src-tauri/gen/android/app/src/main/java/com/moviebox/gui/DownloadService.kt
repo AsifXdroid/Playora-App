@@ -184,7 +184,7 @@ class DownloadService : Service() {
           when (state) {
             "paused" -> if (percent in 0..100) "Paused · $percent%" else "Paused"
             "failed" -> "Download failed — tap Retry"
-            else -> if (percent in 0..100) "Downloading… $percent%" else "Downloading…",
+            else -> if (percent in 0..100) "Downloading… $percent%" else "Downloading…"
           },
         )
         .setOngoing(true)
