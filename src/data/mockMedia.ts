@@ -80,8 +80,8 @@ export const MOCK_MEDIA: MediaItem[] = [
     genres: ['Fantasy', 'Adventure'],
     synopsis:
       'After a ten-year quest to defeat the Demon King, the elven mage Frieren embarks on a new journey to understand humanity.',
-    accentColor: '#34D399',
-    accentGradient: 'from-emerald-500/25 via-teal-950/40 to-[#111216]',
+    accentColor: '#FFFFFF',
+    accentGradient: 'from-white/15 via-zinc-950/40 to-[#111216]',
     progress: { label: 'Ep 19 · 8m left', percent: 72 },
     sources: [
       { id: 's6', provider: 'Nyaa · SubsPlease', quality: '1080p', codec: 'HEVC · 10bit', size: '1.1 GB', seeds: 530 },
