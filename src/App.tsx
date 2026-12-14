@@ -153,13 +153,20 @@ type BrowseFilter = 'all' | 'movie' | 'series' | 'anime' | 'favorites'
 const SPRING_SOFT = { type: 'spring' as const, stiffness: 360, damping: 32, mass: 0.85 }
 const SPRING_SNAPPY = { type: 'spring' as const, stiffness: 460, damping: 34, mass: 0.75 }
 // transitions.dev 08 page side-by-side tokens (src/index.css): the list ↔
-// detail navigation slides 8px with a 3px cross-blur over 250ms, same ease.
-// The exiting page leaves left while the new one enters from the right.
-const PAGE_TRANSITION = {
-  initial: { opacity: 0, x: 8, filter: 'blur(3px)' },
-  animate: { opacity: 1, x: 0, filter: 'blur(0px)' },
-  exit: { opacity: 0, x: -8, filter: 'blur(3px)' },
-  transition: { duration: 0.25, ease: [0.22, 1, 0.36, 1] as const },
+// detail navigation slides with a 3px cross-blur over 250ms, same ease.
+// Direction-aware (item 8): forward slides in from the right and out to
+// the left; back slides in from the left and out to the right.
+// AnimatePresence passes `custom` (navDir) to the exiting view too, so
+// the exit direction follows the navigation, not the direction the view
+// entered with.
+const PAGE_VARIANTS = {
+  enter: (dir: number) => ({ opacity: 0, x: 96 * dir, filter: 'blur(3px)' }),
+  center: { opacity: 1, x: 0, filter: 'blur(0px)' },
+  exit: (dir: number) => ({ opacity: 0, x: -96 * dir, filter: 'blur(3px)' }),
+}
+const PAGE_VARIANT_TRANSITION = {
+  duration: 0.25,
+  ease: [0.22, 1, 0.36, 1] as const,
 }
 // transitions.dev 06 modal tokens (src/index.css): modals scale up from
 // 0.96 over 250ms and close faster (150ms) back to 0.96, same ease.
@@ -744,7 +751,7 @@ function HistoryCard({
         )}
         <div className="h-1 rounded-full bg-white/20 overflow-hidden mt-2">
           <div
-            className={`h-full rounded-full ${item.completed ? 'bg-emerald-400' : 'bg-white'}`}
+            className="h-full rounded-full bg-white"
             style={{ width: `${item.completed ? 100 : pct}%` }}
           />
         </div>
@@ -963,7 +970,7 @@ function ReleaseOptions({
         onClick={() => onPick(rel)}
         className={`w-full text-left p-2.5 rounded-[14px] border transition-colors flex items-center justify-between ${
           active
-            ? 'bg-emerald-400/12 border-emerald-400/50 text-white shadow-[0_0_0_1px_rgba(52,211,153,0.35),0_0_18px_rgba(52,211,153,0.15)]'
+            ? 'bg-white/12 border-white/50 text-white shadow-[0_0_0_1px_rgba(255,255,255,0.35),0_0_18px_rgba(255,255,255,0.15)]'
             : 'bg-white/2 border-white/6 text-zinc-300 hover:bg-white/6'
         }`}
       >
@@ -977,12 +984,12 @@ function ReleaseOptions({
               <span className="text-[10px] text-[#8A8F98] shrink-0">Torrent</span>
             )}
             {rel === bestReleaseRef && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/15 text-white shrink-0">
                 Best
               </span>
             )}
             {active && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400 text-black font-semibold shrink-0">
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white text-black font-semibold shrink-0">
                 Playing
               </span>
             )}
@@ -997,7 +1004,7 @@ function ReleaseOptions({
           </p>
         </div>
         {active && (
-          <span className="w-5 h-5 rounded-full bg-emerald-400 flex items-center justify-center shrink-0">
+          <span className="w-5 h-5 rounded-full bg-white flex items-center justify-center shrink-0">
             <Check className="w-3.5 h-3.5 text-black" />
           </span>
         )}
@@ -1121,18 +1128,18 @@ function AllSourcesCompare({
       {best && bestGroup && (
         <button
           onClick={pickBest}
-          className="w-full text-left p-3 rounded-[16px] border border-emerald-400/25 bg-emerald-400/[0.07] hover:bg-emerald-400/11 active:bg-emerald-400/[0.14] transition-colors flex items-center justify-between gap-3 min-w-0"
+          className="w-full text-left p-3 rounded-[16px] border border-white/25 bg-white/[0.07] hover:bg-white/11 active:bg-white/[0.14] transition-colors flex items-center justify-between gap-3 min-w-0"
         >
           <span className="min-w-0">
             <span className="flex items-center gap-2 min-w-0">
-              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/15 text-white shrink-0">
                 Best
               </span>
               <span className="font-mono text-xs font-semibold text-white truncate">
                 {providerLabel(bestGroup.provider)} · {best.quality ?? 'Auto'}
               </span>
               {best === selectedRelease && (
-                <span className="text-[10px] text-emerald-300 shrink-0">Playing</span>
+                <span className="text-[10px] text-white shrink-0">Playing</span>
               )}
             </span>
             <span className="block font-mono text-[10px] text-[#8A8F98] mt-1 truncate">
@@ -1145,9 +1152,9 @@ function AllSourcesCompare({
             </span>
           </span>
           {best === selectedRelease ? (
-            <Check className="w-4 h-4 text-emerald-300 shrink-0" />
+            <Check className="w-4 h-4 text-white shrink-0" />
           ) : (
-            <span className="text-[11px] text-emerald-300 shrink-0">Use this</span>
+            <span className="text-[11px] text-white shrink-0">Use this</span>
           )}
         </button>
       )}
@@ -1161,7 +1168,7 @@ function AllSourcesCompare({
             key={g.key}
             className={`rounded-[16px] border overflow-hidden ${
               isCurrent
-                ? 'bg-emerald-400/6 border-emerald-400/45 shadow-[0_0_0_1px_rgba(52,211,153,0.3),0_0_22px_rgba(52,211,153,0.12)]'
+                ? 'bg-white/6 border-white/45 shadow-[0_0_0_1px_rgba(255,255,255,0.3),0_0_22px_rgba(255,255,255,0.12)]'
                 : 'bg-white/2 border-white/6'
             }`}
           >
@@ -1176,27 +1183,27 @@ function AllSourcesCompare({
               <span className="min-w-0 flex-1">
                 <span className="flex items-center gap-2 min-w-0">
                   {isCurrent && (
-                    <span className="w-1.5 h-5 rounded-full bg-emerald-400 shrink-0" />
+                    <span className="w-1.5 h-5 rounded-full bg-white shrink-0" />
                   )}
                   <span className="text-sm font-bold tracking-wide text-white shrink-0">
                     {providerLabel(g.provider)}
                   </span>
                   {isCurrent && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400 text-black font-semibold shrink-0">
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white text-black font-semibold shrink-0">
                       Playing
                     </span>
                   )}
                   {groupBest && (
                     <span
                       className={`text-[10px] shrink-0 ${
-                        isPreviewRelease(groupBest) ? 'text-amber-300' : 'text-emerald-300'
+                        isPreviewRelease(groupBest) ? 'text-amber-300' : 'text-white'
                       }`}
                     >
                       {isPreviewRelease(groupBest) ? 'Preview only' : 'Full'}
                     </span>
                   )}
                   {best && g.releases.includes(best) && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/15 text-white shrink-0">
                       Best inside
                     </span>
                   )}
@@ -1480,6 +1487,11 @@ export default function App() {
   // closeDetail() and clears everything.
   const [detailOrigin, setDetailOrigin] = useState<Page | null>(null)
   const [detailParked, setDetailParked] = useState(false)
+  // Page-slide direction (item 8): 1 = forward (into a page/detail),
+  // -1 = back. Set by openDetail / closeDetail / navigateTo and the
+  // back handlers before the view changes, so AnimatePresence's
+  // `custom` carries it to the exiting view too.
+  const [navDir, setNavDir] = useState<1 | -1>(1)
   // Detail description fold (item 6): folded to ~2 lines by default,
   // tap "Read more" to expand the full synopsis.
   const [descExpanded, setDescExpanded] = useState(false)
@@ -2768,6 +2780,8 @@ export default function App() {
     setDetailsLoading(false)
     setStreamsLoading(false)
     setSelectedCatalog(null)
+    // Back out of the detail: the page slides in reverse (item 8).
+    setNavDir(-1)
     setDetailOrigin(null)
     setDetailParked(false)
     // Going back drops the saved sources: reopening the title
@@ -2961,6 +2975,8 @@ export default function App() {
     setHomeFocused(false)
     homeInputRef.current?.blur()
     setSelectedCatalog(item)
+    // Forward into the detail: the page slides in from the right (item 8).
+    setNavDir(1)
     // The detail belongs to the tab it was opened from (item 11a/b):
     // the nav keeps that tab highlighted, and leaving the tab parks
     // the detail instead of closing it.
@@ -3748,14 +3764,11 @@ export default function App() {
     handlePlayPrevEpisodeRef.current = handlePlayPrevEpisode
   })
 
-  // Hold-to-download (item 15): press-hold the Download button for
-  // 600 ms and the best downloadable copy starts; release early and
-  // nothing downloads. The hold point is where the finger was, so the
-  // download icon can fly from there to the Downloads nav icon.
-  const HOLD_TO_DOWNLOAD_MS = 600
-  const [holdProgress, setHoldProgress] = useState(0)
-  const holdTimerRef = useRef<number | null>(null)
+  // Slide-to-download (item 2): the download icon flies from the
+  // slide's end to the Downloads nav icon. holdPointRef is the fly
+  // origin — set from the slide track when the slide commits.
   const holdPointRef = useRef<{ x: number; y: number } | null>(null)
+  const slideDownloadRef = useRef<HTMLDivElement | null>(null)
   const [flyIcon, setFlyIcon] = useState<{
     x: number
     y: number
@@ -3816,7 +3829,7 @@ export default function App() {
         if (item.status === 'Completed') {
           showToast('Already downloaded — find it in Downloads')
         } else if (opts?.quiet) {
-          // Hold-to-download (item 15): no toast and no jump to the
+          // Slide-to-download (item 2): no toast and no jump to the
           // Downloads page yet — the icon flies to the nav first and
           // the toast pops when it lands.
           flyDownloadIcon(details.title)
@@ -4469,7 +4482,8 @@ export default function App() {
         else if (selectedCatalog && !detailParked) closeDetail()
         else if (detailParked) {
           // Back from another tab returns to the parked movie, not
-          // the top of its tab (item 11b).
+          // the top of its tab (item 11b) — reverse slide (item 8).
+          setNavDir(-1)
           setDetailParked(false)
           setPage(detailOrigin ?? 'browse')
         }
@@ -4541,15 +4555,20 @@ export default function App() {
         // Parked on another tab: returning to the origin tab unparks
         // the detail (same movie, same position); any other tab stays
         // parked.
-        if (target === detailOrigin) setDetailParked(false)
+        if (target === detailOrigin) {
+          setDetailParked(false)
+          // Back to the parked movie: reverse slide (item 8).
+          setNavDir(-1)
+        } else setNavDir(1)
       } else if (target !== detailOrigin) {
         // Leaving the detail's home tab: park it, don't close it —
         // the torrent keeps loading in the background and the movie
         // is still there when the user comes back.
         setDetailParked(true)
-      }
+        setNavDir(1)
+      } else setNavDir(1)
       // target === origin while visible: the detail is already shown.
-    }
+    } else setNavDir(1)
     setDrawerOpen(false)
     setPage(target)
   }
@@ -4642,6 +4661,8 @@ export default function App() {
       else if (drawerOpen) setDrawerOpen(false)
       else if (selectedCatalog && !detailParked) closeDetail()
       else if (detailParked) {
+        // Back to the parked movie: reverse slide (item 8).
+        setNavDir(-1)
         setDetailParked(false)
         setPage(detailOrigin ?? 'browse')
       }
@@ -4796,64 +4817,18 @@ export default function App() {
     const { cand, rel } = downloadPick
     if (downloadBlockReason(rel, isAndroid) !== null) return
     setDownloadSheetOpen(false)
+    // Quiet start: no toast and no jump to the Downloads page yet —
+    // the icon flies from the slide to the nav first and the toast
+    // pops when it lands (same as hold-to-download did).
     if (cand) {
       // Make the chosen source the current one, then download it
       // with its own provider + fallback pool.
       handlePickCandidateRelease(cand, rel)
-      void handleDownload(rel, undefined, { provider: cand.provider, pool: cand.releases })
+      void handleDownload(rel, undefined, { provider: cand.provider, pool: cand.releases, quiet: true })
     } else {
       setSelectedRelease(rel)
-      void handleDownload(rel, undefined, { provider: servedBy, pool: releases })
+      void handleDownload(rel, undefined, { provider: servedBy, pool: releases, quiet: true })
     }
-  }
-
-  // Hold-to-download press handling (item 15): arm a 600 ms timer on
-  // press; the fill on the button shows it arming. Releasing early
-  // cancels and nothing downloads. On completion the best
-  // downloadable copy starts quietly (no toast, no page jump — the
-  // fly + toast do that part when the icon lands).
-  const startHoldToDownload = (x: number, y: number) => {
-    if (!details) return
-    if (holdTimerRef.current !== null) return
-    const best = downloadableOptions[0] ?? null
-    if (!best) {
-      showToast('Nothing downloadable for this title right now')
-      return
-    }
-    holdPointRef.current = { x, y }
-    const started = Date.now()
-    setHoldProgress(0.01)
-    holdTimerRef.current = window.setInterval(() => {
-      const p = Math.min(1, (Date.now() - started) / HOLD_TO_DOWNLOAD_MS)
-      setHoldProgress(p)
-      if (p >= 1) {
-        if (holdTimerRef.current !== null) {
-          window.clearInterval(holdTimerRef.current)
-          holdTimerRef.current = null
-        }
-        setHoldProgress(0)
-        const { cand, rel } = best
-        if (cand) {
-          handlePickCandidateRelease(cand, rel)
-          void handleDownload(rel, undefined, {
-            provider: cand.provider,
-            pool: cand.releases,
-            quiet: true,
-          })
-        } else {
-          setSelectedRelease(rel)
-          void handleDownload(rel, undefined, { provider: servedBy, pool: releases, quiet: true })
-        }
-      }
-    }, 30)
-  }
-
-  const cancelHoldToDownload = () => {
-    if (holdTimerRef.current !== null) {
-      window.clearInterval(holdTimerRef.current)
-      holdTimerRef.current = null
-    }
-    setHoldProgress(0)
   }
 
   // The update notice is dismissed per version: only the version the user
@@ -4983,10 +4958,10 @@ export default function App() {
           mobileSearchActive ? 'pb-3 sm:pb-10' : 'pb-[calc(8.5rem+env(safe-area-inset-bottom))] sm:pb-10'
         }`}
       >
-        <AnimatePresence mode="wait">
+        <AnimatePresence mode="wait" custom={navDir} initial={false}>
           {selectedCatalog && !detailParked ? (
             /* Detail View */
-            <motion.div key={viewKey} {...PAGE_TRANSITION} className="max-w-4xl w-full min-w-0 mx-auto pt-8 pb-10 sm:pb-0">
+            <motion.div key={viewKey} variants={PAGE_VARIANTS} custom={navDir} initial="enter" animate="center" exit="exit" transition={PAGE_VARIANT_TRANSITION} className="max-w-4xl w-full min-w-0 mx-auto pt-8 pb-10 sm:pb-0">
               {/* Prominent icon-only back button (global rule) — no
                   "Back" / parent-page text next to it. */}
               <div className="mb-6">
@@ -5215,56 +5190,29 @@ export default function App() {
                       <ChevronDown className="w-4 h-4 shrink-0 text-[#8A8F98]" />
                     </GlassButton>
 
-                    {/* Download / Favourite row (refined item 8): two
-                        equal glass buttons. Download is hold-to-download
-                        (item 15) — press and hold 600 ms; the fill shows
-                        the hold arming, release early and nothing
-                        downloads. Favourite pops + buzzes (item 13). */}
+                    {/* Download / Favourite, icons only: just the
+                        download icon and the heart — no text on the
+                        page. Tapping download opens the options popup
+                        first (quality, language, …); the
+                        slide-to-download lives inside that popup.
+                        Favourite pops + buzzes (item 13). */}
                     <div className="flex items-center gap-2 mt-3 min-w-0 max-w-full">
-                      <div className="relative flex-1 min-w-0">
-                        <GlassButton
-                          material="tinted"
-                          onPointerDown={(e) => {
-                            e.preventDefault()
-                            startHoldToDownload(e.clientX, e.clientY)
-                          }}
-                          onPointerUp={cancelHoldToDownload}
-                          onPointerLeave={cancelHoldToDownload}
-                          onPointerCancel={cancelHoldToDownload}
-                          onContextMenu={(e) => e.preventDefault()}
-                          onKeyDown={(e) => {
-                            if ((e.key === 'Enter' || e.key === ' ') && !e.repeat) {
-                              e.preventDefault()
-                              const r = e.currentTarget.getBoundingClientRect()
-                              startHoldToDownload(r.left + r.width / 2, r.top + r.height / 2)
-                            }
-                          }}
-                          onKeyUp={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') cancelHoldToDownload()
-                          }}
-                          aria-label="Download — press and hold to start"
-                          className="w-full bg-neutral-900 text-white touch-none select-none"
-                        >
-                          <Download className="w-4 h-4 shrink-0" />
-                          <span className="truncate">
-                            {holdProgress > 0 ? 'Keep holding…' : 'Hold to download'}
-                          </span>
-                        </GlassButton>
-                        {holdProgress > 0 && (
-                          <span className="absolute inset-0 rounded-full overflow-hidden pointer-events-none">
-                            <span
-                              className="block h-full bg-white/20 transition-[width] duration-75 linear"
-                              style={{ width: `${Math.round(holdProgress * 100)}%` }}
-                            />
-                          </span>
-                        )}
-                      </div>
+                      <GlassButton
+                        material="tinted"
+                        size="lg"
+                        onClick={openDownloadSheet}
+                        aria-label="Download options"
+                        className="w-12 !px-0 bg-neutral-900 text-white"
+                      >
+                        <Download className="shrink-0" />
+                      </GlassButton>
 
                       <GlassButton
                         material="tinted"
+                        size="lg"
                         onClick={() => void handleToggleFavorite()}
                         aria-label={isFavorited ? 'Remove from favourites' : 'Add to favourites'}
-                        className={`flex-1 min-w-0 bg-neutral-900 ${
+                        className={`w-12 !px-0 bg-neutral-900 ${
                           isFavorited ? 'text-rose-300' : 'text-white'
                         }`}
                       >
@@ -5276,12 +5224,9 @@ export default function App() {
                           className="flex shrink-0"
                         >
                           <Heart
-                            className={`w-4 h-4 ${isFavorited ? 'fill-current text-rose-400' : ''}`}
+                            className={`${isFavorited ? 'fill-current text-rose-400' : ''}`}
                           />
                         </motion.span>
-                        <span className="truncate">
-                          {isFavorited ? 'Favourited' : 'Favourite'}
-                        </span>
                       </GlassButton>
                     </div>
 
@@ -5300,18 +5245,18 @@ export default function App() {
                             if (owner) handlePickCandidateRelease(owner, best)
                             else setSelectedRelease(best)
                           }}
-                          className="mt-4 w-full text-left rounded-[14px] border border-emerald-400/25 bg-emerald-400/[0.07] px-4 py-3 flex items-center gap-3 hover:bg-emerald-400/12 transition-colors"
+                          className="mt-4 w-full text-left rounded-[14px] border border-white/25 bg-white/[0.07] px-4 py-3 flex items-center gap-3 hover:bg-white/12 transition-colors"
                         >
-                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
+                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/15 text-white shrink-0">
                             Best
                           </span>
-                          <span className="flex-1 min-w-0 text-xs text-emerald-100/90 truncate">
+                          <span className="flex-1 min-w-0 text-xs text-white/90 truncate">
                             {providerLabel(owner?.provider ?? servedBy)} ·{' '}
                             {best.quality ?? 'Auto'} · {formatBytes(best.size_bytes)}
                             {best.language ? ` · ${best.language}` : ''}
                             {isTorrentRelease(best) ? ' · Torrent' : ''}
                           </span>
-                          <span className="text-[11px] text-emerald-300 shrink-0">Use</span>
+                          <span className="text-[11px] text-white shrink-0">Use</span>
                         </button>
                       )
                     })()}
@@ -5321,9 +5266,9 @@ export default function App() {
                         so this banner is the persistent proof a switch
                         happened. The provenance chip stays next to it. */}
                     {switchedFrom && !streamsLoading && (
-                      <div className="mt-4 rounded-[14px] border border-emerald-400/30 bg-emerald-400/8 px-4 py-3 flex flex-wrap items-center gap-3">
-                        <Check className="w-4 h-4 text-emerald-300 shrink-0" />
-                        <p className="flex-1 min-w-[200px] text-xs text-emerald-100/90">
+                      <div className="mt-4 rounded-[14px] border border-white/30 bg-white/8 px-4 py-3 flex flex-wrap items-center gap-3">
+                        <Check className="w-4 h-4 text-white shrink-0" />
+                        <p className="flex-1 min-w-[200px] text-xs text-white/90">
                           Switched to {providerLabel(servedBy)} — full{' '}
                           {details?.media_type === 'series' ? 'episode' : 'movie'} found
                           {switchReason === 'preview_only'
@@ -5334,7 +5279,7 @@ export default function App() {
                         </p>
                         <button
                           onClick={() => setDrawerOpen(true)}
-                          className="h-8 px-4 rounded-full bg-emerald-300 text-[#08090A] hover:bg-emerald-200 text-xs font-medium transition-colors"
+                          className="h-8 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium transition-colors"
                         >
                           See other sources
                         </button>
@@ -5728,7 +5673,7 @@ export default function App() {
                (on mobile when keyboard opens, logo collapses and search slides to the top) */
             <motion.div
               key="home"
-              {...PAGE_TRANSITION}
+              variants={PAGE_VARIANTS} custom={navDir} initial="enter" animate="center" exit="exit" transition={PAGE_VARIANT_TRANSITION}
               className={`h-full flex flex-col items-center max-w-2xl mx-auto transition-[padding] duration-300 ${
                 mobileSearchActive ? 'justify-start pt-1' : 'justify-center -mt-8'
               }`}
@@ -5963,7 +5908,7 @@ export default function App() {
             /* Browse Page */
             <motion.div
               key="browse"
-              {...PAGE_TRANSITION}
+              variants={PAGE_VARIANTS} custom={navDir} initial="enter" animate="center" exit="exit" transition={PAGE_VARIANT_TRANSITION}
               className="max-w-6xl mx-auto pt-8 space-y-6 [touch-action:pan-y]"
               onTouchStart={(e) => {
                 const t = e.touches[0]
@@ -6135,12 +6080,14 @@ export default function App() {
               <AnimatePresence>
                 {browseSearchOpen && (
                   <motion.div
-                    // Same pop-in as every other element (item 4):
-                    // SPRING_SOFT from y:14 / scale:0.97, not a plain
-                    // fade-slide.
-                    initial={{ opacity: 0, y: 14, scale: 0.97 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: 8, scale: 0.97 }}
+                    // Pops out of the magnifier icon (item 6): the bar
+                    // grows rightward from its left edge — under the
+                    // icon in the corner — like the glass menus grow
+                    // out of their trigger. Not the old fade-slide down.
+                    style={{ transformOrigin: 'left center' }}
+                    initial={{ opacity: 0, scaleX: 0.12 }}
+                    animate={{ opacity: 1, scaleX: 1 }}
+                    exit={{ opacity: 0, scaleX: 0.12 }}
                     transition={SPRING_SOFT}
                   >
                     <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} refract={false} className="shrink-0">
@@ -6445,7 +6392,7 @@ export default function App() {
             /* History Page */
             <motion.div
               key="history"
-              {...PAGE_TRANSITION}
+              variants={PAGE_VARIANTS} custom={navDir} initial="enter" animate="center" exit="exit" transition={PAGE_VARIANT_TRANSITION}
               /* pb-24: the last grid row must end fully above the floating
                  bottom nav at max scroll — on top of main's own bottom
                  padding, so it can never slide under the nav pill. */
@@ -6527,7 +6474,7 @@ export default function App() {
             /* Downloads Queue & Offline Library Page */
             <motion.div
               key="downloads"
-              {...PAGE_TRANSITION}
+              variants={PAGE_VARIANTS} custom={navDir} initial="enter" animate="center" exit="exit" transition={PAGE_VARIANT_TRANSITION}
               className="max-w-5xl mx-auto pt-8 pb-24 sm:pb-10 space-y-8"
             >
               {/* Active Queue: completed rows live in the library
@@ -6839,7 +6786,7 @@ export default function App() {
                which navigates to the existing 'history' page. */
             <motion.div
               key="settings"
-              {...PAGE_TRANSITION}
+              variants={PAGE_VARIANTS} custom={navDir} initial="enter" animate="center" exit="exit" transition={PAGE_VARIANT_TRANSITION}
               className="max-w-2xl mx-auto pt-8 space-y-6"
             >
               {settingsView === 'main' ? (
@@ -7901,12 +7848,14 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* Kit toasts: one host, bottom end — the old spot (bottom
-          right on desktop, bottom on mobile). showToast() feeds it. */}
-      <GlassToaster side="bottom" align="end" offset={120} />
+      {/* Kit toasts: one host, top centre — a phone-notification
+          banner that slides down from the top, clear of the status
+          bar and the page header, and never covers the bottom of
+          the screen. showToast() feeds it. */}
+      <GlassToaster side="top" align="center" offset={72} />
 
-      {/* Hold-to-download flight (item 15): the download icon rises
-          from the finger, flies to the Downloads nav icon and lands
+      {/* Slide-to-download flight (item 2): the download icon rises
+          from the slide's end, flies to the Downloads nav icon and lands
           there — the toast pops only once it has landed. */}
       <AnimatePresence>
         {flyIcon && (
@@ -8110,7 +8059,7 @@ export default function App() {
                 initial={{ opacity: 0 }}
                 animate={{ opacity: [0.55, 0.95, 0.55], scale: [1, 1.05, 1] }}
                 transition={{ duration: 1.8, repeat: Infinity, ease: 'easeInOut' }}
-                className="absolute -inset-1.5 rounded-full bg-emerald-400/25 blur-md pointer-events-none"
+                className="absolute -inset-1.5 rounded-full bg-white/25 blur-md pointer-events-none"
               />
             )}
             <motion.button
@@ -8176,7 +8125,7 @@ export default function App() {
               <span
                 className={`relative z-10 w-11 h-11 rounded-full flex items-center justify-center shrink-0 transition-colors duration-300 ${
                   torrentReady
-                    ? 'bg-emerald-400 text-[#08090A] shadow-[0_6px_20px_rgba(52,211,153,0.45)]'
+                    ? 'bg-white text-[#08090A] shadow-[0_6px_20px_rgba(255,255,255,0.45)]'
                     : 'text-white'
                 }`}
               >
@@ -8366,14 +8315,14 @@ export default function App() {
                           aria-pressed={active}
                           className={`w-full text-left p-3.5 rounded-[16px] border transition-colors flex items-start gap-3 min-w-0 ${
                             active
-                              ? 'bg-emerald-400/12 border-emerald-400/50 shadow-[0_0_0_1px_rgba(52,211,153,0.35),0_0_18px_rgba(52,211,153,0.15)]'
+                              ? 'bg-white/12 border-white/50 shadow-[0_0_0_1px_rgba(255,255,255,0.35),0_0_18px_rgba(255,255,255,0.15)]'
                               : 'bg-white/3 border-white/[0.07] hover:bg-white/6'
                           }`}
                         >
                           <span
                             className={`mt-0.5 w-5 h-5 rounded-full flex items-center justify-center shrink-0 border ${
                               active
-                                ? 'bg-emerald-400 border-emerald-400'
+                                ? 'bg-white border-white'
                                 : 'border-white/25'
                             }`}
                           >
@@ -8387,7 +8336,7 @@ export default function App() {
                                 {providerLabel(o.provider)}
                               </span>
                               {isBest && (
-                                <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400 text-black font-semibold shrink-0">
+                                <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white text-black font-semibold shrink-0">
                                   Best
                                 </span>
                               )}
@@ -8512,16 +8461,31 @@ export default function App() {
                 <p className="text-[11px] text-[#8A8F98] text-center mb-2.5">
                   Saves to {isAndroid ? 'Download/Playora' : downloadDir}
                 </p>
-                <GlassButton
-                  size="lg"
-                  material="tinted"
-                  onClick={confirmDownloadPick}
-                  disabled={!downloadPick}
-                  className="w-full bg-white text-[#08090A] hover:bg-zinc-200"
-                >
-                  <Download className="w-4 h-4" />
-                  Download
-                </GlassButton>
+                {/* Slide-to-download: the same drag-across gesture as
+                    slide-to-delete — the handle has to be dragged all
+                    the way across, so a stray tap can't start a
+                    download. The icon flies from the slide's end to
+                    the Downloads nav icon when it lands. */}
+                {downloadPick ? (
+                  <div ref={slideDownloadRef} className="flex justify-center">
+                    <SlideConfirm
+                      width={340}
+                      label="Slide to download"
+                      doneLabel="Downloading"
+                      onConfirm={() => {
+                        const r = slideDownloadRef.current?.getBoundingClientRect()
+                        if (r) {
+                          holdPointRef.current = { x: r.right - 28, y: r.top + r.height / 2 }
+                        }
+                        confirmDownloadPick()
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[#8A8F98] text-center">
+                    Pick a quality above to download.
+                  </p>
+                )}
                 <button
                   onClick={() => setDownloadSheetOpen(false)}
                   className="mt-1.5 w-full h-9 rounded-full text-xs text-[#8A8F98] hover:text-white transition-colors"
