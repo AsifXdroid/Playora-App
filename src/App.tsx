@@ -10,13 +10,9 @@ import {
   FolderOpen,
   Heart,
   Home,
-  List,
-  MonitorPlay,
   MoreHorizontal,
   Pause,
   Play,
-  Plus,
-  Radio,
   RotateCw,
   Search,
   Settings,
@@ -29,7 +25,6 @@ import {
   ChevronDown,
 } from 'lucide-react'
 import {
-  addTvPlaylist,
   AppUpdateInfo,
   AppUpdateProgress,
   BuiltinPlayPayload,
@@ -52,7 +47,6 @@ import {
   getFavorites,
   getHistory,
   getMergedBrowseCatalog,
-  getLiveChannels,
   getMediaDetails,
   getPlayerPrefs,
   getPlayerState,
@@ -74,7 +68,6 @@ import {
   isTauriRuntime,
   getNetworkType,
   isWifiConnected,
-  LiveChannelItem,
   LocalMediaFile,
   MediaDetails,
   NoProviderInfo,
@@ -154,8 +147,8 @@ import {
   SettingsSwitch,
 } from './components/SettingsList'
 
-type Page = 'home' | 'browse' | 'history' | 'live' | 'downloads' | 'settings'
-type BrowseFilter = 'all' | 'movie' | 'series' | 'anime' | 'favorites' | 'live'
+type Page = 'home' | 'browse' | 'history' | 'downloads' | 'settings'
+type BrowseFilter = 'all' | 'movie' | 'series' | 'anime' | 'favorites'
 
 const SPRING_SOFT = { type: 'spring' as const, stiffness: 360, damping: 32, mass: 0.85 }
 const SPRING_SNAPPY = { type: 'spring' as const, stiffness: 460, damping: 34, mass: 0.75 }
@@ -217,7 +210,7 @@ const formatClock = (seconds: number): string => {
 }
 
 function mockToCatalog(): CatalogItem[] {
-  return MOCK_MEDIA.filter((m) => m.type !== 'live').map((m) => ({
+  return MOCK_MEDIA.map((m) => ({
     id: { provider: 'moviebox', value: m.id },
     title: m.title,
     media_type: m.type === 'movie' ? 'movie' : 'series',
@@ -547,6 +540,7 @@ function HistoryCard({
   onPlay,
   onLongPress,
   onToggleSelect,
+  onSwipeDelete,
 }: {
   item: UiHistoryItem
   index: number
@@ -556,10 +550,16 @@ function HistoryCard({
   onPlay: () => void
   onLongPress: () => void
   onToggleSelect: () => void
+  onSwipeDelete: () => void
 }) {
   const timerRef = useRef<number | null>(null)
   const longPressedRef = useRef(false)
   const startPosRef = useRef<{ x: number; y: number } | null>(null)
+  // Slide-to-delete (item 12): a horizontal swipe past the threshold
+  // slides the card off and deletes it. draggedRef swallows the click
+  // that would otherwise fire after the drag ends (and open the title).
+  const draggedRef = useRef(false)
+  const [exitDir, setExitDir] = useState(0)
   const clearTimer = () => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current)
@@ -569,15 +569,44 @@ function HistoryCard({
   const remaining = historyRemainingLabel(item)
   const watched = historyWatchedLabel(item)
   const pct = Math.max(0, Math.min(100, item.percent))
+  // Red delete field revealed under the card while it is swiped
+  // sideways — no per-card X, just the swipe affordance.
   return (
+    <div className="relative rounded-[22px] min-w-0">
+      <div className="absolute inset-0 rounded-[22px] bg-rose-500/85 flex items-center justify-between px-4">
+        <span className="text-xs font-semibold text-white">Delete</span>
+        <span className="text-xs font-semibold text-white">Delete</span>
+      </div>
     <motion.div
       // Only the first screenful animates in (see Browse grid): a long
       // history animating every card at once froze the desktop webview.
       initial={index < 12 ? { opacity: 0, y: 14, scale: 0.96 } : false}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
-      transition={{ ...SPRING_SOFT, delay: Math.min(index, 10) * 0.03 }}
+      animate={
+        exitDir !== 0
+          ? { x: exitDir * 420, opacity: 0 }
+          : { opacity: 1, y: 0, scale: 1, x: 0 }
+      }
+      transition={{ ...SPRING_SOFT, delay: exitDir !== 0 ? 0 : Math.min(index, 10) * 0.03 }}
       whileHover={{ y: -5, scale: 1.02 }}
       whileTap={{ scale: 0.98 }}
+      // Slide-to-delete: horizontal drag only (touch-action stays
+      // pan-y, so vertical scroll still works). Disabled in select
+      // mode, where taps toggle selection.
+      drag={selectionMode ? false : 'x'}
+      dragConstraints={{ left: -160, right: 160 }}
+      dragElastic={0.06}
+      onDragEnd={(_, info) => {
+        if (Math.abs(info.offset.x) > 90) {
+          draggedRef.current = true
+          setExitDir(info.offset.x < 0 ? -1 : 1)
+          window.setTimeout(onSwipeDelete, 180)
+        } else if (Math.abs(info.offset.x) > 10) {
+          draggedRef.current = true
+          window.setTimeout(() => {
+            draggedRef.current = false
+          }, 200)
+        }
+      }}
       role="button"
       tabIndex={0}
       aria-label={`${item.title}${selectionMode ? (selected ? ', selected' : ', not selected') : ''}`}
@@ -603,6 +632,12 @@ function HistoryCard({
         if (!selectionMode) onLongPress()
       }}
       onClick={() => {
+        // A swipe just ended — swallow the click so the title
+        // doesn't open after a slide-to-delete drag.
+        if (draggedRef.current) {
+          draggedRef.current = false
+          return
+        }
         if (longPressedRef.current) {
           longPressedRef.current = false
           return
@@ -715,6 +750,7 @@ function HistoryCard({
         </div>
       </div>
     </motion.div>
+    </div>
   )
 }
 
@@ -1225,38 +1261,6 @@ function AllSourcesCompare({
 // One detail-page picker row: label left, current choice + chevron
 // right, tap to expand the choices inline below. Module-level on
 // purpose (see SettingsList) — no remount/focus theft.
-function PickerRow({
-  label,
-  value,
-  open,
-  onToggle,
-  children,
-}: {
-  label: string
-  value: string
-  open: boolean
-  onToggle: () => void
-  children: React.ReactNode
-}) {
-  return (
-    <div className="border-b border-white/6 last:border-b-0">
-      <button
-        onClick={onToggle}
-        className="w-full min-h-[48px] px-1 py-2.5 flex items-center justify-between gap-3 text-left rounded-xl hover:bg-white/4 active:bg-white/6 transition-colors"
-      >
-        <span className="text-xs font-medium text-[#8A8F98] shrink-0">{label}</span>
-        <span className="flex items-center gap-1.5 min-w-0">
-          <span className="text-xs text-white truncate">{value}</span>
-          <ChevronDown
-            className={`w-4 h-4 text-[#8A8F98] shrink-0 transition-transform ${open ? 'rotate-180' : ''}`}
-          />
-        </span>
-      </button>
-      {open && <div className="pb-3 px-1">{children}</div>}
-    </div>
-  )
-}
-
 // localStorage key for the update version the user dismissed with "Not now".
 // A dismissal only hides that one version: a later check that finds a newer
 // latest_version no longer matches, so the notice comes back on its own.
@@ -1365,7 +1369,6 @@ export default function App() {
     <GlassDropdownMenu
       open={searchProviderMenu === which}
       onOpenChange={(open) => setSearchProviderMenu(open ? which : null)}
-      over="center"
     >
       <GlassButtonGroup size="sm" className="bg-neutral-900 text-white">
         <GlassDropdownMenuTrigger asChild>
@@ -1468,6 +1471,18 @@ export default function App() {
 
   // Detail & Streams
   const [selectedCatalog, setSelectedCatalog] = useState<CatalogItem | null>(null)
+  // Tab parking (item 11b): when the user leaves the tab a detail page was
+  // opened from, the detail is parked — selectedCatalog and all detail
+  // state stay alive, the page just hides — so tapping that tab again (or
+  // Back from Settings) brings the same movie back instead of the top of
+  // the tab. detailOrigin is the tab the detail belongs to. Explicit
+  // close (detail back button, Escape, Android back) still calls
+  // closeDetail() and clears everything.
+  const [detailOrigin, setDetailOrigin] = useState<Page | null>(null)
+  const [detailParked, setDetailParked] = useState(false)
+  // Detail description fold (item 6): folded to ~2 lines by default,
+  // tap "Read more" to expand the full synopsis.
+  const [descExpanded, setDescExpanded] = useState(false)
   const [details, setDetails] = useState<MediaDetails | null>(null)
   const [detailsLoading, setDetailsLoading] = useState(false)
   const [selectedSeason, setSelectedSeason] = useState(1)
@@ -1548,20 +1563,12 @@ export default function App() {
   const previewOnly = releases.length > 0 && releases.every(isPreviewRelease)
   const [selectedSubtitle, setSelectedSubtitle] = useState<SubtitleOption | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
-  // Detail-page picker rows (provider / quality / audio / captions):
-  // which row is expanded inline. One at a time, null = all folded.
-  const [pickerOpen, setPickerOpen] = useState<
-    'provider' | 'quality' | 'audio' | 'captions' | null
-  >(null)
   const [launchingPlayer, setLaunchingPlayer] = useState(false)
 
   // User data & Settings
   const [historyItems, setHistoryItems] = useState<UiHistoryItem[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
   const [favorites, setFavorites] = useState<FavoriteItem[]>([])
-  const [liveChannels, setLiveChannels] = useState<LiveChannelItem[]>([])
-  const [m3uInput, setM3uInput] = useState('')
-  const [addingM3u, setAddingM3u] = useState(false)
   const [downloads, setDownloads] = useState<UiDownloadItem[]>([])
   const [localLibrary, setLocalLibrary] = useState<LocalMediaFile[]>([])
   const [libFilter, setLibFilter] = useState<'all' | 'Movie' | 'Series'>('all')
@@ -1923,6 +1930,20 @@ export default function App() {
     ).catch(() => {
       getHistory().then(setHistoryItems).catch(() => {})
       showToast('Could not remove selected history entries')
+    })
+  }
+
+  // Slide-to-delete (item 12): swipe one history card sideways to remove
+  // just that entry — same optimistic delete as select-mode, no confirm,
+  // no per-card X. The long-press select-mode delete stays as well.
+  const deleteSingleHistory = (item: UiHistoryItem) => {
+    const k = historyKeyOf(item)
+    setHistoryItems((prev) => prev.filter((h) => historyKeyOf(h) !== k))
+    setSelectedHistoryKeys((prev) => prev.filter((x) => x !== k))
+    if (!inTauri) return
+    removeHistoryItem(item.provider, item.subject_id, item.season, item.episode).catch(() => {
+      getHistory().then(setHistoryItems).catch(() => {})
+      showToast('Could not remove that history entry')
     })
   }
 
@@ -2565,11 +2586,6 @@ export default function App() {
         .catch(() => {})
         .finally(() => setHistoryLoading(false))
     }
-    if (page === 'live' || (page === 'browse' && browseFilter === 'live')) {
-      getLiveChannels()
-        .then(setLiveChannels)
-        .catch(() => {})
-    }
     if (page === 'downloads') {
       getDownloads()
         .then(setDownloads)
@@ -2751,8 +2767,9 @@ export default function App() {
     streamSeqRef.current += 1
     setDetailsLoading(false)
     setStreamsLoading(false)
-    setPickerOpen(null)
     setSelectedCatalog(null)
+    setDetailOrigin(null)
+    setDetailParked(false)
     // Going back drops the saved sources: reopening the title
     // searches all sources fresh.
     alternativesCacheRef.current.clear()
@@ -2944,6 +2961,12 @@ export default function App() {
     setHomeFocused(false)
     homeInputRef.current?.blur()
     setSelectedCatalog(item)
+    // The detail belongs to the tab it was opened from (item 11a/b):
+    // the nav keeps that tab highlighted, and leaving the tab parks
+    // the detail instead of closing it.
+    setDetailOrigin(page)
+    setDetailParked(false)
+    setDescExpanded(false)
     setDetails(null)
     setReleases([])
     setSubtitles([])
@@ -2951,7 +2974,6 @@ export default function App() {
     setSelectedSubtitle(null)
     setStreamsLoading(false)
     setDrawerOpen(false)
-    setPickerOpen(null)
     setCmdOpen(false)
     setServedBy(item.id.provider)
     setServedId(item.id.value)
@@ -3726,10 +3748,44 @@ export default function App() {
     handlePlayPrevEpisodeRef.current = handlePlayPrevEpisode
   })
 
+  // Hold-to-download (item 15): press-hold the Download button for
+  // 600 ms and the best downloadable copy starts; release early and
+  // nothing downloads. The hold point is where the finger was, so the
+  // download icon can fly from there to the Downloads nav icon.
+  const HOLD_TO_DOWNLOAD_MS = 600
+  const [holdProgress, setHoldProgress] = useState(0)
+  const holdTimerRef = useRef<number | null>(null)
+  const holdPointRef = useRef<{ x: number; y: number } | null>(null)
+  const [flyIcon, setFlyIcon] = useState<{
+    x: number
+    y: number
+    tx: number
+    ty: number
+    title: string
+    key: number
+  } | null>(null)
+
+  // Fly a download icon from the finger to the Downloads icon in the
+  // bottom nav (or the top nav on desktop) — the toast follows when
+  // it lands. Declared before handleDownload, which calls it for
+  // quiet (hold-to-download) starts.
+  const flyDownloadIcon = (title: string) => {
+    const target = document
+      .querySelector('[aria-label="Downloads"]')
+      ?.getBoundingClientRect()
+    const tx = target ? target.left + target.width / 2 : window.innerWidth / 2
+    const ty = target ? target.top + target.height / 2 : window.innerHeight - 48
+    const from = holdPointRef.current ?? {
+      x: window.innerWidth / 2,
+      y: window.innerHeight / 2,
+    }
+    setFlyIcon({ x: from.x, y: from.y, tx, ty, title, key: Date.now() })
+  }
+
   const handleDownload = async (
     releaseOverride?: Release,
     recovery: { sameTries: number; triedUrls: string[] } = { sameTries: 0, triedUrls: [] },
-    opts?: { provider?: string; pool?: Release[] },
+    opts?: { provider?: string; pool?: Release[]; quiet?: boolean },
   ) => {
     if (!inTauri) {
       showToast('Launch via Tauri to download media')
@@ -3759,15 +3815,23 @@ export default function App() {
         })
         if (item.status === 'Completed') {
           showToast('Already downloaded — find it in Downloads')
+        } else if (opts?.quiet) {
+          // Hold-to-download (item 15): no toast and no jump to the
+          // Downloads page yet — the icon flies to the nav first and
+          // the toast pops when it lands.
+          flyDownloadIcon(details.title)
         } else {
           showToast(`Download started: ${item.title}`)
         }
+        // Refresh the list so the Downloads nav badge (+1, item 8)
+        // appears right away, even off the Downloads page.
+        void getDownloads().then(setDownloads).catch(() => {})
         // After the started toast so the quiet mobile-data note is
         // the one that stays visible (first attempt only).
         if (recovery.sameTries === 0 && recovery.triedUrls.length === 0) {
           notifyLargeOnMobileData(rel.size_bytes)
         }
-        setPage('downloads')
+        if (!opts?.quiet) setPage('downloads')
       } catch (e) {
         // Same flaky-mirror recovery as Play: retry twice, then the
         // next best release, only then a plain error with Retry.
@@ -3819,6 +3883,15 @@ export default function App() {
     await start()
   }
 
+  // Favourite haptic (item 13): a short buzz on add/remove, the same
+  // tactile feel delete has — a no-op where vibration isn't available
+  // (desktop browsers).
+  const buzzFavorite = () => {
+    try {
+      navigator.vibrate?.(15)
+    } catch {}
+  }
+
   const handleToggleFavorite = async () => {
     if (!details) return
     if (!inTauri) {
@@ -3826,9 +3899,11 @@ export default function App() {
       return
     }
     try {
-      await toggleFavorite(details.id.provider, details)
+      const nowFav = await toggleFavorite(details.id.provider, details)
       const updated = await getFavorites()
       setFavorites(updated)
+      buzzFavorite()
+      showToast(nowFav ? 'Added to favourites' : 'Removed from favourites')
     } catch (e) {
       showToast(String(e))
     }
@@ -3865,26 +3940,10 @@ export default function App() {
         dubs: [],
       })
       setFavorites(await getFavorites())
+      buzzFavorite()
       showToast(nowFav ? 'Added to favourites' : 'Removed from favourites')
     } catch (e) {
       showToast(String(e))
-    }
-  }
-
-  const handleAddM3u = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!m3uInput.trim() || !inTauri) return
-    setAddingM3u(true)
-    try {
-      const count = await addTvPlaylist(m3uInput.trim())
-      setM3uInput('')
-      showToast(`Imported ${count} Live TV channels`)
-      const channels = await getLiveChannels()
-      setLiveChannels(channels)
-    } catch (err) {
-      showToast(String(err))
-    } finally {
-      setAddingM3u(false)
     }
   }
 
@@ -4407,7 +4466,13 @@ export default function App() {
       else if (confirmAction) { confirmAction.onCancel?.(); setConfirmAction(null) }
         else if (magnetNoApp) setMagnetNoApp(false)
         else if (drawerOpen) setDrawerOpen(false)
-        else if (selectedCatalog) closeDetail()
+        else if (selectedCatalog && !detailParked) closeDetail()
+        else if (detailParked) {
+          // Back from another tab returns to the parked movie, not
+          // the top of its tab (item 11b).
+          setDetailParked(false)
+          setPage(detailOrigin ?? 'browse')
+        }
         else if (page === 'settings' && settingsView !== 'main') backFromSettingsView()
         else if (page === 'history') setPage('settings')
         else if (
@@ -4428,7 +4493,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [cmdOpen, cmdResults, cmdIndex, drawerOpen, selectedCatalog, page, settingsView, isMobileViewport, homeFocused, keyboardOpen, homeQuery, browseSearchOpen, browseFilter, magnetNoApp, confirmAction])
+  }, [cmdOpen, cmdResults, cmdIndex, drawerOpen, selectedCatalog, detailParked, detailOrigin, page, settingsView, isMobileViewport, homeFocused, keyboardOpen, homeQuery, browseSearchOpen, browseFilter, magnetNoApp, confirmAction])
 
   const filteredBrowseItems = useMemo(() => {
     // A Browse query shows the unified all-sources search results (the
@@ -4471,25 +4536,52 @@ export default function App() {
   )
 
   const navigateTo = (target: Page) => {
-    closeDetail()
+    if (selectedCatalog) {
+      if (detailParked) {
+        // Parked on another tab: returning to the origin tab unparks
+        // the detail (same movie, same position); any other tab stays
+        // parked.
+        if (target === detailOrigin) setDetailParked(false)
+      } else if (target !== detailOrigin) {
+        // Leaving the detail's home tab: park it, don't close it —
+        // the torrent keeps loading in the background and the movie
+        // is still there when the user comes back.
+        setDetailParked(true)
+      }
+      // target === origin while visible: the detail is already shown.
+    }
     setDrawerOpen(false)
     setPage(target)
   }
 
+  // Active downloads drive the +1 badge on the Downloads nav icon
+  // (item 8): it appears the moment a download starts and counts
+  // every download still going.
+  const activeDownloadCount = downloads.filter((d) => d.status !== 'Completed').length
+  const downloadsNavIcon = (sizeClass: string) => (
+    <span className="relative flex">
+      <Download className={sizeClass} />
+      {activeDownloadCount > 0 && (
+        <span className="absolute -top-2 -right-2.5 min-w-4 h-4 px-1 rounded-full bg-[#FF3B30] text-white text-[10px] leading-none font-bold flex items-center justify-center">
+          {activeDownloadCount}
+        </span>
+      )}
+    </span>
+  )
+
   const navLinks: { id: Page; label: string; icon: React.ReactNode }[] = isAndroid
     ? [
-        { id: 'home', label: 'Home', icon: <Home className="w-5 h-5" /> },
-        { id: 'browse', label: 'Browse', icon: <Compass className="w-5 h-5" /> },
-        { id: 'downloads', label: 'Downloads', icon: <Download className="w-5 h-5" /> },
-        { id: 'settings', label: 'Settings', icon: <Settings className="w-5 h-5" /> },
+        { id: 'home', label: 'Home', icon: <Home className="size-[22px]!" /> },
+        { id: 'browse', label: 'Browse', icon: <Compass className="size-[22px]!" /> },
+        { id: 'downloads', label: 'Downloads', icon: downloadsNavIcon('size-[22px]!') },
+        { id: 'settings', label: 'Settings', icon: <Settings className="size-[22px]!" /> },
       ]
     : [
-        { id: 'home', label: 'Home', icon: <Home className="w-4 h-4" /> },
-        { id: 'browse', label: 'Browse', icon: <Compass className="w-4 h-4" /> },
-        { id: 'history', label: 'History', icon: <Clock className="w-4 h-4" /> },
-        { id: 'live', label: 'Live TV', icon: <Radio className="w-4 h-4" /> },
-        { id: 'downloads', label: 'Downloads', icon: <Download className="w-4 h-4" /> },
-        { id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
+        { id: 'home', label: 'Home', icon: <Home className="size-5!" /> },
+        { id: 'browse', label: 'Browse', icon: <Compass className="size-5!" /> },
+        { id: 'history', label: 'History', icon: <Clock className="size-5!" /> },
+        { id: 'downloads', label: 'Downloads', icon: downloadsNavIcon('size-5!') },
+        { id: 'settings', label: 'Settings', icon: <Settings className="size-5!" /> },
       ]
 
   const viewKey = selectedCatalog
@@ -4532,7 +4624,7 @@ export default function App() {
       programmaticBackRef.current = true
       window.history.back()
     }
-  }, [downloadSheetOpen, magnetNoApp, confirmAction, drawerOpen, selectedCatalog, mobileSearchActive, browseSearchOpen, page, settingsView, browseFilter])
+  }, [downloadSheetOpen, magnetNoApp, confirmAction, drawerOpen, selectedCatalog, detailParked, detailOrigin, mobileSearchActive, browseSearchOpen, page, settingsView, browseFilter])
 
   useEffect(() => {
     const onPopState = () => {
@@ -4548,7 +4640,11 @@ export default function App() {
       if (confirmAction) { confirmAction.onCancel?.(); setConfirmAction(null) }
       else if (magnetNoApp) setMagnetNoApp(false)
       else if (drawerOpen) setDrawerOpen(false)
-      else if (selectedCatalog) closeDetail()
+      else if (selectedCatalog && !detailParked) closeDetail()
+      else if (detailParked) {
+        setDetailParked(false)
+        setPage(detailOrigin ?? 'browse')
+      }
       else if (page === 'settings' && settingsView !== 'main') backFromSettingsView()
       else if (page === 'history') setPage('settings')
       else if (mobileSearchActive) {
@@ -4563,7 +4659,7 @@ export default function App() {
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
-  }, [downloadSheetOpen, magnetNoApp, confirmAction, drawerOpen, selectedCatalog, mobileSearchActive, browseSearchOpen, page, settingsView, browseFilter])
+  }, [downloadSheetOpen, magnetNoApp, confirmAction, drawerOpen, selectedCatalog, detailParked, detailOrigin, mobileSearchActive, browseSearchOpen, page, settingsView, browseFilter])
 
   const activeSeasons = details?.seasons ?? []
   const currentSeasonObj = activeSeasons.find((s) => s.number === selectedSeason) ?? activeSeasons[0]
@@ -4578,37 +4674,14 @@ export default function App() {
         (x) => x.provider === c.provider && x.details.id.value === c.details.id.value,
       ) === i,
   )
-  // Audio languages the current source actually offers (never invented);
-  // the row hides entirely when this is empty.
-  const detailAudios = sourceAudios(releases, details)
+  // Current audio language: the selected release's own language tag,
+  // else the playing dub's language. Shown on the Sources pill and
+  // picked per-source in the source picker (releases carry their
+  // language) — there is no separate Audio row any more (item 8).
   const currentAudio =
     selectedRelease?.language ??
     details?.dubs.find((d) => d.subject_id === servedId)?.language ??
     null
-
-  // Pick an audio language: prefer a release already tagged with it
-  // (torrent / 4KHDHub), else a MovieBox dub subject (reload streams
-  // for that dub), else say plainly it isn't in the current sources.
-  const handlePickAudio = (language: string) => {
-    setPickerOpen(null)
-    const match = sortReleasesForDisplay(releases).find((r) => r.language === language)
-    if (match) {
-      setSelectedRelease(match)
-      return
-    }
-    const dub = details?.dubs.find((d) => d.language === language)
-    if (dub && details) {
-      const siblings = details.dubs.map((x) => x.subject_id)
-      void loadStreams('moviebox', dub.subject_id, selectedSeason, selectedEpisode, siblings, {
-        title: details.title,
-        year: details.year,
-        mediaType: details.media_type,
-        autoSwitch: false,
-      })
-      return
-    }
-    showToast(`No ${language} audio in the current sources`)
-  }
 
   // Pick an exact source from another provider in the compare view:
   // switch in place (no reload, no vanishing options) — the provider
@@ -4734,6 +4807,55 @@ export default function App() {
     }
   }
 
+  // Hold-to-download press handling (item 15): arm a 600 ms timer on
+  // press; the fill on the button shows it arming. Releasing early
+  // cancels and nothing downloads. On completion the best
+  // downloadable copy starts quietly (no toast, no page jump — the
+  // fly + toast do that part when the icon lands).
+  const startHoldToDownload = (x: number, y: number) => {
+    if (!details) return
+    if (holdTimerRef.current !== null) return
+    const best = downloadableOptions[0] ?? null
+    if (!best) {
+      showToast('Nothing downloadable for this title right now')
+      return
+    }
+    holdPointRef.current = { x, y }
+    const started = Date.now()
+    setHoldProgress(0.01)
+    holdTimerRef.current = window.setInterval(() => {
+      const p = Math.min(1, (Date.now() - started) / HOLD_TO_DOWNLOAD_MS)
+      setHoldProgress(p)
+      if (p >= 1) {
+        if (holdTimerRef.current !== null) {
+          window.clearInterval(holdTimerRef.current)
+          holdTimerRef.current = null
+        }
+        setHoldProgress(0)
+        const { cand, rel } = best
+        if (cand) {
+          handlePickCandidateRelease(cand, rel)
+          void handleDownload(rel, undefined, {
+            provider: cand.provider,
+            pool: cand.releases,
+            quiet: true,
+          })
+        } else {
+          setSelectedRelease(rel)
+          void handleDownload(rel, undefined, { provider: servedBy, pool: releases, quiet: true })
+        }
+      }
+    }, 30)
+  }
+
+  const cancelHoldToDownload = () => {
+    if (holdTimerRef.current !== null) {
+      window.clearInterval(holdTimerRef.current)
+      holdTimerRef.current = null
+    }
+    setHoldProgress(0)
+  }
+
   // The update notice is dismissed per version: only the version the user
   // tapped "Not now" on stays hidden. A newer latest_version reappears.
   const updateDismissed =
@@ -4825,7 +4947,7 @@ export default function App() {
           <GlassTabs
             aria-label="Main navigation"
             size="lg"
-            value={selectedCatalog ? null : page}
+            value={page}
             onValueChange={navigateTo}
             options={navLinks.map((item) => ({
               value: item.id,
@@ -4833,7 +4955,7 @@ export default function App() {
               icon: item.icon,
               'aria-label': item.label,
             }))}
-            className="border border-white/16 shadow-[0_14px_40px_rgba(0,0,0,0.55)] max-w-full overflow-x-auto"
+            className="border border-white/16 shadow-[0_14px_40px_rgba(0,0,0,0.55)] max-w-full"
           />
           {/* beUI magnetic button: pulls toward the cursor on desktop
               (off on touch / reduced motion), spring press on tap. */}
@@ -4862,7 +4984,7 @@ export default function App() {
         }`}
       >
         <AnimatePresence mode="wait">
-          {selectedCatalog ? (
+          {selectedCatalog && !detailParked ? (
             /* Detail View */
             <motion.div key={viewKey} {...PAGE_TRANSITION} className="max-w-4xl w-full min-w-0 mx-auto pt-8 pb-10 sm:pb-0">
               {/* Prominent icon-only back button (global rule) — no
@@ -4871,7 +4993,11 @@ export default function App() {
                 <ProminentBackButton onBack={closeDetail} />
               </div>
 
-              <GlassCard className="p-5 sm:p-8 rounded-[34px]">
+              {/* Detail page is open — no big plate holding everything
+                  (item 8). Poster + info sit directly on the page; the
+                  small surfaces that remain (picker rows, Play, menu)
+                  carry the glass style. */}
+              <div className="min-w-0">
                 {/* items-stretch (not items-center) on mobile: with a
                     column flex, items-center sizes the text column to
                     its max-content — the unwrapped single-line width of
@@ -4895,7 +5021,17 @@ export default function App() {
                   </motion.div>
 
                   <div className="flex-1 min-w-0 w-full max-w-full">
-                    <div className="flex items-center gap-2.5 mb-2.5">
+                    {/* Refined item 8 order: poster → title → chips →
+                        folded description → Play → Sources pill →
+                        Download / Favourite row. */}
+                    <h1 className="text-3xl font-semibold tracking-tight text-white wrap-break-word">
+                      {details?.title ?? selectedCatalog.title}
+                    </h1>
+                    {details?.tagline && (
+                      <p className="text-xs text-[#8A8F98] mt-1">{details.tagline}</p>
+                    )}
+
+                    <div className="flex items-center gap-2.5 mt-2.5 mb-2.5">
                       {details?.imdb_rating && (
                         <span className="font-mono text-[11px] px-2.5 py-0.5 rounded-full bg-white/8 text-zinc-200 border border-white/10">
                           ★ {details.imdb_rating}
@@ -4909,13 +5045,6 @@ export default function App() {
                         {selectedCatalog.id.provider}
                       </span>
                     </div>
-
-                    <h1 className="text-3xl font-semibold tracking-tight text-white wrap-break-word">
-                      {details?.title ?? selectedCatalog.title}
-                    </h1>
-                    {details?.tagline && (
-                      <p className="text-xs text-[#8A8F98] mt-1">{details.tagline}</p>
-                    )}
 
                     {details?.genres && details.genres.length > 0 && (
                       <div className="flex flex-wrap gap-1.5 mt-3.5">
@@ -4935,9 +5064,27 @@ export default function App() {
                         <PillLoader inline label="Loading…" />
                       </div>
                     ) : (
-                      <p className="text-sm text-zinc-300 leading-relaxed mt-4 max-w-2xl wrap-break-word">
-                        {details?.description ?? 'No synopsis available for this title.'}
-                      </p>
+                      <div className="mt-4 max-w-2xl">
+                        <p
+                          className={`text-sm text-zinc-300 leading-relaxed wrap-break-word ${
+                            descExpanded ? '' : 'line-clamp-2'
+                          }`}
+                        >
+                          {details?.description ?? 'No synopsis available for this title.'}
+                        </p>
+                        {details?.description && details.description.length > 120 && (
+                          <button
+                            onClick={() => setDescExpanded((v) => !v)}
+                            aria-expanded={descExpanded}
+                            className="mt-1.5 inline-flex items-center gap-1 text-xs font-medium text-white/70 hover:text-white transition-colors"
+                          >
+                            {descExpanded ? 'Show less' : 'Read more'}
+                            <ChevronDown
+                              className={`w-3.5 h-3.5 transition-transform ${descExpanded ? 'rotate-180' : ''}`}
+                            />
+                          </button>
+                        )}
+                      </div>
                     )}
 
                     {/* Season & Episode Picker for Series */}
@@ -4983,170 +5130,160 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* Picker rows: provider / quality / audio / captions,
-                        all choosable in one place above Play. Current
-                        choice marked; audio row hides when the source
-                        offers no known languages (never invented). */}
-                    {details && !detailsLoading && (
-                      <div className="mt-6 rounded-[18px] border border-white/10 bg-white/3 px-3 py-1 min-w-0 max-w-full overflow-hidden">
-                        <PickerRow
-                          label="All sources"
-                          value={
-                            drawerAltLoading
-                              ? 'Checking all sources…'
-                              : providerOptions.length > 0
-                                ? `${providerOptions.length + 1} sources · Playing from ${providerLabel(servedBy)}`
-                                : `Playing from ${providerLabel(servedBy)}`
-                          }
-                          open={pickerOpen === 'provider'}
-                          onToggle={() =>
-                            setPickerOpen(pickerOpen === 'provider' ? null : 'provider')
-                          }
-                        >
-                          <div className="max-h-[55vh] overflow-y-auto pr-0.5">
-                            <AllSourcesCompare
-                              currentProvider={servedBy}
-                              currentReleases={releases}
-                              currentDetails={details}
-                              candidates={providerOptions}
-                              selectedRelease={selectedRelease}
-                              pinnedProvider={pinnedProvider}
-                              loading={drawerAltLoading}
-                              onPickCurrent={(rel) => {
-                                setSelectedRelease(rel)
-                                setPickerOpen(null)
-                              }}
-                              onPickCandidate={(cand, rel) => {
-                                handlePickCandidateRelease(cand, rel)
-                                setPickerOpen(null)
-                              }}
-                              onTogglePin={(cand) => void handleTogglePin(cand)}
-                            />
-                          </div>
-                        </PickerRow>
-
-                        <PickerRow
-                          label="Quality"
-                          value={
-                            streamsLoading
-                              ? 'Loading streams…'
-                              : selectedRelease
-                                ? `${selectedRelease.quality ?? 'Auto'} · ${formatBytes(selectedRelease.size_bytes)}`
-                                : 'No streams'
-                          }
-                          open={pickerOpen === 'quality'}
-                          onToggle={() =>
-                            setPickerOpen(pickerOpen === 'quality' ? null : 'quality')
-                          }
-                        >
-                          {releases.length > 0 ? (
-                            <div className="max-h-[50vh] overflow-y-auto pr-0.5">
-                              <ReleaseOptions
-                                releases={releases}
-                                selectedRelease={selectedRelease}
-                                onPick={(rel) => {
-                                  setSelectedRelease(rel)
-                                  setPickerOpen(null)
-                                }}
-                              />
-                            </div>
-                          ) : streamsLoading ? (
-                              <p className="text-xs text-[#8A8F98] px-0.5 py-1">
-                                <PillLoader inline label="Loading…" />
-                              </p>
-                            ) : (
-                              <p className="text-xs text-[#8A8F98] px-0.5 py-1">
-                                No streams found.
-                              </p>
-                            )}
-                        </PickerRow>
-
-                        {detailAudios.length > 0 && (
-                          <PickerRow
-                            label="Audio"
-                            value={currentAudio ?? 'Choose'}
-                            open={pickerOpen === 'audio'}
-                            onToggle={() =>
-                              setPickerOpen(pickerOpen === 'audio' ? null : 'audio')
-                            }
-                          >
-                            <div className="flex flex-wrap gap-1.5">
-                              {detailAudios.map((lang) => (
-                                <button
-                                  key={lang}
-                                  onClick={() => handlePickAudio(lang)}
-                                  className={`px-3 py-1.5 rounded-full text-xs transition-colors inline-flex items-center gap-1.5 ${
-                                    currentAudio === lang
-                                      ? 'bg-white text-[#08090A] font-medium'
-                                      : 'bg-white/6 text-zinc-200 hover:bg-white/10'
-                                  }`}
-                                >
-                                  {currentAudio === lang && <Check className="w-3 h-3" />}
-                                  {lang}
-                                </button>
-                              ))}
-                            </div>
-                          </PickerRow>
+                    {/* Play row: Play directly below the description
+                        (refined item 8) — just "Play", nothing about
+                        the player. Next Ep stays beside it for series. */}
+                    <div className="flex flex-wrap items-center gap-2.5 mt-7 min-w-0 max-w-full">
+                      <GlassButton
+                        material="tinted"
+                        autoFocus={!isAndroid}
+                        onClick={() => handlePlay()}
+                        disabled={launchingPlayer || detailsLoading || !details}
+                        className="bg-white text-[#08090A] hover:bg-zinc-200 shadow-lg"
+                      >
+                        {launchingPlayer || streamsLoading || detailsLoading ? (
+                          <PillLoader />
+                        ) : (
+                          <Play className="w-3.5 h-3.5 fill-current" />
                         )}
+                        {launchingPlayer
+                          ? 'Launching…'
+                          : detailsLoading
+                            ? 'Loading…'
+                            : !details
+                              ? 'Details unavailable'
+                              : streamsLoading
+                                ? 'Loading…'
+                                : 'Play'}
+                      </GlassButton>
 
-                        {!streamsLoading && (
-                          <PickerRow
-                            label="Captions"
-                            value={selectedSubtitle?.name ?? 'Off'}
-                            open={pickerOpen === 'captions'}
-                            onToggle={() =>
-                              setPickerOpen(pickerOpen === 'captions' ? null : 'captions')
+                      {activeSeasons.length > 0 && (
+                        <GlassButton
+                          onClick={handlePlayNextEpisode}
+                          disabled={launchingPlayer}
+                        >
+                          <span>Next Ep →</span>
+                        </GlassButton>
+                      )}
+
+                      {/* Provenance chip: persistent, not a toast — shows
+                          where the streams actually came from after a
+                          switch. Tap opens the drawer (alternatives). */}
+                      {switchedFrom && (
+                        <motion.button
+                          whileHover={{ scale: 1.02 }}
+                          whileTap={{ scale: 0.97 }}
+                          transition={SPRING_SNAPPY}
+                          onClick={() => setDrawerOpen(true)}
+                          title={`Switched from ${providerLabel(switchedFrom)} — tap for other sources`}
+                          className="h-9 px-3 rounded-full bg-white/8 border border-white/12 text-xs text-zinc-100 inline-flex items-center gap-1.5"
+                        >
+                          <span>
+                            Full {details?.media_type === 'series' ? 'episode' : 'movie'} ·{' '}
+                            {providerLabel(servedBy)}
+                          </span>
+                        </motion.button>
+                      )}
+                    </div>
+
+                    {/* Sources pill: three-dot, labelled Sources,
+                        showing the current source + language, with a
+                        chevron so it reads as "change the source
+                        here". Opens the source picker drawer —
+                        providers with their languages, qualities to
+                        pick inside. (The old ••• page menu is gone:
+                        Download, Favourite and Sources all have their
+                        own visible controls now, so it had no work
+                        left.) */}
+                    <GlassButton
+                      material="tinted"
+                      onClick={() => setDrawerOpen(true)}
+                      className="w-full min-w-0 bg-neutral-900 text-white mt-3"
+                    >
+                      <MoreHorizontal className="w-4 h-4 shrink-0" />
+                      <span className="truncate">
+                        Sources
+                        <span className="font-normal text-[#8A8F98]">
+                          {' '}
+                          · {providerLabel(servedBy)}
+                          {currentAudio ? ` · ${currentAudio}` : ''}
+                        </span>
+                      </span>
+                      {/* Chevron: it must read at a glance as "change
+                          the source here" (final item 8 guardrail) —
+                          the pill expands into the source picker. */}
+                      <ChevronDown className="w-4 h-4 shrink-0 text-[#8A8F98]" />
+                    </GlassButton>
+
+                    {/* Download / Favourite row (refined item 8): two
+                        equal glass buttons. Download is hold-to-download
+                        (item 15) — press and hold 600 ms; the fill shows
+                        the hold arming, release early and nothing
+                        downloads. Favourite pops + buzzes (item 13). */}
+                    <div className="flex items-center gap-2 mt-3 min-w-0 max-w-full">
+                      <div className="relative flex-1 min-w-0">
+                        <GlassButton
+                          material="tinted"
+                          onPointerDown={(e) => {
+                            e.preventDefault()
+                            startHoldToDownload(e.clientX, e.clientY)
+                          }}
+                          onPointerUp={cancelHoldToDownload}
+                          onPointerLeave={cancelHoldToDownload}
+                          onPointerCancel={cancelHoldToDownload}
+                          onContextMenu={(e) => e.preventDefault()}
+                          onKeyDown={(e) => {
+                            if ((e.key === 'Enter' || e.key === ' ') && !e.repeat) {
+                              e.preventDefault()
+                              const r = e.currentTarget.getBoundingClientRect()
+                              startHoldToDownload(r.left + r.width / 2, r.top + r.height / 2)
                             }
-                          >
-                            {subtitles.length > 0 ? (
-                              <div className="space-y-1 max-h-[40vh] overflow-y-auto pr-0.5">
-                                <button
-                                  onClick={() => {
-                                    setSelectedSubtitle(null)
-                                    setPickerOpen(null)
-                                  }}
-                                  className={`w-full text-left px-3 py-2 rounded-[12px] text-xs flex items-center justify-between transition-colors ${
-                                    selectedSubtitle === null
-                                      ? 'bg-white/12 text-white'
-                                      : 'text-[#8A8F98] hover:bg-white/5 hover:text-white'
-                                  }`}
-                                >
-                                  <span>Off</span>
-                                  {selectedSubtitle === null && (
-                                    <Check className="w-3.5 h-3.5 text-white" />
-                                  )}
-                                </button>
-                                {subtitles.map((sub) => (
-                                  <button
-                                    key={sub.url}
-                                    onClick={() => {
-                                      setSelectedSubtitle(sub)
-                                      setPickerOpen(null)
-                                    }}
-                                    className={`w-full text-left px-3 py-2 rounded-[12px] text-xs flex items-center justify-between transition-colors ${
-                                      selectedSubtitle?.url === sub.url
-                                        ? 'bg-white/12 text-white'
-                                        : 'text-[#8A8F98] hover:bg-white/5 hover:text-white'
-                                    }`}
-                                  >
-                                    <span className="truncate">{sub.name}</span>
-                                    {selectedSubtitle?.url === sub.url && (
-                                      <Check className="w-3.5 h-3.5 text-white shrink-0" />
-                                    )}
-                                  </button>
-                                ))}
-                              </div>
-                            ) : (
-                              <p className="text-xs text-[#8A8F98] px-0.5 py-1">
-                                {servedBy !== 'moviebox'
-                                  ? `No captions for this provider (${providerLabel(servedBy)}).`
-                                  : 'No captions for this title.'}
-                              </p>
-                            )}
-                          </PickerRow>
+                          }}
+                          onKeyUp={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') cancelHoldToDownload()
+                          }}
+                          aria-label="Download — press and hold to start"
+                          className="w-full bg-neutral-900 text-white touch-none select-none"
+                        >
+                          <Download className="w-4 h-4 shrink-0" />
+                          <span className="truncate">
+                            {holdProgress > 0 ? 'Keep holding…' : 'Hold to download'}
+                          </span>
+                        </GlassButton>
+                        {holdProgress > 0 && (
+                          <span className="absolute inset-0 rounded-full overflow-hidden pointer-events-none">
+                            <span
+                              className="block h-full bg-white/20 transition-[width] duration-75 linear"
+                              style={{ width: `${Math.round(holdProgress * 100)}%` }}
+                            />
+                          </span>
                         )}
                       </div>
-                    )}
+
+                      <GlassButton
+                        material="tinted"
+                        onClick={() => void handleToggleFavorite()}
+                        aria-label={isFavorited ? 'Remove from favourites' : 'Add to favourites'}
+                        className={`flex-1 min-w-0 bg-neutral-900 ${
+                          isFavorited ? 'text-rose-300' : 'text-white'
+                        }`}
+                      >
+                        <motion.span
+                          key={String(isFavorited)}
+                          initial={{ scale: 0.4 }}
+                          animate={{ scale: 1 }}
+                          transition={{ type: 'spring', stiffness: 500, damping: 18 }}
+                          className="flex shrink-0"
+                        >
+                          <Heart
+                            className={`w-4 h-4 ${isFavorited ? 'fill-current text-rose-400' : ''}`}
+                          />
+                        </motion.span>
+                        <span className="truncate">
+                          {isFavorited ? 'Favourited' : 'Favourite'}
+                        </span>
+                      </GlassButton>
+                    </div>
 
                     {(() => {
                       const best = bestOverallRelease([
@@ -5178,127 +5315,6 @@ export default function App() {
                         </button>
                       )
                     })()}
-
-                    <div className="flex flex-wrap items-center gap-2.5 mt-7 min-w-0 max-w-full">
-                      {/* beUI magnetic button: the main Play action. Spring
-                          press (0.97) on tap; magnetic pull on desktop
-                          hover only — on touch it is a plain button. */}
-                      <GlassButton
-                        material="tinted"
-                        autoFocus={!isAndroid}
-                        onClick={() => handlePlay()}
-                        disabled={launchingPlayer || detailsLoading || !details}
-                        className="bg-white text-[#08090A] hover:bg-zinc-200 shadow-lg"
-                      >
-                        {launchingPlayer || streamsLoading || detailsLoading ? (
-                          <PillLoader />
-                        ) : (
-                          <Play className="w-3.5 h-3.5 fill-current" />
-                        )}
-                        {launchingPlayer
-                          ? `Launching ${formatPlayerName(player)}...`
-                          : detailsLoading
-                            ? 'Loading details...'
-                            : !details
-                              ? 'Details unavailable'
-                              : streamsLoading
-                                ? 'Loading streams...'
-                                : selectedRelease && isTorrentRelease(selectedRelease)
-                                  ? 'Play in torrent app'
-                                  : `Play in ${formatPlayerName(player)}`}
-                      </GlassButton>
-
-                      {activeSeasons.length > 0 && (
-                        <GlassButton
-                          onClick={handlePlayNextEpisode}
-                          disabled={launchingPlayer}
-                        >
-                          <span>Next Ep →</span>
-                        </GlassButton>
-                      )}
-
-                      {/* Labelled "Sources" first: a bare quality ("1080p")
-                          reads as a badge, not a provider switcher — the
-                          user never found it. The picker rows above carry
-                          the same choices; this opens the full drawer. */}
-                      <GlassButton onClick={() => setDrawerOpen(true)}>
-                        <List className="w-3.5 h-3.5" />
-                        <span>
-                          Sources
-                          {selectedRelease?.quality ? ` · ${selectedRelease.quality}` : ''}
-                          {selectedRelease && isPreviewRelease(selectedRelease) ? ' (Preview)' : ''}
-                          {selectedRelease && isTorrentRelease(selectedRelease) ? ' (Torrent)' : ''}
-                          {selectedSubtitle ? ` · ${selectedSubtitle.name}` : ''}
-                        </span>
-                      </GlassButton>
-
-                      {/* Provenance chip: persistent, not a toast — shows
-                          where the streams actually came from after a
-                          switch. Tap opens the drawer (alternatives). */}
-                      {switchedFrom && (
-                        <motion.button
-                          whileHover={{ scale: 1.02 }}
-                          whileTap={{ scale: 0.97 }}
-                          transition={SPRING_SNAPPY}
-                          onClick={() => setDrawerOpen(true)}
-                          title={`Switched from ${providerLabel(switchedFrom)} — tap for other sources`}
-                          className="h-9 px-3 rounded-full bg-white/8 border border-white/12 text-xs text-zinc-100 inline-flex items-center gap-1.5"
-                        >
-                          <span>
-                            Full {details?.media_type === 'series' ? 'episode' : 'movie'} ·{' '}
-                            {providerLabel(servedBy)}
-                          </span>
-                        </motion.button>
-                      )}
-
-                      <GlassButton onClick={openDownloadSheet}>
-                        <Download className="w-3.5 h-3.5" />
-                        Download
-                      </GlassButton>
-
-                      <GlassButton
-                        material="tinted"
-                        aria-label={isFavorited ? 'Remove from favourites' : 'Add to favourites'}
-                        onClick={handleToggleFavorite}
-                        className={
-                          isFavorited
-                            ? 'w-10 !px-0 bg-white/16 border border-white/[0.28] text-white'
-                            : 'w-10 !px-0 bg-neutral-900 text-[#8A8F98] hover:text-white'
-                        }
-                      >
-                        <Heart className={`w-3.5 h-3.5 ${isFavorited ? 'fill-current' : ''}`} />
-                      </GlassButton>
-
-                      {/* More actions: the kit's menu grows out of the
-                          button. Open in MPV is a one-off — the saved
-                          default player is untouched. (Copy title is
-                          not here: the app has no clipboard use yet.) */}
-                      <GlassDropdownMenu over="center">
-                        <GlassButtonGroup className="bg-neutral-900 text-white">
-                          <GlassDropdownMenuTrigger asChild>
-                            <GlassButtonGroupItem aria-label="More options" className="px-0">
-                              <MoreHorizontal className="w-4 h-4" />
-                            </GlassButtonGroupItem>
-                          </GlassDropdownMenuTrigger>
-                        </GlassButtonGroup>
-                        <GlassDropdownMenuContent>
-                          {!isAndroid && (
-                            <GlassDropdownMenuItem
-                              onSelect={() =>
-                                void handlePlay(undefined, false, false, undefined, 'mpv')
-                              }
-                            >
-                              <MonitorPlay className="w-4 h-4" />
-                              Open in MPV
-                            </GlassDropdownMenuItem>
-                          )}
-                          <GlassDropdownMenuItem onSelect={openDownloadSheet}>
-                            <Download className="w-4 h-4" />
-                            Download
-                          </GlassDropdownMenuItem>
-                        </GlassDropdownMenuContent>
-                      </GlassDropdownMenu>
-                    </div>
 
                     {/* Landed switch, in plain words (§4 visibility): the
                         transient "Checking Dramachi…" line is gone by now,
@@ -5705,7 +5721,7 @@ export default function App() {
                     )}
                   </div>
                 </div>
-              </GlassCard>
+              </div>
             </motion.div>
           ) : page === 'home' ? (
             /* First Screen: Full Blank Canvas + Big Playora Logo + Centered Glass Search Bar
@@ -5740,7 +5756,7 @@ export default function App() {
                   mobileSearchActive ? 'flex-1 min-h-0 flex flex-col' : ''
                 }`}
               >
-                <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} refract={false} className="shrink-0">
+                <GlassCard className="rounded-[22px] shrink-0">
                   <div className="px-4 h-14 flex items-center gap-3">
                     {homeSearching ? (
                       <PillLoader />
@@ -5807,7 +5823,7 @@ export default function App() {
                       </kbd>
                     ) : null}
                   </div>
-                </LiquidGlass>
+                </GlassCard>
 
                 <AnimatePresence>
                   {homeQuery.trim() && (
@@ -5822,12 +5838,7 @@ export default function App() {
                           : 'absolute left-0 right-0 mt-2.5 z-40'
                       }
                     >
-                      <LiquidGlass
-                        radius={22}
-                        bezelWidth={16}
-                        refract={false}
-                        className="p-2 bg-[#0B0C0F]/95 max-h-full overflow-hidden"
-                      >
+                      <GlassCard className="rounded-[22px] p-2 max-h-full overflow-hidden">
                         <div
                           ref={homeListRef}
                           style={
@@ -5908,7 +5919,7 @@ export default function App() {
                             <span>↵ Open · Esc Clear</span>
                           </div>
                         )}
-                      </LiquidGlass>
+                      </GlassCard>
                     </motion.div>
                   )}
                 </AnimatePresence>
@@ -5927,17 +5938,13 @@ export default function App() {
                       [
                         { id: 'browse', label: 'Browse Library' },
                         { id: 'history', label: 'Watch History' },
-                        { id: 'live', label: 'Live TV' },
                       ] as const
                     ).map((pill) => (
                       <GlassButton
                         key={pill.id}
                         size="sm"
                         onClick={() => {
-                          if (isAndroid && pill.id === 'live') {
-                            setBrowseFilter('live')
-                            navigateTo('browse')
-                          } else if (isAndroid && pill.id === 'history') {
+                          if (isAndroid && pill.id === 'history') {
                             navigateTo('settings')
                           } else {
                             navigateTo(pill.id)
@@ -5978,12 +5985,11 @@ export default function App() {
                 }
               }}
               onTouchCancel={(e) => {
-                // Nested scrollers (the Live TV channel list) can claim
-                // the gesture and fire touchcancel instead of touchend,
-                // which trapped users on Live TV — no swipe back. Run
-                // the same section-turn check from the last tracked
-                // position. touch-action: pan-y above keeps horizontal
-                // swipes coming to us while vertical scroll stays native.
+                // A nested scroller claiming the gesture fires
+                // touchcancel instead of touchend — run the same
+                // section-turn check from the last tracked position.
+                // touch-action: pan-y above keeps horizontal swipes
+                // coming to us while vertical scroll stays native.
                 const start = browseTouchStart.current
                 browseTouchStart.current = null
                 if (!start || selectedCatalog) return
@@ -6001,7 +6007,6 @@ export default function App() {
                     'movie',
                     'series',
                     'anime',
-                    'live',
                   ]
                   const idx = sections.indexOf(browseFilter)
                   const next = idx + (dx < 0 ? 1 : -1)
@@ -6016,10 +6021,9 @@ export default function App() {
               onTouchEnd={(e) => {
                 // Horizontal intent lock (like the player gestures):
                 // a clear sideways thumb swipe turns the section page
-                // (All → Movies → Series → Anime → Live TV, swipe
-                // back returns); anything mostly vertical is scroll
-                // and never switches. Swipe down at the top still
-                // opens search.
+                // (All → Movies → Series → Anime, swipe back returns);
+                // anything mostly vertical is scroll and never switches.
+                // Swipe down at the top still opens search.
                 const start = browseTouchStart.current
                 browseTouchStart.current = null
                 const end = e.changedTouches[0]
@@ -6038,7 +6042,6 @@ export default function App() {
                     'movie',
                     'series',
                     'anime',
-                    'live',
                   ]
                   const idx = sections.indexOf(browseFilter)
                   const next = idx + (dx < 0 ? 1 : -1)
@@ -6071,31 +6074,74 @@ export default function App() {
                   <Search className="w-4 h-4" />
                 </GlassButton>
 
-                <GlassButton onClick={() => setBrowseFilterOpen((v) => !v)}>
-                  <span>
-                    {browseFilter === 'movie'
-                      ? 'Movies'
-                      : browseFilter === 'series'
-                        ? 'Series'
-                        : browseFilter === 'anime'
-                          ? 'Anime'
-                          : browseFilter === 'live'
-                            ? 'Live TV'
-                            : 'All'}
-                  </span>
-                  <ChevronDown
-                    className={`w-3.5 h-3.5 transition-transform ${browseFilterOpen ? 'rotate-180' : ''}`}
-                  />
-                </GlassButton>
+                {/* Category picker: the SAME popup as the search
+                    provider select (item 3) — GlassDropdownMenu, opening
+                    downward below its trigger, clear of the status bar.
+                    Live TV is gone (item 5): All / Movies / Series /
+                    Anime only. */}
+                <GlassDropdownMenu
+                  open={browseFilterOpen}
+                  onOpenChange={setBrowseFilterOpen}
+                >
+                  <GlassButtonGroup size="sm" className="bg-neutral-900 text-white">
+                    <GlassDropdownMenuTrigger asChild>
+                      <GlassButtonGroupItem
+                        aria-label="Browse category"
+                        onMouseDown={(e) => e.preventDefault()}
+                      >
+                        <span>
+                          {browseFilter === 'movie'
+                            ? 'Movies'
+                            : browseFilter === 'series'
+                              ? 'Series'
+                              : browseFilter === 'anime'
+                                ? 'Anime'
+                                : 'All'}
+                        </span>
+                        <ChevronDown
+                          className={`w-3.5 h-3.5 transition-transform ${browseFilterOpen ? 'rotate-180' : ''}`}
+                        />
+                      </GlassButtonGroupItem>
+                    </GlassDropdownMenuTrigger>
+                  </GlassButtonGroup>
+                  <GlassDropdownMenuContent>
+                    {(
+                      [
+                        { value: 'all', label: 'All' },
+                        { value: 'movie', label: 'Movies' },
+                        { value: 'series', label: 'Series' },
+                        { value: 'anime', label: 'Anime' },
+                      ] as const
+                    ).map((opt) => (
+                      <GlassDropdownMenuItem
+                        key={opt.value}
+                        onSelect={() => {
+                          const sections: BrowseFilter[] = ['all', 'movie', 'series', 'anime']
+                          setBrowseSwipeDir(
+                            sections.indexOf(opt.value) >= sections.indexOf(browseFilter) ? 1 : -1,
+                          )
+                          setBrowseFilter(opt.value)
+                          setBrowseFilterOpen(false)
+                        }}
+                      >
+                        {opt.label}
+                        {browseFilter === opt.value && <Check className="w-4 h-4 ml-auto" />}
+                      </GlassDropdownMenuItem>
+                    ))}
+                  </GlassDropdownMenuContent>
+                </GlassDropdownMenu>
               </div>
 
               <AnimatePresence>
                 {browseSearchOpen && (
                   <motion.div
-                    initial={{ opacity: 0, y: -6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -6 }}
-                    transition={{ duration: 0.16, ease: 'easeOut' }}
+                    // Same pop-in as every other element (item 4):
+                    // SPRING_SOFT from y:14 / scale:0.97, not a plain
+                    // fade-slide.
+                    initial={{ opacity: 0, y: 14, scale: 0.97 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 8, scale: 0.97 }}
+                    transition={SPRING_SOFT}
                   >
                     <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} refract={false} className="shrink-0">
                       <div className="px-4 h-12 flex items-center gap-3">
@@ -6109,8 +6155,8 @@ export default function App() {
                             const v = e.target.value
                             setBrowseQuery(v)
                             // Searching always searches all sources,
-                            // not the Live TV / Anime section.
-                            if (v && (browseFilter === 'anime' || browseFilter === 'live')) {
+                            // not the Anime section.
+                            if (v && browseFilter === 'anime') {
                               setBrowseFilter('all')
                             }
                           }}
@@ -6135,39 +6181,6 @@ export default function App() {
                         </button>
                       </div>
                     </LiquidGlass>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-
-              <AnimatePresence>
-                {browseFilterOpen && (
-                  <motion.div
-                    initial={{ opacity: 0, y: -6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -6 }}
-                    transition={{ duration: 0.16, ease: 'easeOut' }}
-                    className="flex flex-wrap gap-2"
-                  >
-                    <GlassTabs<BrowseFilter>
-                      size="sm"
-                      aria-label="Browse filter"
-                      options={[
-                        { value: 'all', label: 'All' },
-                        { value: 'movie', label: 'Movies' },
-                        { value: 'series', label: 'Series' },
-                        { value: 'anime', label: 'Anime' },
-                        { value: 'live', label: 'Live TV' },
-                      ]}
-                      value={browseFilter}
-                      onValueChange={(v) => {
-                        const sections: BrowseFilter[] = ['all', 'movie', 'series', 'anime', 'live']
-                        setBrowseSwipeDir(
-                          sections.indexOf(v) >= sections.indexOf(browseFilter) ? 1 : -1,
-                        )
-                        setBrowseFilter(v)
-                        setBrowseFilterOpen(false)
-                      }}
-                    />
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -6236,7 +6249,6 @@ export default function App() {
                             'movie',
                             'series',
                             'anime',
-                            'live',
                           ]
                           setBrowseSwipeDir(
                             sections.indexOf('anime') >=
@@ -6264,90 +6276,7 @@ export default function App() {
                 animate={{ opacity: 1, x: 0 }}
                 transition={SPRING_SOFT}
               >
-              {browseFilter === 'live' ? (
-                <div className="space-y-4">
-                  <form onSubmit={handleAddM3u} className="flex gap-2">
-                    <div className="flex-1">
-                      <GlassCard className="rounded-[22px]">
-                        <input
-                          value={m3uInput}
-                          onChange={(e) => setM3uInput(e.target.value)}
-                          placeholder="Paste M3U / M3U8 playlist URL..."
-                          className="w-full h-11 px-4 bg-transparent text-xs text-white placeholder:text-[#8A8F98] focus:outline-hidden"
-                        />
-                      </GlassCard>
-                    </div>
-                    <GlassButton
-                      size="lg"
-                      material="tinted"
-                      type="submit"
-                      disabled={addingM3u}
-                      className="bg-white text-[#08090A] hover:bg-zinc-200 shrink-0"
-                    >
-                      {addingM3u ? (
-                        <PillLoader />
-                      ) : (
-                        <Plus className="w-3.5 h-3.5" />
-                      )}
-                      Add M3U
-                    </GlassButton>
-                  </form>
-
-                    <div className="divide-y divide-white/6 max-h-[60vh] overflow-y-auto [touch-action:pan-y]">
-                      {liveChannels.map((ch) => (
-                        <div
-                          key={`${ch.id}-${ch.stream_url}`}
-                          className="p-4 flex items-center justify-between hover:bg-white/4 transition-colors"
-                        >
-                          <div className="min-w-0 pr-4">
-                            <div className="flex items-center gap-2">
-                              <p className="text-sm font-medium text-white truncate">{ch.name}</p>
-                              <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/8 text-zinc-200 inline-flex items-center gap-1.5 shrink-0">
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                                LIVE
-                              </span>
-                            </div>
-                            <p className="text-xs text-[#8A8F98] mt-1 truncate">
-                              {ch.group || 'General'}
-                            </p>
-                          </div>
-                          <GlassButton
-                            size="sm"
-                            material="tinted"
-                            onClick={() => {
-                              if (!inTauri) return
-                              playMedia({
-                                player,
-                                provider: 'live',
-                                subject_id: ch.id,
-                                title: ch.name,
-                                cover_url: ch.logo || null,
-                                media_type: 'movie',
-                                year: null,
-                                season: 0,
-                                episode: 0,
-                                release: null,
-                                direct_url: ch.stream_url,
-                                subtitle_url: null,
-                              })
-                                .then(showToast)
-                                .catch((e) => showToast(String(e)))
-                            }}
-                            className="bg-white text-[#08090A] hover:bg-zinc-200 shrink-0"
-                          >
-                            <Play className="w-3 h-3 fill-current" />
-                            Watch
-                          </GlassButton>
-                        </div>
-                      ))}
-                      {liveChannels.length === 0 && (
-                        <p className="text-xs text-[#8A8F98] text-center py-8">
-                          No Live TV playlists added yet. Paste an M3U URL above.
-                        </p>
-                      )}
-                    </div>
-                </div>
-              ) : browseLoading || animeLoading || (browseSearching && browseQuery.trim()) ? (
+              {browseLoading || animeLoading || (browseSearching && browseQuery.trim()) ? (
               /* Bug 6: a real loading state — skeleton cards + text, so the
                  page never sits blank while the catalog loads. */
               <div className="space-y-4">
@@ -6459,11 +6388,25 @@ export default function App() {
                             Download
                           </GlassDropdownMenuItem>
                           <GlassDropdownMenuItem
-                            onSelect={() => void handleToggleFavoriteItem(item)}
+                            onSelect={(e) => {
+                              // Toggle, don't close (item 13): the heart
+                              // pop + toast are the feedback, and the
+                              // menu stays open so he sees the heart fill.
+                              e.preventDefault()
+                              void handleToggleFavoriteItem(item)
+                            }}
                           >
-                            <Heart
-                              className={`w-4 h-4 ${isFavoriteItem(item) ? 'fill-current' : ''}`}
-                            />
+                            <motion.span
+                              key={String(isFavoriteItem(item))}
+                              initial={{ scale: 0.4 }}
+                              animate={{ scale: 1 }}
+                              transition={{ type: 'spring', stiffness: 500, damping: 18 }}
+                              className="flex"
+                            >
+                              <Heart
+                                className={`w-4 h-4 ${isFavoriteItem(item) ? 'fill-current text-rose-400' : ''}`}
+                              />
+                            </motion.span>
                             {isFavoriteItem(item)
                               ? 'Remove from favourites'
                               : 'Add to favourites'}
@@ -6573,100 +6516,12 @@ export default function App() {
                         onPlay={() => openHistoryEntry(item, 'play')}
                         onLongPress={() => startHistorySelection(item)}
                         onToggleSelect={() => toggleHistorySelection(item)}
+                        onSwipeDelete={() => deleteSingleHistory(item)}
                       />
                     )
                   })}
                 </div>
               )}
-            </motion.div>
-          ) : page === 'live' ? (
-            /* Live TV Page */
-            <motion.div
-              key="live"
-              {...PAGE_TRANSITION}
-              className="max-w-3xl mx-auto pt-8 space-y-5"
-            >
-              <h2 className="text-lg font-medium tracking-tight text-white">Live TV</h2>
-
-              <form onSubmit={handleAddM3u} className="flex gap-2">
-                <div className="flex-1">
-                  <GlassCard className="rounded-[22px]">
-                    <input
-                      value={m3uInput}
-                      onChange={(e) => setM3uInput(e.target.value)}
-                      placeholder="Paste M3U / M3U8 playlist URL..."
-                      className="w-full h-11 px-4 bg-transparent text-xs text-white placeholder:text-[#8A8F98] focus:outline-hidden"
-                    />
-                  </GlassCard>
-                </div>
-                <GlassButton
-                  size="lg"
-                  material="tinted"
-                  type="submit"
-                  disabled={addingM3u}
-                  className="bg-white text-[#08090A] hover:bg-zinc-200 shrink-0"
-                >
-                  {addingM3u ? (
-                    <PillLoader />
-                  ) : (
-                    <Plus className="w-3.5 h-3.5" />
-                  )}
-                  Add M3U
-                </GlassButton>
-              </form>
-
-                <div className="divide-y divide-white/6 max-h-[60vh] overflow-y-auto">
-                  {liveChannels.map((ch) => (
-                    <div
-                      key={`${ch.id}-${ch.stream_url}`}
-                      className="p-4 flex items-center justify-between hover:bg-white/4 transition-colors"
-                    >
-                      <div className="min-w-0 pr-4">
-                        <div className="flex items-center gap-2">
-                          <p className="text-sm font-medium text-white truncate">{ch.name}</p>
-                          <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/8 text-zinc-200 inline-flex items-center gap-1.5 shrink-0">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                            LIVE
-                          </span>
-                        </div>
-                        <p className="text-xs text-[#8A8F98] mt-1 truncate">
-                          {ch.group || 'General'}
-                        </p>
-                      </div>
-                      <GlassButton
-                        size="sm"
-                        material="tinted"
-                        onClick={() => {
-                          if (!inTauri) return
-                          playMedia({
-                            player,
-                            provider: 'live',
-                            subject_id: ch.id,
-                            title: ch.name,
-                            cover_url: ch.logo || null,
-                            media_type: 'movie',
-                            year: null,
-                            season: 0,
-                            episode: 0,
-                            release: null,
-                            direct_url: ch.stream_url,
-                            subtitle_url: null,
-                          })
-                            .then(showToast)
-                            .catch((e) => showToast(String(e)))
-                        }}
-                        className="bg-white text-[#08090A] hover:bg-zinc-200 shrink-0"
-                      >
-                        <Play className="w-3 h-3 fill-current" /> Watch
-                      </GlassButton>
-                    </div>
-                  ))}
-                  {liveChannels.length === 0 && (
-                    <p className="text-xs text-[#8A8F98] text-center py-8">
-                      No M3U playlists imported yet. Paste a playlist URL above to start watching.
-                    </p>
-                  )}
-                </div>
             </motion.div>
           ) : page === 'downloads' ? (
             /* Downloads Queue & Offline Library Page */
@@ -8048,7 +7903,35 @@ export default function App() {
 
       {/* Kit toasts: one host, bottom end — the old spot (bottom
           right on desktop, bottom on mobile). showToast() feeds it. */}
-      <GlassToaster side="bottom" align="end" offset={84} />
+      <GlassToaster side="bottom" align="end" offset={120} />
+
+      {/* Hold-to-download flight (item 15): the download icon rises
+          from the finger, flies to the Downloads nav icon and lands
+          there — the toast pops only once it has landed. */}
+      <AnimatePresence>
+        {flyIcon && (
+          <motion.div
+            key={flyIcon.key}
+            className="fixed left-0 top-0 z-[90] pointer-events-none"
+            initial={{ x: flyIcon.x - 22, y: flyIcon.y - 22, scale: 1, opacity: 1 }}
+            animate={{
+              x: [flyIcon.x - 22, flyIcon.x - 22, flyIcon.tx - 22, flyIcon.tx - 22],
+              y: [flyIcon.y - 22, flyIcon.y - 110, flyIcon.ty - 22, flyIcon.ty - 22],
+              scale: [1, 1.15, 0.9, 1.05],
+            }}
+            transition={{ duration: 0.9, times: [0, 0.25, 0.85, 1], ease: 'easeInOut' }}
+            onAnimationComplete={() => {
+              const title = flyIcon.title
+              setFlyIcon(null)
+              showToast(`Download started: ${title}`)
+            }}
+          >
+            <span className="w-11 h-11 rounded-full bg-white text-[#08090A] flex items-center justify-center shadow-2xl">
+              <Download className="w-5 h-5" />
+            </span>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {showUpdatePopup && updateInfo && (
         <UpdateNotificationPopup
