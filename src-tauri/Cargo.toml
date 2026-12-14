@@ -1,6 +1,6 @@
 [package]
 name = "moviebox-ui"
-version = "1.0.4"
+version = "1.1.0"
 description = "Dark minimal Rust-based UI for Playora"
 authors = ["Playora"]
 edition = "2021"
@@ -38,6 +38,21 @@ zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate
 # but CI pins Rust 1.92.0 — a fresh resolution would fail the CI build.
 # Keep the 1.1.0 pin from the torrent spike (411c017).
 leaky-bucket = "=1.1.0"
+
+[target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]
+# In-window desktop video (xembed.rs): an X11 child window mpv draws
+# into (--wid). x11-dl loads libX11 at runtime, so a system without
+# X11 never breaks the build or the app — embedding just falls back
+# to a separate mpv window. raw-window-handle gives the main window's
+# XID (Tauri 2.13 re-exports the same 0.6.2 already in the lock).
+x11-dl = "2"
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Download notification action button → Rust, via JNI (the path
+# Tauri's mobile-plugin docs bless for Kotlin→Rust calls — see the
+# DownloadActionBridge export in src/lib.rs).
+jni = "0.21"
 
 # Size: LTO + one codegen unit + stripped symbols shrink the native
 # library a lot. (panic stays unwind — abort would take the whole app
