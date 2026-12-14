@@ -68,6 +68,8 @@ class OpenUrlArgs {
 @InvokeArg
 class SetDownloadServiceArgs {
   var active: Boolean = false
+  var downloadId: String? = null
+  var state: String? = null
   var title: String? = null
   var percent: Int? = null
 }
@@ -82,6 +84,11 @@ class NotifyDownloadDoneArgs {
 class PublishDownloadArgs {
   var path: String = ""
   var displayName: String = ""
+}
+
+@InvokeArg
+class OpenInFolderArgs {
+  var path: String = ""
 }
 
 @InvokeArg
@@ -543,19 +550,23 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
   // foreground service (process stays alive backgrounded / swiped from
   // Recents, progress notification showing), percent updates re-post
   // the notification, active=false stops it. Never rejects — a failed
-  // service start must not fail the download itself.
+  // service start must not fail the download itself. The download id
+  // and state ride along so the notification's single action button
+  // always matches the download it controls (Pause / Resume / Retry).
   @Command
   fun setDownloadService(invoke: Invoke) {
     val args = invoke.parseArgs(SetDownloadServiceArgs::class.java)
     try {
       if (args.active) {
         requestNotificationPermissionIfNeeded()
+        val downloadId = args.downloadId ?: ""
+        val state = args.state ?: ""
         val title = args.title?.takeIf { it.isNotBlank() } ?: "Downloading"
         val percent = args.percent ?: -1
         if (downloadServiceRunning) {
-          DownloadService.update(activity, title, percent)
+          DownloadService.update(activity, downloadId, state, title, percent)
         } else {
-          DownloadService.start(activity, title, percent)
+          DownloadService.start(activity, downloadId, state, title, percent)
           downloadServiceRunning = true
         }
       } else {
@@ -602,13 +613,63 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  // --- Open containing folder -----------------------------------------
+  // "Open folder" for a downloaded file. Android has no desktop file
+  // manager to spawn, so the parent directory is opened with an
+  // ACTION_VIEW intent on a FileProvider content URI — never a raw
+  // file:// URI (blocked since Android 7). The FileProvider is the one
+  // already declared in the manifest (authorities
+  // "<package>.fileprovider", root-path covers the public Downloads
+  // dir). Some file managers answer "resource/folder", others only the
+  // standard directory type, so the second is tried before giving up;
+  // with no handler at all the call rejects and the frontend shows a
+  // toast instead of silence.
+  @Command
+  fun openInFolder(invoke: Invoke) {
+    val args = invoke.parseArgs(OpenInFolderArgs::class.java)
+    val file = File(args.path.trim())
+    val folder = if (file.isDirectory) file else file.parentFile
+    if (folder == null || !folder.exists()) {
+      invoke.reject("Folder not found")
+      return
+    }
+    try {
+      val uri = FileProvider.getUriForFile(
+        activity,
+        "${activity.packageName}.fileprovider",
+        folder,
+      )
+      val mimeTypes = listOf(
+        "resource/folder",
+        android.provider.DocumentsContract.Document.MIME_TYPE_DIR,
+      )
+      for (mimeType in mimeTypes) {
+        try {
+          val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+          activity.startActivity(viewIntent)
+          invoke.resolve(JSObject())
+          return
+        } catch (_: android.content.ActivityNotFoundException) {
+          // Try the next mime type; reject after the last one.
+        }
+      }
+      invoke.reject("No file manager app found on this device")
+    } catch (e: Exception) {
+      invoke.reject("Could not open folder: ${e.message}")
+    }
+  }
+
   // --- Public download folder -------------------------------------------
   // Downloads land in app-private staging first (the Rust downloader
   // needs a real file path for segmented resume). On completion this
-  // publishes the file to the public Download/MovieBox folder, visible
+  // publishes the file to the public Download/Playora folder, visible
   // in any file manager:
   //  - Android 10+ (API 29): MediaStore Downloads collection with
-  //    RELATIVE_PATH Download/MovieBox. No permission needed under
+  //    RELATIVE_PATH Download/Playora. No permission needed under
   //    scoped storage; IS_PENDING hides the half-copied file.
   //  - Android 9 and below: direct copy into the public Downloads dir
   //    (WRITE_EXTERNAL_STORAGE, maxSdkVersion 28 in the manifest).
@@ -635,14 +696,14 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
         res.put("publicPath", publicPath)
         invoke.resolve(res)
       } catch (e: Exception) {
-        invoke.reject("Could not save to Download/MovieBox: ${e.message}")
+        invoke.reject("Could not save to Download/Playora: ${e.message}")
       }
     }.start()
   }
 
   private fun publishViaMediaStore(source: File, displayName: String): String {
     val resolver = activity.contentResolver
-    val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/MovieBox"
+    val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/Playora"
     // Replace a previous copy of the same name instead of piling up
     // "Movie (1).mp4" duplicates on re-download.
     resolver.delete(
@@ -674,16 +735,16 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     val publicDir = Environment.getExternalStoragePublicDirectory(
       Environment.DIRECTORY_DOWNLOADS,
     )
-    return File(File(publicDir, "MovieBox"), displayName).absolutePath
+    return File(File(publicDir, "Playora"), displayName).absolutePath
   }
 
   private fun publishLegacy(source: File, displayName: String): String {
     val publicDir = File(
       Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-      "MovieBox",
+      "Playora",
     )
     if (!publicDir.exists() && !publicDir.mkdirs()) {
-      throw IllegalStateException("Could not create Download/MovieBox")
+      throw IllegalStateException("Could not create Download/Playora")
     }
     val dest = File(publicDir, displayName)
     source.inputStream().use { input ->

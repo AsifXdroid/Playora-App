@@ -1,5 +1,6 @@
 package com.moviebox.gui
 
+import android.animation.ValueAnimator
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
@@ -9,10 +10,12 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
@@ -37,7 +40,6 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -68,6 +70,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
+import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
 import java.io.File
 import java.util.Locale
@@ -157,13 +160,78 @@ class PlayerActivity : AppCompatActivity() {
   private lateinit var settingsSheet: ScrollView
   private lateinit var errorBox: LinearLayout
   private lateinit var errorText: TextView
-  // Small centred buffering spinner, owned by us: the Media3
-  // built-in one was never set explicitly, so whether it showed
-  // depended on a library default — and users saw nothing at all
-  // while the player buffered. This one is driven directly from
-  // onPlaybackStateChanged, so it always shows on start / rebuffer
-  // stalls / quality switches and hides on first frame.
-  private lateinit var bufferingIndicator: ProgressBar
+  // Buffering indicator, owned by us: the Media3 built-in one was
+  // never set explicitly, so whether it showed depended on a library
+  // default — and users saw nothing at all while the player buffered.
+  // This draws the user's own pill loader natively (Canvas only, no
+  // WebView): the same animation as the `.loader` CSS in
+  // src/index.css — a 65x30 pill with a 3px white inset ring whose
+  // ring slides left pill -> full width -> right pill -> back
+  // (`l3`, 0.75s per direction, infinite alternate). It is driven
+  // directly from onPlaybackStateChanged, so it always shows on start
+  // / rebuffer stalls / quality switches and hides on first frame.
+  private lateinit var bufferingIndicator: PillLoaderView
+
+  // The pill loader, drawn with Canvas: a white rounded-rect ring
+  // (3dp stroke, inset so it sits inside the ring rect exactly like
+  // the CSS `box-shadow: 0 0 0 3px inset #fff`) on a 65x30dp canvas.
+  // The animator reproduces the CSS keyframes with the same math:
+  // phase 0 = 30dp ring at the left, 0.5 = full 65dp width,
+  // 1 = 30dp ring at the right, then it reverses (ping-pong).
+  // The animator runs only while the view is VISIBLE — it starts in
+  // setVisibility and stops on hide / detach / activity destroy, so
+  // nothing animates (or leaks) while hidden.
+  private inner class PillLoaderView(context: Context) : View(context) {
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      color = Color.WHITE
+      style = Paint.Style.STROKE
+      strokeWidth = 3f * resources.displayMetrics.density
+    }
+    private val ringRect = RectF()
+    private var phase = 0f
+    private val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+      duration = 750
+      repeatCount = ValueAnimator.INFINITE
+      repeatMode = ValueAnimator.REVERSE
+      addUpdateListener {
+        phase = it.animatedValue as Float
+        invalidate()
+      }
+    }
+
+    fun startAnimation() {
+      if (!animator.isStarted) animator.start()
+    }
+
+    fun stopAnimation() {
+      if (animator.isStarted) animator.cancel()
+    }
+
+    override fun setVisibility(visibility: Int) {
+      super.setVisibility(visibility)
+      if (visibility == View.VISIBLE) startAnimation() else stopAnimation()
+    }
+
+    override fun onDetachedFromWindow() {
+      stopAnimation()
+      super.onDetachedFromWindow()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+      super.onDraw(canvas)
+      val density = resources.displayMetrics.density
+      val halfStroke = ringPaint.strokeWidth / 2f
+      // Same math as the CSS insets (in dp): left edge
+      // 35 * max(0, 2p-1), right edge 65 - 35 * max(0, 1-2p).
+      val left = 35f * maxOf(0f, 2f * phase - 1f) * density + halfStroke
+      val right = (65f - 35f * maxOf(0f, 1f - 2f * phase)) * density - halfStroke
+      val top = halfStroke
+      val bottom = height.toFloat() - halfStroke
+      ringRect.set(left, top, right, bottom)
+      val radius = (bottom - top) / 2f
+      canvas.drawRoundRect(ringRect, radius, radius, ringPaint)
+    }
+  }
 
   // MX Player-style vertical gesture HUD + double-tap seek HUD
   private lateinit var gestureHud: LinearLayout
@@ -282,7 +350,7 @@ class PlayerActivity : AppCompatActivity() {
 
   /**
    * True transparent Liquid Glass surface inspired by liquidglassdesign.com:
-   * diagonal specular highlight + subtle frosted dark body + 1dp luminous rim.
+   * diagonal specular highlight + translucent dark body + 1dp luminous rim.
    */
   private fun glassSurfaceDrawable(
     radiusDp: Int,
@@ -343,17 +411,49 @@ class PlayerActivity : AppCompatActivity() {
     }
   }
 
-  private fun makeIconGlassButton(label: String, sizeDp: Int = 40, onClick: () -> Unit): TextView {
+  // Back button: a BARE icon, no plate behind it (user 2026-12-14:
+  // the icon is already big enough — the circle plate under it was
+  // the problem). 48dp touch target, glyph size unchanged (16sp),
+  // white with a soft shadow so it stays readable over bright
+  // video. The top-bar buttons are all bare now — back, PiP and
+  // settings are raw icons; the glass only appears when the
+  // settings panel itself opens (user 2026-12-14).
+  private fun makeBareBackButton(onClick: () -> Unit): TextView {
+    return TextView(this).apply {
+      text = "←"
+      textSize = 16f
+      setTextColor(Color.WHITE)
+      setTypeface(null, Typeface.BOLD)
+      gravity = Gravity.CENTER
+      setShadowLayer(6f, 0f, 1f, 0x88000000.toInt())
+      layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+      setOnClickListener { onClick() }
+    }
+  }
+
+  // Bare icon button — no glass plate behind it (user 2026-12-14:
+  // the settings gear is a raw icon like the back icon; the glass
+  // only appears when the settings panel itself opens). White with
+  // a soft shadow so it stays readable over bright video; the top
+  // bar's dark gradient scrim does the rest.
+  private fun makeBareIconButton(label: String, sizeDp: Int = 40, onClick: () -> Unit): TextView {
     return TextView(this).apply {
       text = label
       textSize = 16f
       setTextColor(Color.WHITE)
       setTypeface(null, Typeface.BOLD)
       gravity = Gravity.CENTER
-      background = glassSurfaceDrawable(999)
+      setShadowLayer(6f, 0f, 1f, 0x88000000.toInt())
       layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
       setOnClickListener { onClick() }
     }
+  }
+
+  // The bare settings gear shows its active state by brightness
+  // only — full white while its panel is open, slightly dimmed
+  // otherwise. Never a background: the gear stays a raw icon.
+  private fun styleBareGear(active: Boolean) {
+    settingsBtn.setTextColor(if (active) Color.WHITE else 0xB3FFFFFF.toInt())
   }
 
   // Standard picture-in-picture glyph (big screen outline + small
@@ -361,7 +461,9 @@ class PlayerActivity : AppCompatActivity() {
   // code in the same premium white line style as ic_brightness /
   // ic_volume — users did not understand a "PiP" text label.
   // LayerDrawable.setLayerInset exists since API 23 (minSdk 24).
-  private fun makePipGlassButton(onClick: () -> Unit): ImageView {
+  // Bare icon — no glass plate behind it (user 2026-12-14); the
+  // top bar's dark gradient scrim keeps it readable.
+  private fun makePipButton(onClick: () -> Unit): ImageView {
     val outer = GradientDrawable().apply {
       shape = GradientDrawable.RECTANGLE
       cornerRadius = dp(3).toFloat()
@@ -387,7 +489,6 @@ class PlayerActivity : AppCompatActivity() {
       setImageDrawable(glyph)
       scaleType = ImageView.ScaleType.FIT_CENTER
       setPadding(dp(9), dp(9), dp(9), dp(9))
-      background = glassSurfaceDrawable(999)
       contentDescription = "Picture-in-picture"
       layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
       setOnClickListener { onClick() }
@@ -434,29 +535,42 @@ class PlayerActivity : AppCompatActivity() {
     }
     root.addView(playerView)
 
-    // Own the buffering spinner: never rely on Media3's built-in one
-    // (its default was never set, so it silently never showed).
-    // SHOW_BUFFERING_NEVER avoids two spinners stacked in the centre.
+    // Own the buffering indicator: never rely on Media3's built-in
+    // one (its default was never set, so it silently never showed).
+    // SHOW_BUFFERING_NEVER avoids two indicators stacked in the centre.
     playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-    bufferingIndicator = ProgressBar(this).apply {
-      isIndeterminate = true
-      indeterminateTintList = ColorStateList.valueOf(Color.WHITE)
+    bufferingIndicator = PillLoaderView(this).apply {
       visibility = View.VISIBLE // player prepares right after onCreate
-      layoutParams = FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER)
+      layoutParams = FrameLayout.LayoutParams(dp(65), dp(30), Gravity.CENTER)
     }
     root.addView(bufferingIndicator)
 
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_settings)?.visibility = View.GONE
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_fullscreen)?.visibility = View.GONE
 
-    // Shift ExoPlayer's progress bar (exo_progress) AND bottom bar (exo_bottom_bar) up
-    // cleanly so there is zero overlap between the scrubber, timestamps, and episodeBar.
+    // Controller surfaces are plain — no glass on the centre
+    // controls or the bottom bar (user 2026-12-14: keep the
+    // previous player). White icons/text only. The progress bar
+    // (exo_progress) AND bottom bar (exo_bottom_bar) are shifted up
+    // so there is zero overlap between the scrubber, timestamps, and episodeBar.
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_progress)?.let { progress ->
       (progress.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
         lp.bottomMargin = dp(112)
         lp.leftMargin = dp(20)
         lp.rightMargin = dp(20)
         progress.layoutParams = lp
+      }
+      // DefaultTimeBar is already white by default (played /
+      // scrubber 0xFFFFFFFF in Media3 1.5.1); set it explicitly so
+      // a library default change can never bring a tint back, and
+      // keep the ad markers white too.
+      (progress as? DefaultTimeBar)?.let { bar ->
+        bar.setPlayedColor(Color.WHITE)
+        bar.setBufferedColor(0xCCFFFFFF.toInt())
+        bar.setUnplayedColor(0x33FFFFFF)
+        bar.setScrubberColor(Color.WHITE)
+        bar.setAdMarkerColor(Color.WHITE)
+        bar.setPlayedAdMarkerColor(0xB3FFFFFF.toInt())
       }
     }
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_bottom_bar)?.let { bar ->
@@ -466,8 +580,35 @@ class PlayerActivity : AppCompatActivity() {
         lp.rightMargin = dp(18)
         bar.layoutParams = lp
       }
+      // Plain — no glass strip behind the timestamps (user
+      // 2026-12-14: the bottom bar stays plain, like the
+      // previous player; a glass strip was added in #107).
       bar.background = null
       bar.setPadding(dp(4), 0, dp(4), 0)
+    }
+    // Timestamps in white with a soft shadow — the glass strip
+    // behind them is gone, so the shadow keeps them readable
+    // over bright video.
+    playerView.findViewById<TextView>(androidx.media3.ui.R.id.exo_position)?.apply {
+      setTextColor(Color.WHITE)
+      setShadowLayer(6f, 0f, 1f, 0x88000000.toInt())
+    }
+    playerView.findViewById<TextView>(androidx.media3.ui.R.id.exo_duration)?.apply {
+      setTextColor(Color.WHITE)
+      setShadowLayer(6f, 0f, 1f, 0x88000000.toInt())
+    }
+    // Centre controls (play/pause, ±10s) are plain — no glass
+    // pill behind them (user 2026-12-14: keep the previous
+    // player; the pill was added in #107). White icons only.
+    playerView.findViewById<View>(androidx.media3.ui.R.id.exo_center_controls)?.let { center ->
+      center.background = null
+      listOf(
+        androidx.media3.ui.R.id.exo_play_pause,
+        androidx.media3.ui.R.id.exo_rew,
+        androidx.media3.ui.R.id.exo_ffwd,
+      ).forEach { id ->
+        center.findViewById<ImageView>(id)?.setColorFilter(Color.WHITE)
+      }
     }
 
     // --- Top Bar (Back + Title + Settings ⚙) ---
@@ -486,7 +627,7 @@ class PlayerActivity : AppCompatActivity() {
       )
     }
 
-    val backBtn = makeIconGlassButton("←") { finish() }
+    val backBtn = makeBareBackButton { finish() }
 
     titleView = TextView(this).apply {
       text = videoTitle
@@ -503,14 +644,15 @@ class PlayerActivity : AppCompatActivity() {
     // PiP icon button (standard glyph, no text); hidden entirely
     // where PiP is unavailable (pre-Android 8 or no
     // FEATURE_PICTURE_IN_PICTURE).
-    pipBtn = makePipGlassButton { enterPip() }.apply {
+    pipBtn = makePipButton { enterPip() }.apply {
       (layoutParams as LinearLayout.LayoutParams).rightMargin = dp(8)
       visibility = if (pipSupported()) View.VISIBLE else View.GONE
     }
 
-    settingsBtn = makeIconGlassButton("⚙") {
+    settingsBtn = makeBareIconButton("⚙") {
       toggleSettingsSheet()
     }
+    styleBareGear(active = false)
 
     topBar.addView(backBtn)
     topBar.addView(titleView)
@@ -776,9 +918,16 @@ class PlayerActivity : AppCompatActivity() {
       visibility = View.GONE
       isVerticalScrollBarEnabled = false
       background = glassSurfaceDrawable(22, elevated = true)
+      // MATCH_PARENT height (not WRAP_CONTENT): a ScrollView
+      // sized to its content grows past the bottom margin on a
+      // short landscape screen, so the last rows (Playback Speed,
+      // Aspect Ratio) were clipped behind the time bar. Bounded
+      // by the top/bottom margins, the panel fills the space
+      // between them and scrolls inside it instead — every row
+      // stays fully visible and tappable.
       layoutParams = FrameLayout.LayoutParams(
         dp(320),
-        FrameLayout.LayoutParams.WRAP_CONTENT,
+        FrameLayout.LayoutParams.MATCH_PARENT,
         Gravity.TOP or Gravity.END,
       ).apply {
         setMargins(dp(16), dp(60), dp(16), dp(124))
@@ -806,7 +955,7 @@ class PlayerActivity : AppCompatActivity() {
     val closeBtn = TextView(this).apply {
       text = "✕"
       textSize = 13f
-      setTextColor(Color.parseColor("#CBD5E1"))
+      setTextColor(Color.WHITE)
       setPadding(dp(8), dp(2), dp(4), dp(2))
       setOnClickListener { toggleSettingsSheet(forceClose = true) }
     }
@@ -820,7 +969,7 @@ class PlayerActivity : AppCompatActivity() {
         textSize = 10f
         letterSpacing = 0.08f
         setTypeface(null, Typeface.BOLD)
-        setTextColor(Color.parseColor("#94A3B8"))
+        setTextColor(Color.parseColor("#E6ECF8"))
         setPadding(0, dp(6), 0, dp(4))
       })
     }
@@ -1371,11 +1520,11 @@ class PlayerActivity : AppCompatActivity() {
     if (show) {
       refreshSettingsSelections()
       settingsSheet.visibility = View.VISIBLE
-      styleGlassPill(settingsBtn, active = true)
+      styleBareGear(active = true)
       keepControlsAwakeForSettings()
     } else {
       settingsSheet.visibility = View.GONE
-      styleGlassPill(settingsBtn, active = false)
+      styleBareGear(active = false)
       // Restore the normal auto-hide countdown (restarted from now)
       // so controls don't stay on screen forever after closing.
       playerView.controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS
@@ -1995,7 +2144,7 @@ class PlayerActivity : AppCompatActivity() {
   private fun initializePlayer(useProxyFallback: Boolean = false) {
     releasePlayer()
     errorBox.visibility = View.GONE
-    // New media / quality switch / proxy retry: show the spinner
+    // New media / quality switch / proxy retry: show the pill loader
     // until the first frame lands (STATE_READY hides it). If the URL
     // is missing, showError below hides it again — never stuck.
     bufferingIndicator.visibility = View.VISIBLE
@@ -2185,7 +2334,7 @@ class PlayerActivity : AppCompatActivity() {
           }
         } else if (playbackState == Player.STATE_BUFFERING) {
           // Start, rebuffer stall, or quality/source switch: the
-          // spinner is the only thing on screen until frames flow.
+          // pill loader is the only thing on screen until frames flow.
           bufferingIndicator.visibility = View.VISIBLE
           ended = false
           cancelNextCountdown()
@@ -2325,7 +2474,7 @@ class PlayerActivity : AppCompatActivity() {
       topBar.visibility = View.GONE
       episodeBar.visibility = View.GONE
       settingsSheet.visibility = View.GONE
-      styleGlassPill(settingsBtn, active = false)
+      styleBareGear(active = false)
       playerView.controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS
       gestureHud.visibility = View.GONE
       seekHud.visibility = View.GONE
@@ -2391,6 +2540,7 @@ class PlayerActivity : AppCompatActivity() {
     closed = true
     autoNextPending = false
     uiHandler.removeCallbacksAndMessages(null)
+    if (::bufferingIndicator.isInitialized) bufferingIndicator.stopAnimation()
     if (pipReceiverRegistered) {
       try {
         unregisterReceiver(pipReceiver)
