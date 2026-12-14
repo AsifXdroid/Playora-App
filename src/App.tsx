@@ -11,6 +11,8 @@ import {
   Heart,
   Home,
   List,
+  MonitorPlay,
+  MoreHorizontal,
   Pause,
   Play,
   Plus,
@@ -112,6 +114,22 @@ import { getMaxRefreshRate, setRefreshRate, type RefreshRateMode } from './api/r
 import { MOCK_MEDIA } from './data/mockMedia'
 import { PosterArt } from './components/PosterArt'
 import { LiquidGlass } from './components/LiquidGlass'
+import { GlassCard } from './components/liquid-glass/glass-card'
+import {
+  GlassDialog,
+  GlassDialogClose,
+  GlassDialogContent,
+  GlassDialogDescription,
+  GlassDialogFooter,
+  GlassDialogTitle,
+} from './components/liquid-glass/glass-dialog'
+import {
+  GlassDropdownMenu,
+  GlassDropdownMenuContent,
+  GlassDropdownMenuItem,
+  GlassDropdownMenuTrigger,
+} from './components/liquid-glass/glass-dropdown-menu'
+import { GlassToaster, toast } from './components/liquid-glass/glass-toast'
 import { MagneticButton } from './components/beui/magnetic-button'
 import { SlideConfirm } from './components/bencho/SlideConfirm'
 import { PopInNumber } from './components/PopInNumber'
@@ -520,6 +538,7 @@ function HistoryCard({
   selectionMode,
   selected,
   onOpen,
+  onPlay,
   onLongPress,
   onToggleSelect,
 }: {
@@ -528,6 +547,7 @@ function HistoryCard({
   selectionMode: boolean
   selected: boolean
   onOpen: () => void
+  onPlay: () => void
   onLongPress: () => void
   onToggleSelect: () => void
 }) {
@@ -612,8 +632,9 @@ function HistoryCard({
         </span>
         {/* No permanent per-card X in normal mode: delete is only via
             long-press to enter select mode (circle/check + header trash).
-            The select circle appears only while selectionMode is on. */}
-        {selectionMode && (
+            The select circle appears only while selectionMode is on;
+            otherwise the corner holds the ••• menu. */}
+        {selectionMode ? (
           <span
             className={`w-6 h-6 rounded-full border flex items-center justify-center shrink-0 ${
               selected
@@ -623,6 +644,35 @@ function HistoryCard({
           >
             <Check className="w-3.5 h-3.5" strokeWidth={2.6} />
           </span>
+        ) : (
+          <div
+            className="shrink-0"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.stopPropagation()}
+          >
+            <GlassDropdownMenu>
+              <GlassDropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  aria-label={`More options for ${item.title}`}
+                  className="w-7 h-7 rounded-full bg-black/60 border border-white/15 text-white flex items-center justify-center backdrop-blur-sm"
+                >
+                  <MoreHorizontal className="w-4 h-4" />
+                </button>
+              </GlassDropdownMenuTrigger>
+              <GlassDropdownMenuContent align="end">
+                <GlassDropdownMenuItem onSelect={onPlay}>
+                  <Play className="w-4 h-4" />
+                  Play
+                </GlassDropdownMenuItem>
+                <GlassDropdownMenuItem onSelect={onLongPress}>
+                  <Trash2 className="w-4 h-4" />
+                  Remove from history
+                </GlassDropdownMenuItem>
+              </GlassDropdownMenuContent>
+            </GlassDropdownMenu>
+          </div>
         )}
       </div>
       <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-[transform,opacity] duration-300 w-11 h-11 rounded-full bg-white text-[#08090A] flex items-center justify-center shadow-2xl pointer-events-none">
@@ -1301,47 +1351,39 @@ export default function App() {
       localStorage.setItem('moviebox_search_provider', next)
     } catch {}
   }
-  // Pill inside the search bar + provider chips row under it.
+  // Pill inside the search bar: the kit's menu grows out of it with
+  // All sources + every provider. (The old chips row under the bar is
+  // gone — the menu is the picker now.)
   const renderSearchProviderPicker = (which: 'home' | 'browse') => (
-    <>
-      <button
-        type="button"
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={() =>
-          setSearchProviderMenu((v) => (v === which ? null : which))
-        }
-        aria-label="Search provider"
-        className="shrink-0 flex items-center gap-1 text-[11px] font-medium text-white/90 bg-white/8 hover:bg-white/13 border border-white/8 rounded-full pl-2.5 pr-1.5 py-1 transition-colors"
-      >
-        {searchProviderLabel}
-        <ChevronDown
-          className={`w-3 h-3 text-[#8A8F98] transition-transform ${
-            searchProviderMenu === which ? 'rotate-180' : ''
-          }`}
-        />
-      </button>
-    </>
-  )
-  const renderSearchProviderChips = (which: 'home' | 'browse') =>
-    searchProviderMenu === which ? (
-      <div className="flex flex-wrap gap-1.5 mt-2">
-        {[{ id: 'all' as const, label: 'All sources' }, ...PROVIDERS].map((opt) => (
-          <button
-            key={opt.id}
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => chooseSearchProvider(opt.id)}
-            className={`text-[11px] font-medium rounded-full px-3 py-1.5 border transition-colors ${
-              searchProvider === opt.id
-                ? 'bg-white text-black border-white'
-                : 'bg-white/6 text-white/85 border-white/8 hover:bg-white/12'
+    <GlassDropdownMenu
+      open={searchProviderMenu === which}
+      onOpenChange={(open) => setSearchProviderMenu(open ? which : null)}
+    >
+      <GlassDropdownMenuTrigger asChild>
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          aria-label="Search provider"
+          className="shrink-0 flex items-center gap-1 text-[11px] font-medium text-white/90 bg-white/8 hover:bg-white/13 border border-white/8 rounded-full pl-2.5 pr-1.5 py-1 transition-colors"
+        >
+          {searchProviderLabel}
+          <ChevronDown
+            className={`w-3 h-3 text-[#8A8F98] transition-transform ${
+              searchProviderMenu === which ? 'rotate-180' : ''
             }`}
-          >
+          />
+        </button>
+      </GlassDropdownMenuTrigger>
+      <GlassDropdownMenuContent align="end">
+        {[{ id: 'all' as const, label: 'All sources' }, ...PROVIDERS].map((opt) => (
+          <GlassDropdownMenuItem key={opt.id} onSelect={() => chooseSearchProvider(opt.id)}>
             {opt.label}
-          </button>
+            {searchProvider === opt.id && <Check className="w-4 h-4 ml-auto" />}
+          </GlassDropdownMenuItem>
         ))}
-      </div>
-    ) : null
+      </GlassDropdownMenuContent>
+    </GlassDropdownMenu>
+  )
 
   // Catalog & Search
   const [browseItems, setBrowseItems] = useState<CatalogItem[]>([])
@@ -1424,6 +1466,10 @@ export default function App() {
   const [selectedEpisode, setSelectedEpisode] = useState(1)
   const detailSeqRef = useRef(0)
   const streamSeqRef = useRef(0)
+  // A card/history menu's "Play now" / "Download": the detail open that
+  // asked for it, by sequence — consumed once by the effect below when
+  // the best release lands, and dropped if nothing playable arrives.
+  const pendingCardActionRef = useRef<{ action: 'play' | 'download'; seq: number } | null>(null)
   const launchingPlayerRef = useRef(false)
   const browseItemsRef = useRef<CatalogItem[]>([])
   browseItemsRef.current = browseItems
@@ -1515,7 +1561,6 @@ export default function App() {
   const [detectedPlayers, setDetectedPlayers] = useState<string[]>(['builtin'])
   const [builtinSession, setBuiltinSession] = useState<BuiltinPlayPayload | null>(null)
   const [downloadDir, setDownloadDir] = useState('~/Downloads/MovieBox-TUI')
-  const [toast, setToast] = useState<string | null>(null)
 
   // Player prefs + active playback bridge (Android built-in & Desktop MPV/VLC).
   const [playerPrefs, setPlayerPrefs] = useState<PlayerPrefs>(DEFAULT_PLAYER_PREFS)
@@ -1789,30 +1834,11 @@ export default function App() {
   const programmaticBackRef = useRef(false)
   const prevKeyboardOpenRef = useRef(false)
 
-  const toastTimerRef = useRef<number | null>(null)
-  const toastCloseTimerRef = useRef<number | null>(null)
-  // transitions.dev 22 toast: the toast is pure CSS (.t-toast in
-  // src/index.css). `toastClosing` drops `.is-open` so the faster close
-  // clock (250ms) runs before the toast unmounts.
-  const [toastClosing, setToastClosing] = useState(false)
+  // Toasts are the kit's GlassToaster (one host near the root, below);
+  // showToast keeps its old call signature so every call site is
+  // unchanged — it just hands the message to the kit's queue.
   const showToast = (msg: string) => {
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current)
-    }
-    if (toastCloseTimerRef.current !== null) {
-      window.clearTimeout(toastCloseTimerRef.current)
-    }
-    setToastClosing(false)
-    setToast(msg)
-    toastTimerRef.current = window.setTimeout(() => {
-      toastTimerRef.current = null
-      setToastClosing(true)
-      toastCloseTimerRef.current = window.setTimeout(() => {
-        toastCloseTimerRef.current = null
-        setToastClosing(false)
-        setToast(null)
-      }, 250)
-    }, 3000)
+    toast(msg)
   }
 
   // Batch 3: the last-watched title (get_history is newest-first) and the
@@ -1840,7 +1866,7 @@ export default function App() {
     )
   }
 
-  const openHistoryEntry = (item: UiHistoryItem) =>
+  const openHistoryEntry = (item: UiHistoryItem, pendingAction?: 'play' | 'download') =>
     openDetail(
       {
         id: {
@@ -1855,6 +1881,7 @@ export default function App() {
       },
       item.season,
       item.episode,
+      pendingAction,
     )
 
   const [selectedHistoryKeys, setSelectedHistoryKeys] = useState<string[]>([])
@@ -2696,6 +2723,21 @@ export default function App() {
     setCmdIndex(0)
   }, [cmdQuery, cmdOpen])
 
+  // A card/history menu's "Play now" / "Download": openDetail opened the
+  // title and the streams response picked the best release; act on it
+  // once, only for the detail open that asked for it. The ref is
+  // consumed here, so a later manual pick never replays the action.
+  useEffect(() => {
+    const pending = pendingCardActionRef.current
+    if (!pending || pending.seq !== detailSeqRef.current || !selectedRelease) return
+    pendingCardActionRef.current = null
+    if (pending.action === 'play') void handlePlay(selectedRelease)
+    else openDownloadSheet()
+    // Only the release matters: handlePlay / openDownloadSheet are
+    // re-created every render, like the other effects' handlers.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedRelease])
+
   const closeDetail = () => {
     detailSeqRef.current += 1
     streamSeqRef.current += 1
@@ -2728,7 +2770,11 @@ export default function App() {
     setServedId(res.served_id ?? id)
     setReleases(res.releases)
     setSubtitles(res.subtitles)
-    setSelectedRelease(pickRelease(res.releases))
+    const picked = pickRelease(res.releases)
+    setSelectedRelease(picked)
+    // A card "Play now" / "Download" that found nothing playable has
+    // nowhere to go — drop it so it can't fire on a later title.
+    if (!picked) pendingCardActionRef.current = null
     setSelectedSubtitle(res.subtitles[0] ?? null)
     setAlternatives(res.alternatives ?? [])
     setPendingCandidate(res.pending_candidate ?? null)
@@ -2876,8 +2922,16 @@ export default function App() {
     }
   }
 
-  const openDetail = async (item: CatalogItem, initialSeason?: number, initialEpisode?: number) => {
+  const openDetail = async (
+    item: CatalogItem,
+    initialSeason?: number,
+    initialEpisode?: number,
+    pendingAction?: 'play' | 'download',
+  ) => {
     const detailSeq = ++detailSeqRef.current
+    pendingCardActionRef.current = pendingAction
+      ? { action: pendingAction, seq: detailSeq }
+      : null
     streamSeqRef.current += 1
     setHomeFocused(false)
     homeInputRef.current?.blur()
@@ -3213,6 +3267,9 @@ export default function App() {
     // release twice, then fall back to the next best source, and only
     // then show an error with a Retry button.
     recovery: { sameTries: number; triedUrls: string[] } = { sameTries: 0, triedUrls: [] },
+    // One-off player for the detail menu's "Open in MPV": plays this
+    // title in MPV without changing the saved default player.
+    playerOverride?: string,
   ) => {
     if ((!internal && launchingPlayerRef.current) || detailsLoading) return
     let rel = releaseOverride ?? selectedRelease
@@ -3222,13 +3279,14 @@ export default function App() {
     }
     const item = details
     const title = item.title
+    const effectivePlayer = playerOverride ?? player
     // Play from the provider actually serving the streams — after an
     // automatic switch this is Dramachi/4KHDHub, not the detail page's
     // provider, and the subject id is that provider's own id.
     const prov = servedBy
     const id = servedId ?? item.id.value
     if (!inTauri) {
-      showToast(`Preview mode: launch via Tauri to play ${title} in ${player}`)
+      showToast(`Preview mode: launch via Tauri to play ${title} in ${effectivePlayer}`)
       return
     }
 
@@ -3311,7 +3369,7 @@ export default function App() {
               const attempt = () => {
                 if (!launchingPlayerRef.current || tries++ > 10) {
                   if (nextBest.owner) handlePickCandidateRelease(nextBest.owner, nextBest.rel)
-                  void handlePlay(nextBest.rel, false, true)
+                  void handlePlay(nextBest.rel, false, true, undefined, playerOverride)
                 } else {
                   window.setTimeout(attempt, 500)
                 }
@@ -3319,7 +3377,7 @@ export default function App() {
               window.setTimeout(attempt, 600)
             }
           : null
-        torrentRetryRef.current = () => void handlePlay(rel, false, true)
+        torrentRetryRef.current = () => void handlePlay(rel, false, true, undefined, playerOverride)
         const info = await startInAppTorrent(
           rel.mirrors[0]?.resolver_url ?? '',
           rel.size_bytes,
@@ -3361,7 +3419,7 @@ export default function App() {
       const prev = isSeries ? getPrevEpisode() : null
       const resumeSeconds = computeResumeSeconds(prov, id, selectedSeason, selectedEpisode)
       const req = {
-        player,
+        player: effectivePlayer,
         provider: prov,
         subject_id: id,
         title,
@@ -3392,12 +3450,12 @@ export default function App() {
       // Desktop mpv: try in-window playback first — the video renders
       // inside the app over the viewport div. Any failure falls back
       // to a separate mpv window; playMedia runs either way.
-      if (!isAndroid && player === 'mpv') {
+      if (!isAndroid && effectivePlayer === 'mpv') {
         await prepareEmbedForPlayback()
       }
       const msg = await playMedia({
         ...req,
-        player,
+        player: effectivePlayer,
       })
       // Mark the stream active before the stale-detail check below, so
       // the stop hooks always see it — otherwise a stream started here
@@ -3408,7 +3466,7 @@ export default function App() {
       }
       if (detailSeq !== detailSeqRef.current) return
       showToast(msg)
-      if ((isAndroid && player === 'builtin') || (!isAndroid && player !== 'builtin')) {
+      if ((isAndroid && effectivePlayer === 'builtin') || (!isAndroid && effectivePlayer !== 'builtin')) {
         const hit = historyItems.find(
           (h) =>
             h.provider === prov &&
@@ -3453,7 +3511,7 @@ export default function App() {
         await handlePlay(rel, allowPreview, true, {
           sameTries: recovery.sameTries + 1,
           triedUrls: recovery.triedUrls,
-        })
+        }, playerOverride)
         return
       }
       if (rel && !directUrl && recovery.triedUrls.length < 4) {
@@ -3480,7 +3538,7 @@ export default function App() {
           await handlePlay(nextBest.rel, allowPreview, true, {
             sameTries: 0,
             triedUrls: [...tried],
-          })
+          }, playerOverride)
           return
         }
       }
@@ -3488,7 +3546,7 @@ export default function App() {
         title: "Couldn't play this title",
         body: `${String(e)} We retried automatically and tried the other sources. Check your connection, then retry.`,
         confirmLabel: 'Retry',
-        onConfirm: () => void handlePlay(rel, allowPreview),
+        onConfirm: () => void handlePlay(rel, allowPreview, false, undefined, playerOverride),
       })
     } finally {
       // A Cancel (or newer launch) already reset/superseded this
@@ -3763,6 +3821,43 @@ export default function App() {
       await toggleFavorite(details.id.provider, details)
       const updated = await getFavorites()
       setFavorites(updated)
+    } catch (e) {
+      showToast(String(e))
+    }
+  }
+
+  // Card menu favourite: toggle_favorite only matches on provider +
+  // subject id, so the same minimal details object the Favorites
+  // screen builds from a FavoriteItem works from a CatalogItem too.
+  const isFavoriteItem = (item: CatalogItem) =>
+    favorites.some((f) => f.provider === item.id.provider && f.subject_id === item.id.value)
+
+  const handleToggleFavoriteItem = async (item: CatalogItem) => {
+    if (!inTauri) {
+      showToast('Preview mode: favorites persist in Tauri')
+      return
+    }
+    try {
+      const nowFav = await toggleFavorite(item.id.provider, {
+        id: item.id,
+        title: item.title,
+        media_type: item.media_type,
+        year: item.year,
+        description: null,
+        tagline: null,
+        imdb_rating: null,
+        director: null,
+        stars: null,
+        prints: null,
+        audios: null,
+        poster_url: item.poster_url,
+        duration: null,
+        genres: [],
+        seasons: [],
+        dubs: [],
+      })
+      setFavorites(await getFavorites())
+      showToast(nowFav ? 'Added to favourites' : 'Removed from favourites')
     } catch (e) {
       showToast(String(e))
     }
@@ -5198,6 +5293,40 @@ export default function App() {
                       >
                         <Heart className={`w-3.5 h-3.5 ${isFavorited ? 'fill-current' : ''}`} />
                       </motion.button>
+
+                      {/* More actions: the kit's menu grows out of the
+                          button. Open in MPV is a one-off — the saved
+                          default player is untouched. (Copy title is
+                          not here: the app has no clipboard use yet.) */}
+                      <GlassDropdownMenu>
+                        <GlassDropdownMenuTrigger asChild>
+                          <motion.button
+                            whileHover={{ scale: 1.05 }}
+                            whileTap={{ scale: 0.94 }}
+                            transition={SPRING_SNAPPY}
+                            aria-label="More options"
+                            className="h-9 w-9 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-white flex items-center justify-center transition-colors"
+                          >
+                            <MoreHorizontal className="w-4 h-4" />
+                          </motion.button>
+                        </GlassDropdownMenuTrigger>
+                        <GlassDropdownMenuContent align="end">
+                          {!isAndroid && (
+                            <GlassDropdownMenuItem
+                              onSelect={() =>
+                                void handlePlay(undefined, false, false, undefined, 'mpv')
+                              }
+                            >
+                              <MonitorPlay className="w-4 h-4" />
+                              Open in MPV
+                            </GlassDropdownMenuItem>
+                          )}
+                          <GlassDropdownMenuItem onSelect={openDownloadSheet}>
+                            <Download className="w-4 h-4" />
+                            Download
+                          </GlassDropdownMenuItem>
+                        </GlassDropdownMenuContent>
+                      </GlassDropdownMenu>
                     </div>
 
                     {/* Landed switch, in plain words (§4 visibility): the
@@ -5700,7 +5829,6 @@ export default function App() {
                     ) : null}
                   </div>
                 </LiquidGlass>
-                {renderSearchProviderChips('home')}
 
                 <AnimatePresence>
                   {homeQuery.trim() && (
@@ -6020,6 +6148,11 @@ export default function App() {
                           className="flex-1 min-w-0 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-hidden"
                         />
                         {renderSearchProviderPicker('browse')}
+                        {!browseQuery.trim() && !isAndroid && (
+                          <kbd className="font-mono text-[10px] px-2 py-1 rounded-[8px] bg-white/6 text-[#8A8F98] border border-white/8 shrink-0">
+                            ⌘K
+                          </kbd>
+                        )}
                         <button
                           onClick={() => {
                             setBrowseQuery('')
@@ -6032,7 +6165,6 @@ export default function App() {
                         </button>
                       </div>
                     </LiquidGlass>
-                    {renderSearchProviderChips('browse')}
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -6205,7 +6337,6 @@ export default function App() {
                     </button>
                   </form>
 
-                  <LiquidGlass radius={26} bezelWidth={18} refract>
                     <div className="divide-y divide-white/6 max-h-[60vh] overflow-y-auto [touch-action:pan-y]">
                       {liveChannels.map((ch) => (
                         <div
@@ -6260,7 +6391,6 @@ export default function App() {
                         </p>
                       )}
                     </div>
-                  </LiquidGlass>
                 </div>
               ) : browseLoading || animeLoading || (browseSearching && browseQuery.trim()) ? (
               /* Bug 6: a real loading state — skeleton cards + text, so the
@@ -6340,6 +6470,50 @@ export default function App() {
 
                     <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-[transform,opacity] duration-300 w-11 h-11 rounded-full bg-white text-[#08090A] flex items-center justify-center shadow-2xl">
                       <Play className="w-4 h-4 fill-current ml-0.5" />
+                    </div>
+
+                    {/* Card menu: the kit's menu grows out of the
+                        button. The wrapper stops the tap so it never
+                        opens the detail page underneath. */}
+                    <div
+                      className="absolute bottom-2.5 right-2.5 z-10"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <GlassDropdownMenu>
+                        <GlassDropdownMenuTrigger asChild>
+                          <button
+                            type="button"
+                            aria-label={`More options for ${item.title}`}
+                            className="w-8 h-8 rounded-full bg-black/60 border border-white/15 text-white flex items-center justify-center backdrop-blur-sm"
+                          >
+                            <MoreHorizontal className="w-4 h-4" />
+                          </button>
+                        </GlassDropdownMenuTrigger>
+                        <GlassDropdownMenuContent align="end">
+                          <GlassDropdownMenuItem
+                            onSelect={() => void openDetail(item, undefined, undefined, 'play')}
+                          >
+                            <Play className="w-4 h-4" />
+                            Play now
+                          </GlassDropdownMenuItem>
+                          <GlassDropdownMenuItem
+                            onSelect={() => void openDetail(item, undefined, undefined, 'download')}
+                          >
+                            <Download className="w-4 h-4" />
+                            Download
+                          </GlassDropdownMenuItem>
+                          <GlassDropdownMenuItem
+                            onSelect={() => void handleToggleFavoriteItem(item)}
+                          >
+                            <Heart
+                              className={`w-4 h-4 ${isFavoriteItem(item) ? 'fill-current' : ''}`}
+                            />
+                            {isFavoriteItem(item)
+                              ? 'Remove from favourites'
+                              : 'Add to favourites'}
+                          </GlassDropdownMenuItem>
+                        </GlassDropdownMenuContent>
+                      </GlassDropdownMenu>
                     </div>
                   </motion.button>
                 ))}
@@ -6440,6 +6614,7 @@ export default function App() {
                         selectionMode={selectedHistoryKeys.length > 0}
                         selected={selectedHistoryKeys.includes(k)}
                         onOpen={() => openHistoryEntry(item)}
+                        onPlay={() => openHistoryEntry(item, 'play')}
                         onLongPress={() => startHistorySelection(item)}
                         onToggleSelect={() => toggleHistorySelection(item)}
                       />
@@ -6455,12 +6630,7 @@ export default function App() {
               {...PAGE_TRANSITION}
               className="max-w-3xl mx-auto pt-8 space-y-5"
             >
-              <div className="flex items-center justify-between">
-                <h2 className="text-lg font-medium tracking-tight text-white">Live TV</h2>
-                <span className="font-mono text-[11px] text-[#8A8F98]">
-                  {liveChannels.length} channels
-                </span>
-              </div>
+              <h2 className="text-lg font-medium tracking-tight text-white">Live TV</h2>
 
               <form onSubmit={handleAddM3u} className="flex gap-2">
                 <div className="flex-1">
@@ -6487,7 +6657,6 @@ export default function App() {
                 </button>
               </form>
 
-              <LiquidGlass radius={26} bezelWidth={18} refract>
                 <div className="divide-y divide-white/6 max-h-[60vh] overflow-y-auto">
                   {liveChannels.map((ch) => (
                     <div
@@ -6541,7 +6710,6 @@ export default function App() {
                     </p>
                   )}
                 </div>
-              </LiquidGlass>
             </motion.div>
           ) : page === 'downloads' ? (
             /* Downloads Queue & Offline Library Page */
@@ -6550,20 +6718,25 @@ export default function App() {
               {...PAGE_TRANSITION}
               className="max-w-5xl mx-auto pt-8 pb-24 sm:pb-10 space-y-8"
             >
-              {/* Active Queue */}
-              {downloads.length > 0 && (
+              {/* Active Queue: completed rows live in the library
+                  below, so the queue shows only Downloading / Paused /
+                  Failed — the same file is never listed twice and the
+                  count is honest. */}
+              {(() => {
+                const activeDownloads = downloads.filter((d) => d.status !== 'Completed')
+                if (activeDownloads.length === 0) return null
+                return (
                 <section className="space-y-3">
                   <div className="flex items-center justify-between">
                     <h2 className="text-sm font-mono uppercase tracking-wider text-[#8A8F98]">
-                      Active Queue ({downloads.length})
+                      Active Queue ({activeDownloads.length})
                     </h2>
                   </div>
                   <div className="divide-y divide-white/6">
-                      {downloads.map((dl) => {
+                      {activeDownloads.map((dl) => {
                         const isDownloading = dl.status === 'Downloading'
                         const isPausedOrFailed =
                           dl.status === 'Paused' || dl.status.startsWith('Failed')
-                        const isCompleted = dl.status === 'Completed'
                         const clean = cleanDownloadTitle(dl.title)
                         // Display status: old builds stored raw OS errors;
                         // never show "(os error N)". Short label for the
@@ -6573,12 +6746,9 @@ export default function App() {
                         const failureReason = downloadFailureReason(displayStatus)
                         const subtitleParts = dl.subtitle.split('·').map((p) => p.trim())
                         const quality = subtitleParts[0] || ''
-                        const provider = subtitleParts[1] || ''
-                        const detailLine = [
-                          quality,
-                          dl.total ? formatBytes(dl.total) : null,
-                          clean.audio ?? provider,
-                        ]
+                        // Middle line is quality · size only — audio
+                        // stays on the library card below, not here.
+                        const detailLine = [quality, dl.total ? formatBytes(dl.total) : null]
                           .filter(Boolean)
                           .join(' · ')
                         return (
@@ -6655,33 +6825,6 @@ export default function App() {
                                 </button>
                               )}
 
-                              {isCompleted && (
-                                <button
-                                  title={`Play in ${player}`}
-                                  onClick={() =>
-                                    playMedia({
-                                      player,
-                                      provider: 'moviebox',
-                                      subject_id: '',
-                                      title: dl.title,
-                                      cover_url: dl.cover_url ?? null,
-                                      media_type: 'movie',
-                                      year: null,
-                                      season: 0,
-                                      episode: 0,
-                                      release: null,
-                                      direct_url: dl.path,
-                                      subtitle_url: null,
-                                    })
-                                      .then(showToast)
-                                      .catch((e) => showToast(String(e)))
-                                  }
-                                  className="w-8 h-8 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 flex items-center justify-center"
-                                >
-                                  <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                                </button>
-                              )}
-
                               <button
                                 title="Delete"
                                 aria-label={`Delete ${dl.title}`}
@@ -6734,7 +6877,8 @@ export default function App() {
                       })}
                     </div>
                 </section>
-              )}
+                )
+              })()}
 
               {/* Offline Downloaded Library */}
               <section className="space-y-4">
@@ -7044,7 +7188,7 @@ export default function App() {
                         />
                         <SettingsRow
                           label="Switch provider automatically"
-                          hint="When the current provider only has a 15-min preview — or nothing at all — try another provider for the same title"
+                          info="When the current provider only has a 15-min preview — or nothing at all — try another provider for the same title"
                           right={
                             <SettingsSwitch
                               checked={autoSwitch}
@@ -7060,7 +7204,7 @@ export default function App() {
                       <SettingsSection title="Audio & captions">
                         <SettingsRow
                           label="Audio language"
-                          hint="Hindi by default — pick another track in the player and it remembers your choice"
+                          info="Hindi by default — pick another track in the player and it remembers your choice"
                         />
                         <SettingsRow
                           label="Volume boost"
@@ -7129,6 +7273,10 @@ export default function App() {
                               label="Auto-play next episode"
                             />
                           }
+                        />
+                        <SettingsRow
+                          label="Player gestures"
+                          info="On the mobile player: hold for 2× speed · slide to scrub · double-tap ±10s."
                         />
                       </SettingsSection>
                     </>
@@ -7879,7 +8027,7 @@ export default function App() {
               className="w-full max-w-xl"
               onClick={(e) => e.stopPropagation()}
             >
-              <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} refract>
+              <GlassCard className="w-full">
                 <div className="flex items-center gap-3 px-4 h-12 border-b border-white/8">
                   {cmdSearching ? (
                     <PillLoader />
@@ -7943,24 +8091,15 @@ export default function App() {
                     <span>↑↓ Navigate · ↵ Open · Esc Close</span>
                   </div>
                 )}
-              </LiquidGlass>
+              </GlassCard>
             </motion.div>
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* transitions.dev 22 toast: pure CSS (.t-toast in src/index.css) —
-          rises 16px with fade + cross-blur, slower in (350ms) than out
-          (250ms). showToast drops .is-open first, then unmounts. */}
-      {toast && (
-        <div
-          className={`t-toast ${toastClosing ? '' : 'is-open'} fixed bottom-20 sm:bottom-6 inset-x-4 sm:inset-x-auto sm:right-6 z-50 flex justify-center sm:block`}
-        >
-          <div className="liquid-glass-pill rounded-full px-4 py-2.5 text-xs text-white">
-            {toast}
-          </div>
-        </div>
-      )}
+      {/* Kit toasts: one host, bottom end — the old spot (bottom
+          right on desktop, bottom on mobile). showToast() feeds it. */}
+      <GlassToaster side="bottom" align="end" />
 
       {showUpdatePopup && updateInfo && (
         <UpdateNotificationPopup
@@ -8035,9 +8174,10 @@ export default function App() {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 10, scale: 0.97 }}
               transition={SPRING_SNAPPY}
-              className="w-full max-w-[300px] rounded-[24px] bg-[#101114]/95 backdrop-blur-xl border border-white/10 px-5 py-5 shadow-2xl text-center"
+              className="w-full max-w-[300px]"
               onClick={(e) => e.stopPropagation()}
             >
+              <GlassCard className="w-full rounded-[24px] px-5 py-5 text-center">
               {torrentStartFailed || torrentWaitExpired ? (
                 <>
                   <p className="text-sm font-medium text-white leading-relaxed">
@@ -8107,6 +8247,7 @@ export default function App() {
                   </button>
                 </>
               )}
+              </GlassCard>
             </motion.div>
           </motion.div>
         )}
@@ -8300,11 +8441,12 @@ export default function App() {
           >
             <motion.div
               {...MODAL_TRANSITION}
-              className="liquid-glass-pill w-full max-w-md max-h-[86dvh] rounded-[26px] flex flex-col overflow-hidden shadow-2xl"
+              className="w-full max-w-md"
               onClick={(e) => e.stopPropagation()}
               role="dialog"
               aria-label="Download options"
             >
+              <GlassCard className="w-full max-h-[86dvh] rounded-[26px] flex flex-col">
               <div className="px-5 pt-5 pb-3 flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <p className="text-base font-semibold text-white">Download</p>
@@ -8530,6 +8672,9 @@ export default function App() {
                   </p>
                 )}
                 {/* beUI magnetic button: the sheet's primary action. */}
+                <p className="text-[11px] text-[#8A8F98] text-center mb-2.5">
+                  Saves to {isAndroid ? 'Download/Playora' : downloadDir}
+                </p>
                 <MagneticButton
                   onClick={confirmDownloadPick}
                   disabled={!downloadPick}
@@ -8545,76 +8690,80 @@ export default function App() {
                   Cancel
                 </button>
               </div>
+              </GlassCard>
             </motion.div>
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* Shared confirmation (delete / preview download). */}
-      <AnimatePresence>
-        {confirmAction && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.18 }}
-            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 px-4 pb-8"
-            onClick={() => {
-              confirmAction.onCancel?.()
-              setConfirmAction(null)
-            }}
-          >
-            <motion.div
-              {...MODAL_TRANSITION}
-              className="w-full max-w-sm rounded-[22px] bg-[#141518] border border-white/10 p-5 space-y-3 shadow-2xl"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <p className="text-sm font-medium text-white">{confirmAction.title}</p>
-              <p className="text-xs text-[#8A8F98] leading-relaxed">{confirmAction.body}</p>
-              <div className="flex flex-col gap-2 pt-1">
-                {confirmAction.destructive ? (
-                  /* Bencho slide to confirm: a stray tap can't delete —
-                     the handle has to be dragged all the way across.
-                     240px so it fits a 320px phone inside this dialog. */
-                  <div className="flex justify-center pt-1">
-                    <SlideConfirm
-                      width={240}
-                      label="Slide to delete"
-                      doneLabel="Deleted"
-                      tone="danger"
-                      onConfirm={() => {
-                        const action = confirmAction.onConfirm
-                        setConfirmAction(null)
-                        action()
-                      }}
-                    />
-                  </div>
-                ) : (
-                  <MagneticButton
-                    onClick={() => {
-                      const action = confirmAction.onConfirm
-                      setConfirmAction(null)
-                      action()
-                    }}
-                    className="h-10 text-xs bg-[#FF3B30] hover:bg-[#ff5147] text-white"
-                  >
-                    {confirmAction.confirmLabel}
-                  </MagneticButton>
-                )}
-                <button
+      {/* Shared confirmation (delete / preview download): the kit's
+          alert dialog. The destructive variant keeps the Bencho slide
+          to confirm inside it — only the pane itself is glass now.
+          An alert does not close on a backdrop press, so Cancel is
+          explicit: onCancel only runs from the Cancel button. */}
+      <GlassDialog
+        alert
+        open={!!confirmAction}
+        onOpenChange={(open) => {
+          if (!open) setConfirmAction(null)
+        }}
+      >
+        <GlassDialogContent>
+          <GlassDialogTitle>{confirmAction?.title}</GlassDialogTitle>
+          <GlassDialogDescription>{confirmAction?.body}</GlassDialogDescription>
+          {confirmAction?.destructive ? (
+            <>
+              {/* Bencho slide to confirm: a stray tap can't delete —
+                  the handle has to be dragged all the way across.
+                  240px so it fits a 320px phone inside this dialog. */}
+              <div className="flex justify-center pt-1">
+                <SlideConfirm
+                  width={240}
+                  label="Slide to delete"
+                  doneLabel="Deleted"
+                  tone="danger"
+                  onConfirm={() => {
+                    const action = confirmAction.onConfirm
+                    setConfirmAction(null)
+                    action()
+                  }}
+                />
+              </div>
+              <GlassDialogFooter>
+                <GlassDialogClose
                   onClick={() => {
-                    confirmAction.onCancel?.()
+                    confirmAction?.onCancel?.()
                     setConfirmAction(null)
                   }}
-                  className="h-9 rounded-full text-xs text-[#8A8F98] hover:text-white transition-colors"
                 >
                   Cancel
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+                </GlassDialogClose>
+              </GlassDialogFooter>
+            </>
+          ) : (
+            <GlassDialogFooter>
+              <GlassDialogClose
+                onClick={() => {
+                  confirmAction?.onCancel?.()
+                  setConfirmAction(null)
+                }}
+              >
+                Cancel
+              </GlassDialogClose>
+              <GlassDialogClose
+                variant="solid"
+                onClick={() => {
+                  const action = confirmAction?.onConfirm
+                  setConfirmAction(null)
+                  action?.()
+                }}
+              >
+                {confirmAction?.confirmLabel}
+              </GlassDialogClose>
+            </GlassDialogFooter>
+          )}
+        </GlassDialogContent>
+      </GlassDialog>
 
       {/* Full-window Built-in WebView video player (Desktop) */}
       {!isAndroid && builtinSession && (
