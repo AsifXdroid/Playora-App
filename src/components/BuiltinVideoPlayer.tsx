@@ -27,7 +27,6 @@ import {
   type PlayerPrefs,
   saveWatchProgress,
 } from '../api/moviebox'
-import { GlassButton } from './liquid-glass/glass-button'
 import { GlassCard } from './liquid-glass/glass-card'
 import popcornLogo from '../assets/popcorn-logo.webp'
 
@@ -231,55 +230,6 @@ function formatTrackLabel(lang: string | null, title: string | null, fallback: s
     return `${langName} (${title})`
   }
   return title || langName || fallback
-}
-
-// Round player button: the kit's GlassButton when the glass surface is
-// picked, the plain dark pill otherwise (the customize setting still
-// offers solid / minimal). Module-level, like PlayerBar, so the
-// buttons don't remount on every timeupdate.
-const RoundGlassButton: React.FC<{
-  surface: BuiltinPlayerCustomConfig['surface']
-  kitSize: 'md' | 'lg' | 'xl'
-  widthClass?: string
-  label?: string
-  title: string
-  // The kit Button's onClick takes MouseEvent<HTMLElement> (wider
-  // than HTMLButtonElement) — keep the prop that wide or tsc
-  // rejects the GlassButton handoff below.
-  onClick: (e: React.MouseEvent<HTMLElement>) => void
-  fallbackClassName: string
-  className?: string
-  children: React.ReactNode
-}> = ({
-  surface,
-  kitSize,
-  widthClass = '',
-  label,
-  title,
-  onClick,
-  fallbackClassName,
-  className = '',
-  children,
-}) => {
-  if (surface === 'glass') {
-    return (
-      <GlassButton
-        size={kitSize}
-        title={title}
-        onClick={onClick}
-        className={label ? className : `${widthClass} !px-0 ${className}`}
-      >
-        {children}
-        {label && <span className="hidden sm:inline">{label}</span>}
-      </GlassButton>
-    )
-  }
-  return (
-    <button title={title} onClick={onClick} className={fallbackClassName}>
-      {children}
-      {label && <span className="hidden sm:inline">{label}</span>}
-    </button>
-  )
 }
 
 // Playora glass surface: the kit's GlassCard (the same premium glass
@@ -1336,14 +1286,6 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
   const progressPct = totalDuration > 0 ? Math.min(100, Math.max(0, (displayTime / totalDuration) * 100)) : 0
   const bufferedPct = totalDuration > 0 ? Math.min(100, Math.max(0, (bufferedEnd / totalDuration) * 100)) : 0
 
-  // Plain round-button surface for the top bar when the glass surface
-  // is NOT picked (glass uses the kit's GlassButton instead). The
-  // customize setting still offers solid / minimal.
-  const plainRoundClass =
-    custom.surface === 'solid'
-      ? 'bg-[#0C0E12]/95 border border-white/15'
-      : 'bg-black/45 border border-white/10'
-
   const subStyleClass =
     custom.subTheme === 'yellow'
       ? 'text-[#FDE047] drop-shadow-[0_2px_4px_rgba(0,0,0,0.95)]'
@@ -1546,64 +1488,59 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Center Transport Controls (mobile ExoPlayer-style) */}
+      {/* Center Transport Controls (mobile ExoPlayer-style) —
+          bare icons, no glass pill behind them (user 2026-12-14:
+          the previous player was good; glass only on the
+          settings panel when it opens). The bottom scrim keeps
+          the white icons readable. */}
       {controlsVisible && !buffering && !errorMsg && autoNextCountdown === null && (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-10 sm:gap-16">
           {!session.is_live && (
-            <RoundGlassButton
-              surface={custom.surface}
-              kitSize="lg"
-              widthClass="w-12"
+            <button
+              type="button"
               title={`Back ${custom.seekStep}s`}
               onClick={(e) => {
                 e.stopPropagation()
                 seekRelative(-custom.seekStep)
               }}
-              fallbackClassName="pointer-events-auto w-12 h-12 rounded-full bg-black/45 hover:bg-black/65 border border-white/15 text-white flex flex-col items-center justify-center transition-transform active:scale-90"
-              className="pointer-events-auto"
+              className="pointer-events-auto w-12 h-12 flex flex-col items-center justify-center text-white transition-transform active:scale-90"
             >
-              <span className="flex flex-col items-center justify-center">
+              <span className="flex flex-col items-center justify-center drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]">
                 <RotateCcw className="w-5 h-5" />
                 <span className="text-[9px] font-mono leading-none mt-0.5">{custom.seekStep}</span>
               </span>
-            </RoundGlassButton>
+            </button>
           )}
-          <RoundGlassButton
-            surface={custom.surface}
-            kitSize="xl"
-            widthClass="w-16"
+          <button
+            type="button"
             title={playing ? 'Pause (Space)' : 'Play (Space)'}
             onClick={(e) => {
               e.stopPropagation()
               togglePlay()
             }}
-            fallbackClassName="pointer-events-auto w-16 h-16 rounded-full bg-black/55 hover:bg-black/75 border border-white/25 text-white flex items-center justify-center shadow-2xl transition-transform active:scale-95"
-            className="pointer-events-auto"
+            className="pointer-events-auto w-16 h-16 flex items-center justify-center text-white transition-transform active:scale-95"
           >
             {playing ? (
-              <Pause className="w-7 h-7 fill-current" />
+              <Pause className="w-7 h-7 fill-current drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]" />
             ) : (
-              <Play className="w-7 h-7 fill-current ml-1" />
+              <Play className="w-7 h-7 fill-current ml-1 drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]" />
             )}
-          </RoundGlassButton>
+          </button>
           {!session.is_live && (
-            <RoundGlassButton
-              surface={custom.surface}
-              kitSize="lg"
-              widthClass="w-12"
+            <button
+              type="button"
               title={`Forward ${custom.seekStep}s`}
               onClick={(e) => {
                 e.stopPropagation()
                 seekRelative(custom.seekStep)
               }}
-              fallbackClassName="pointer-events-auto w-12 h-12 rounded-full bg-black/45 hover:bg-black/65 border border-white/15 text-white flex flex-col items-center justify-center transition-transform active:scale-90"
-              className="pointer-events-auto"
+              className="pointer-events-auto w-12 h-12 flex flex-col items-center justify-center text-white transition-transform active:scale-90"
             >
-              <span className="flex flex-col items-center justify-center">
+              <span className="flex flex-col items-center justify-center drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]">
                 <RotateCw className="w-5 h-5" />
                 <span className="text-[9px] font-mono leading-none mt-0.5">{custom.seekStep}</span>
               </span>
-            </RoundGlassButton>
+            </button>
           )}
         </div>
       )}
@@ -1644,54 +1581,49 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
           )}
         </div>
 
+        {/* Top-bar buttons are bare icons, like the back button —
+            no glass plates (user 2026-12-14). The top scrim
+            gradient keeps the white icons readable. */}
         <div className="ml-auto flex items-center gap-2">
           {hasMpvFallback && onFallbackMpv && (
-            <RoundGlassButton
-              surface={custom.surface}
-              kitSize="md"
-              label="MPV"
+            <button
+              type="button"
               title="Open in external MPV"
               onClick={() => {
                 void exitFullscreenIfActive()
                 onFallbackMpv()
               }}
-              fallbackClassName={`h-9 px-3 rounded-full ${plainRoundClass} text-zinc-200 hover:text-white text-xs inline-flex items-center gap-1.5`}
+              className="w-9 h-9 flex items-center justify-center text-zinc-200 hover:text-white shrink-0"
             >
-              <ExternalLink className="w-3.5 h-3.5" />
-            </RoundGlassButton>
+              <ExternalLink className="w-4 h-4 drop-shadow" />
+            </button>
           )}
           {typeof document !== 'undefined' && document.pictureInPictureEnabled && (
-            <RoundGlassButton
-              surface={custom.surface}
-              kitSize="md"
-              widthClass="w-10"
+            <button
+              type="button"
               title="Picture-in-Picture"
               onClick={() => void togglePip()}
-              fallbackClassName={`w-9 h-9 rounded-full ${plainRoundClass} text-zinc-200 hover:text-white flex items-center justify-center`}
+              className="w-9 h-9 flex items-center justify-center text-zinc-200 hover:text-white shrink-0"
             >
-              <PictureInPicture2 className="w-4 h-4" />
-            </RoundGlassButton>
+              <PictureInPicture2 className="w-4 h-4 drop-shadow" />
+            </button>
           )}
-          <RoundGlassButton
-            surface={custom.surface}
-            kitSize="md"
-            label="Settings"
+          <button
+            type="button"
             title="Player Settings & Customise"
             onClick={() => setSettingsOpen((o) => !o)}
-            fallbackClassName={`h-9 px-3 rounded-full ${plainRoundClass} text-white hover:bg-white/15 text-xs font-medium inline-flex items-center gap-1.5`}
+            className="w-9 h-9 flex items-center justify-center text-white hover:text-white shrink-0"
           >
-            <Settings2 className="w-4 h-4" />
-          </RoundGlassButton>
-          <RoundGlassButton
-            surface={custom.surface}
-            kitSize="md"
-            widthClass="w-10"
+            <Settings2 className="w-4 h-4 drop-shadow" />
+          </button>
+          <button
+            type="button"
             title={isFullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}
             onClick={() => void toggleFullscreen()}
-            fallbackClassName={`w-9 h-9 rounded-full ${plainRoundClass} text-white hover:bg-white/15 flex items-center justify-center`}
+            className="w-9 h-9 flex items-center justify-center text-white hover:text-white shrink-0"
           >
-            {isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
-          </RoundGlassButton>
+            {isFullscreen ? <Minimize className="w-4 h-4 drop-shadow" /> : <Maximize className="w-4 h-4 drop-shadow" />}
+          </button>
         </div>
       </div>
 
@@ -2163,8 +2095,11 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
           </div>
         )}
 
-        {/* Control & Episode Bar */}
-        <PlayerBar className="px-3 py-1.5 flex items-center gap-2 flex-wrap" surface={custom.surface}>
+        {/* Control & Episode Bar — plain, no glass (user
+            2026-12-14: the bottom bar stays plain, like the
+            previous player). The bottom scrim gradient behind it
+            keeps everything readable. */}
+        <div className="px-3 py-1.5 flex items-center gap-2 flex-wrap">
           <button
             title={playing ? 'Pause' : 'Play'}
             onClick={togglePlay}
@@ -2268,7 +2203,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
               {isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
             </button>
           </div>
-        </PlayerBar>
+        </div>
       </div>
     </div>
   )
