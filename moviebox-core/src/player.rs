@@ -530,7 +530,17 @@ fn mpv_command_impl(
         command.arg(format!("{prefix}hwdec=auto-safe"));
     }
     if !iina {
-        command.arg("--force-window=immediate").arg("--osc=yes");
+        command.arg("--force-window=immediate");
+        // An explicit --osc=... in extra_args wins over the default:
+        // the embedded in-window player passes --osc=no (our HTML
+        // panel is the controls), and relying on mpv's later-option-
+        // wins ordering for this would be an unverified assumption.
+        if !extra_args
+            .iter()
+            .any(|a| a == "--osc=no" || a == "--osc=yes")
+        {
+            command.arg("--osc=yes");
+        }
     }
     command.arg(format!("{prefix}cache=yes"));
     command.arg(format!("{prefix}cache-secs=120"));
@@ -2294,6 +2304,40 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        let url_pos = args
+            .iter()
+            .position(|a| a == "https://example.com/movie.mkv")
+            .expect("url present");
+        for opt in &extra {
+            let pos = args.iter().position(|a| a == opt).expect("extra arg present");
+            assert!(pos < url_pos, "{opt} must come before the URL");
+        }
+    }
+
+    #[test]
+    fn test_mpv_embedded_osc_no_suppresses_default() {
+        // In-window playback passes --osc=no in extra_args; the
+        // default --osc=yes must not appear at all (mpv's own controls
+        // would draw over the video while our HTML panel is the UI).
+        let extra = vec!["--wid=12345".to_string(), "--osc=no".to_string()];
+        let cmd = command_with_extra_args(
+            PlayerKind::Mpv,
+            "https://example.com/movie.mkv",
+            None,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            &extra,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--osc=no".to_string()));
+        assert!(!args.contains(&"--osc=yes".to_string()));
+        assert!(args.contains(&"--wid=12345".to_string()));
         let url_pos = args
             .iter()
             .position(|a| a == "https://example.com/movie.mkv")
