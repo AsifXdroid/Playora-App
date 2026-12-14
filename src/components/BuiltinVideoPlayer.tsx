@@ -37,7 +37,7 @@ import popcornLogo from '../assets/popcorn-logo.webp'
 const POP_SPRING = { type: 'spring' as const, stiffness: 360, damping: 32, mass: 0.85 }
 
 export interface BuiltinPlayerCustomConfig {
-  accent: 'playora' | 'white' | 'sky' | 'amber' | 'rose' | 'emerald'
+  accent: 'playora' | 'white' | 'sky' | 'amber' | 'rose'
   surface: 'glass' | 'minimal' | 'solid'
   seekStep: 5 | 10 | 15 | 30
   autoHideMs: 2500 | 4000 | 6000
@@ -76,7 +76,6 @@ const ACCENT_HEX: Record<BuiltinPlayerCustomConfig['accent'], string> = {
   sky: '#38BDF8',
   amber: '#FBBF24',
   rose: '#FB7185',
-  emerald: '#34D399',
 }
 
 // Plain-words message when a format needs FFmpeg and it is not
@@ -156,6 +155,9 @@ function loadCustomConfig(prefs: PlayerPrefs): BuiltinPlayerCustomConfig {
     const raw = prefs.builtin_player_custom
     if (!raw) return base
     const parsed = JSON.parse(raw) as Partial<BuiltinPlayerCustomConfig>
+    // Green accents are gone app-wide: a stored emerald accent
+    // becomes white instead of pointing at a removed key.
+    if ((parsed as { accent?: string }).accent === 'emerald') parsed.accent = 'white'
     return { ...base, ...parsed }
   } catch {
     return base
@@ -1612,16 +1614,17 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
           controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       >
-        <RoundGlassButton
-          surface={custom.surface}
-          kitSize="md"
-          widthClass="w-10"
+        {/* Back is a bare icon — no plate/circle behind it, same as
+            every back button in the app. */}
+        <button
+          type="button"
           title="Back (Esc)"
+          aria-label="Back"
           onClick={() => handleClose()}
-          fallbackClassName={`w-9 h-9 rounded-full ${plainRoundClass} text-white hover:bg-white/15 flex items-center justify-center shrink-0`}
+          className="w-11 h-11 flex items-center justify-center text-white shrink-0"
         >
-          <ArrowLeft className="w-4 h-4" />
-        </RoundGlassButton>
+          <ArrowLeft className="w-6 h-6 drop-shadow" />
+        </button>
 
         <img src={popcornLogo} alt="Playora" className="w-7 h-7 rounded-full shrink-0" />
 
