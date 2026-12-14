@@ -11,7 +11,7 @@ interface PosterArtProps {
 const PALETTES: [string, string][] = [
   ['#7C84EC', '#232852'],
   ['#38BDF8', '#152F4B'],
-  ['#34D399', '#12392F'],
+  ['#E8E8EC', '#232326'],
   ['#F59E0B', '#422911'],
   ['#FB7185', '#441A2B'],
   ['#A78BFA', '#2E2252'],
