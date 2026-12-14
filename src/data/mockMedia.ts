@@ -1,4 +1,4 @@
-export type MediaType = 'movie' | 'series' | 'anime' | 'live'
+export type MediaType = 'movie' | 'series' | 'anime'
 
 export interface StreamSource {
   id: string
@@ -80,8 +80,8 @@ export const MOCK_MEDIA: MediaItem[] = [
     genres: ['Fantasy', 'Adventure'],
     synopsis:
       'After a ten-year quest to defeat the Demon King, the elven mage Frieren embarks on a new journey to understand humanity.',
-    accentColor: '#34D399',
-    accentGradient: 'from-emerald-500/25 via-teal-950/40 to-[#111216]',
+    accentColor: '#FFFFFF',
+    accentGradient: 'from-white/15 via-zinc-950/40 to-[#111216]',
     progress: { label: 'Ep 19 · 8m left', percent: 72 },
     sources: [
       { id: 's6', provider: 'Nyaa · SubsPlease', quality: '1080p', codec: 'HEVC · 10bit', size: '1.1 GB', seeds: 530 },
@@ -145,44 +145,5 @@ export const MOCK_MEDIA: MediaItem[] = [
       { id: 's15', provider: 'MovieBox Native', quality: '1080p', codec: 'H.264', size: '1.5 GB' },
     ],
     subtitles: ['English (CC)', 'Spanish', 'French'],
-  },
-  {
-    id: 'nhk-world',
-    title: 'NHK World-Japan',
-    tagline: 'Tokyo live international broadcast.',
-    year: 2026,
-    type: 'live',
-    rating: 'LIVE',
-    duration: 'EPG · News & Culture',
-    genres: ['Live TV', 'M3U'],
-    synopsis:
-      'Live international broadcast from Tokyo featuring breaking news, documentaries, and cultural programming.',
-    accentColor: '#38BDF8',
-    accentGradient: 'from-sky-500/25 via-blue-950/40 to-[#111216]',
-    epg: { channel: 'CH 01', now: 'NHK Newsline · Tokyo', next: 'Design Talks+ (14:00)' },
-    sources: [
-      { id: 's12', provider: 'IPTV · M3U8', quality: '1080p', codec: 'HLS', size: 'Live Stream' },
-      { id: 's13', provider: 'IPTV · Backup', quality: '720p', codec: 'HLS', size: 'Live Stream' },
-    ],
-    subtitles: ['English (CC)'],
-  },
-  {
-    id: 'france-24',
-    title: 'France 24 English',
-    tagline: 'International news 24/7.',
-    year: 2026,
-    type: 'live',
-    rating: 'LIVE',
-    duration: 'EPG · World News',
-    genres: ['Live TV', 'M3U'],
-    synopsis:
-      'Continuous live coverage of world affairs, business, culture, and European perspectives from Paris.',
-    accentColor: '#60A5FA',
-    accentGradient: 'from-blue-500/25 via-slate-900/50 to-[#111216]',
-    epg: { channel: 'CH 02', now: 'World Report · Paris', next: 'Tech 24 (14:15)' },
-    sources: [
-      { id: 's16', provider: 'IPTV · M3U8', quality: '1080p', codec: 'HLS', size: 'Live Stream' },
-    ],
-    subtitles: ['English (CC)'],
   },
 ]
