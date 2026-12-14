@@ -7,8 +7,15 @@
 // them inside App would remount them on every App render and steal focus
 // from controlled inputs (e.g. a text field).
 import React from 'react'
-import { Check, ChevronLeft, ChevronRight } from 'lucide-react'
+import { Check, ChevronLeft, ChevronRight, Info } from 'lucide-react'
 import { LiquidSwitch } from './bencho/LiquidSwitch'
+import { PopoverTrigger } from '@ui-sdk/react/popover'
+import {
+  GlassPopover,
+  GlassPopoverContent,
+  GlassPopoverDescription,
+  GlassPopoverTitle,
+} from './liquid-glass/glass-popover'
 
 // Bencho liquid toggle (bencho.dev, MIT): the droplet stretches as it
 // slides across the track, and it can be dragged, not just tapped. Same
@@ -29,6 +36,7 @@ export function SettingsSwitch({
 export function SettingsRow({
   label,
   hint,
+  info,
   value,
   onClick,
   chevron,
@@ -37,6 +45,10 @@ export function SettingsRow({
 }: {
   label: string
   hint?: string
+  // Long explanation, hidden behind a tap-to-explain (i) instead of
+  // an inline hint. Only renders on non-button rows: a button inside
+  // a button row would be invalid HTML.
+  info?: string
   value?: string
   onClick?: () => void
   chevron?: boolean
@@ -46,7 +58,28 @@ export function SettingsRow({
   const inner = (
     <>
       <span className="min-w-0 text-left">
-        <span className="block text-sm text-white">{label}</span>
+        <span className="flex items-center gap-1.5">
+          <span className="block text-sm text-white">{label}</span>
+          {info && !onClick && (
+            <GlassPopover>
+              <PopoverTrigger
+                render={
+                  <button
+                    type="button"
+                    aria-label={`About ${label}`}
+                    className="w-5 h-5 rounded-full border border-white/20 text-[#8A8F98] hover:text-white flex items-center justify-center shrink-0"
+                  >
+                    <Info className="w-3 h-3" />
+                  </button>
+                }
+              />
+              <GlassPopoverContent over="edge" side="bottom" align="start">
+                <GlassPopoverTitle>{label}</GlassPopoverTitle>
+                <GlassPopoverDescription>{info}</GlassPopoverDescription>
+              </GlassPopoverContent>
+            </GlassPopover>
+          )}
+        </span>
         {hint && <span className="block text-xs text-[#8A8F98] mt-0.5">{hint}</span>}
       </span>
       <span className="flex items-center gap-1.5 shrink-0 min-w-0">

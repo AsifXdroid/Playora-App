@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { ChevronDown, Download, ExternalLink } from 'lucide-react'
 import { AppUpdateInfo, formatBytes } from '../api/moviebox'
+import { GlassCard } from './liquid-glass/glass-card'
 import { SettingsNote, SettingsRow, SettingsSection, SettingsSwitch } from './SettingsList'
 
 export interface AppUpdateCardProps {
@@ -286,7 +287,7 @@ export function UpdateNotificationPopup(props: UpdateNotificationPopupProps) {
   const busy = props.downloading || props.installing
   return (
     <div className="fixed top-[max(0.75rem,env(safe-area-inset-top))] inset-x-3 sm:inset-x-auto sm:right-6 sm:w-[380px] z-50 pointer-events-none flex justify-center sm:block">
-      <div className="pointer-events-auto w-full max-w-[420px] rounded-[22px] liquid-glass-pill border border-white/[0.14] shadow-[0_18px_50px_rgba(0,0,0,0.55)] px-4 py-3.5 space-y-2.5">
+      <GlassCard className="pointer-events-auto w-full max-w-[420px] rounded-[22px] px-4 py-3.5 space-y-2.5">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <p className="text-sm font-medium text-white">
@@ -346,7 +347,7 @@ export function UpdateNotificationPopup(props: UpdateNotificationPopupProps) {
             </button>
           )}
         </div>
-      </div>
+      </GlassCard>
     </div>
   )
 }
