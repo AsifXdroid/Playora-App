@@ -220,7 +220,10 @@ fn parse_tracks(track_list: &serde_json::Value, kind: &str) -> Vec<DesktopTrack>
 pub fn snapshot(endpoint: &str, bundled: bool) -> Result<DesktopPlayerTracks, String> {
     let stream = connect(endpoint)?;
     let mut reader = BufReader::new(stream);
-    let track_list = command_on(&mut reader, serde_json::json!(["get_property", "track-list"]))?;
+    let track_list = command_on(
+        &mut reader,
+        serde_json::json!(["get_property", "track-list"]),
+    )?;
     let position = command_on(&mut reader, serde_json::json!(["get_property", "time-pos"]))
         .ok()
         .and_then(|v| v.as_f64())
@@ -298,6 +301,59 @@ pub fn bundled_mpv_path(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
     for root in roots {
         for candidate in [root.join("mpv").join(exe_name), root.join(exe_name)] {
             if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Locate the bundled ffmpeg/ffprobe shipped with the desktop app,
+/// if any. Same layout as mpv (staged by CI into Tauri resources):
+///   <resource_dir>/mpv/ffmpeg + <resource_dir>/mpv/ffprobe  (Linux)
+///   <resource_dir>/mpv/ffmpeg.exe + ffprobe.exe              (Windows)
+/// Also checks beside the executable for portable layouts, and
+/// honours MOVIEBOX_BUNDLED_FFMPEG for local testing (path to the
+/// ffmpeg binary; ffprobe is expected beside it).
+pub fn bundled_ffmpeg_paths(resource_dir: Option<PathBuf>) -> Option<(PathBuf, PathBuf)> {
+    if let Ok(raw) = std::env::var("MOVIEBOX_BUNDLED_FFMPEG") {
+        let ffmpeg = PathBuf::from(raw.trim());
+        if ffmpeg.is_file() {
+            let probe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+            let ffprobe = ffmpeg
+                .parent()
+                .map(|d| d.join(probe_name))
+                .unwrap_or_default();
+            if ffprobe.is_file() {
+                return Some((ffmpeg, ffprobe));
+            }
+        }
+    }
+    let ffmpeg_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let ffprobe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = resource_dir {
+        roots.push(dir);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            roots.push(parent.to_path_buf());
+            roots.push(parent.join("..").join("lib"));
+        }
+    }
+    if let Ok(appdir) = std::env::var("APPDIR") {
+        roots.push(PathBuf::from(appdir.clone()).join("usr").join("bin"));
+        roots.push(PathBuf::from(appdir).join("usr").join("lib"));
+    }
+    for root in roots {
+        for candidate in [
+            (
+                root.join("mpv").join(ffmpeg_name),
+                root.join("mpv").join(ffprobe_name),
+            ),
+            (root.join(ffmpeg_name), root.join(ffprobe_name)),
+        ] {
+            if candidate.0.is_file() && candidate.1.is_file() {
                 return Some(candidate);
             }
         }

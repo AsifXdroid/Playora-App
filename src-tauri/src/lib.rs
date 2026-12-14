@@ -4,6 +4,8 @@ mod mpv_ipc;
 mod preview_channel;
 mod stream_proxy;
 mod torrent_stream;
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+mod xembed;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,6 +13,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
+#[cfg(target_os = "android")]
+use std::sync::OnceLock;
 
 use stream_proxy::{LocalStreamProxy, StreamEntry};
 
@@ -46,6 +50,10 @@ pub struct UiDownloadItem {
     pub bytes_per_second: f64,
     pub status: String,
     pub path: String,
+    /// Poster for the Downloads page. Old saved entries have none
+    /// (serde default) — they fall back to the neutral tile.
+    #[serde(default)]
+    pub cover_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -123,6 +131,44 @@ async fn persist_downloads(
     }
 }
 
+/// Normalise a stored download status to plain words. Old builds saved
+/// raw Rust/OS errors ("Failed: Could not save the downloaded file: No
+/// such file or directory (os error 2)"); the user must never see an
+/// "(os error N)" string. Only the displayed text changes.
+fn plain_failed_status(status: &str) -> String {
+    let Some(raw) = status.strip_prefix("Failed:") else {
+        return status.to_string();
+    };
+    let raw = raw.trim();
+    let low = raw.to_lowercase();
+    if low.contains("could not save")
+        || low.contains("couldn't save")
+        || low.contains("no space")
+        || low.contains("storage full")
+        || low.contains("storagefull")
+        || low.contains("os error 28")
+    {
+        if low.contains("no space")
+            || low.contains("storage full")
+            || low.contains("storagefull")
+            || low.contains("os error 28")
+        {
+            return "Failed: Couldn't save — your storage may be full".to_string();
+        }
+        return "Failed: Couldn't save the finished file".to_string();
+    }
+    // Any other raw OS error: drop the "(os error N)" tail, keep the words.
+    let cleaned = match raw.find("(os error") {
+        Some(idx) => raw[..idx].trim(),
+        None => raw,
+    };
+    if cleaned.is_empty() {
+        "Failed".to_string()
+    } else {
+        format!("Failed: {cleaned}")
+    }
+}
+
 async fn restore_downloads(state: &AppState) {
     {
         let list = state.downloads.lock().await;
@@ -139,16 +185,56 @@ async fn restore_downloads(state: &AppState) {
     let Ok(persisted) = serde_json::from_str::<Vec<PersistedDownload>>(&text) else {
         return;
     };
-    let mut list = state.downloads.lock().await;
-    if !list.is_empty() {
-        return;
-    }
-    let mut ctrls = state.download_controls.lock().await;
+    // One-time migration: collapse duplicate entries for the same
+    // destination left by the old startDownload-per-attempt behaviour.
+    // For each dest keep the Completed entry if there is one, else the
+    // newest non-Failed entry, else the newest entry. (List order is
+    // newest-first — new entries insert at 0 — so the first match in
+    // each class wins.) get_downloads persists the cleaned list.
+    let mut by_dest: Vec<(String, PersistedDownload)> = Vec::new();
     for mut p in persisted {
         if p.item.status == "Downloading" {
             p.item.status = "Paused".to_string();
             p.item.bytes_per_second = 0.0;
         }
+        // Old builds stored raw OS errors as the status — normalise to
+        // plain words at restore. Only the displayed text changes; id
+        // and dest are untouched. (The "Failed" prefix is kept, so the
+        // dedup ranking below still treats it as failed.)
+        p.item.status = plain_failed_status(&p.item.status);
+        // Entries saved before the Playora rename point at the old
+        // public folder — the files moved, so rewrite the path.
+        #[cfg(target_os = "android")]
+        {
+            let legacy = public_moviebox_dir().to_string_lossy().into_owned();
+            let current = public_playora_dir().to_string_lossy().into_owned();
+            if let Some(rest) = p.item.path.strip_prefix(&legacy) {
+                p.item.path = format!("{current}{rest}");
+            }
+        }
+        let key = p.dest.clone();
+        let rank = |s: &str| -> u8 {
+            if s == "Completed" {
+                2
+            } else if s.starts_with("Failed") {
+                0
+            } else {
+                1
+            }
+        };
+        match by_dest.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, kept)) if rank(&kept.item.status) >= rank(&p.item.status) => {}
+            Some((_, kept)) => *kept = p,
+            None => by_dest.push((key, p)),
+        }
+    }
+    let persisted: Vec<PersistedDownload> = by_dest.into_iter().map(|(_, p)| p).collect();
+    let mut list = state.downloads.lock().await;
+    if !list.is_empty() {
+        return;
+    }
+    let mut ctrls = state.download_controls.lock().await;
+    for p in persisted {
         ctrls.insert(
             p.item.id.clone(),
             DownloadControl::new(p.req, PathBuf::from(p.dest)),
@@ -333,6 +419,10 @@ pub struct DownloadRequest {
     pub season: usize,
     pub episode: usize,
     pub release: Release,
+    /// Poster carried through to the download entry (frontend
+    /// details cover). Old saved requests have none (serde default).
+    #[serde(default)]
+    pub cover_url: Option<String>,
 }
 
 fn parse_provider(p: Option<&str>) -> ProviderKind {
@@ -1107,6 +1197,179 @@ async fn play_media(
 
     #[cfg(not(target_os = "android"))]
     {
+        // Desktop built-in WebView player: no mpv/VLC process. The
+        // stream is registered with the local proxy (which also serves
+        // the ffmpeg remux/probe/subtitle endpoints) and the frontend
+        // opens the in-window player via the builtin-play event.
+        // Torrents arrive here as a local http://127.0.0.1 URL from
+        // the torrent engine (startInAppTorrent already waited out
+        // the 15 s countdown / background buffering) — the proxy
+        // forwards Range requests to that server exactly like mpv
+        // reads it, so torrent playback works inside the window.
+        if req.player.eq_ignore_ascii_case("builtin") {
+            let proxy = {
+                let mut guard = state.proxy.lock().await;
+                if guard.is_none() {
+                    *guard = Some(LocalStreamProxy::start().await?);
+                }
+                guard.clone().ok_or("Stream proxy unavailable")?
+            };
+
+            let display_title = if req.season > 0 && req.episode > 0 {
+                format!("{} · S{:02}E{:02}", req.title, req.season, req.episode)
+            } else {
+                req.title.clone()
+            };
+            let is_local = stream_proxy::is_local_path(&stream_url);
+            let is_live = req.provider == "live";
+            let (proxied_url, proxied_sub) = proxy
+                .register(StreamEntry {
+                    url: stream_url.clone(),
+                    headers: headers.clone(),
+                    subtitle_url: req.subtitle_url.clone(),
+                })
+                .await;
+            let token = stream_proxy::token_from_proxy_url(&proxied_url);
+            let remux_url = token.as_deref().map(|t| proxy.remux_url(t));
+            let probe_url = token.as_deref().map(|t| proxy.probe_url(t));
+            let sub_track_base = token.as_deref().map(|t| proxy.sub_track_base_url(t));
+
+            let infer_kind = |u: &str| -> String {
+                let clean = u.split(['?', '#']).next().unwrap_or(u).to_ascii_lowercase();
+                if clean.ends_with(".m3u8") {
+                    "hls".to_string()
+                } else if clean.ends_with(".mpd") {
+                    "dash".to_string()
+                } else if clean.ends_with(".mkv")
+                    || clean.ends_with(".avi")
+                    || clean.ends_with(".wmv")
+                    || clean.ends_with(".flv")
+                    || clean.ends_with(".ts")
+                    || clean.ends_with(".mov")
+                {
+                    "remux".to_string()
+                } else {
+                    "video".to_string()
+                }
+            };
+
+            let mut quality_opts: Vec<serde_json::Value> = Vec::new();
+            let mut seen_labels = std::collections::HashSet::new();
+            if let Some(all_rels) = req.all_releases.as_ref() {
+                for rel in all_rels {
+                    if rel.provider == ProviderKind::FourKHdHub || rel.is_torrent() {
+                        continue;
+                    }
+                    let Some(mirror) = rel.mirrors.first() else {
+                        continue;
+                    };
+                    let r_url = mirror.resolver_url.clone();
+                    let base_label = rel
+                        .quality
+                        .clone()
+                        .filter(|q| !q.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            let h = rel.resolution_u64();
+                            if h > 0 {
+                                format!("{h}p")
+                            } else {
+                                "Auto".to_string()
+                            }
+                        });
+                    let is_preview = rel.is_preview();
+                    let label = if is_preview {
+                        format!("{base_label} (Preview)")
+                    } else {
+                        base_label
+                    };
+                    if !seen_labels.insert(label.clone()) {
+                        continue;
+                    }
+                    let (r_proxy_url, _) = proxy
+                        .register(StreamEntry {
+                            url: r_url.clone(),
+                            headers: mirror.headers.clone(),
+                            subtitle_url: req.subtitle_url.clone(),
+                        })
+                        .await;
+                    let r_tok = stream_proxy::token_from_proxy_url(&r_proxy_url);
+                    quality_opts.push(serde_json::json!({
+                        "label": label,
+                        "streamUrl": r_proxy_url,
+                        "remuxUrl": r_tok.as_deref().map(|t| proxy.remux_url(t)),
+                        "probeUrl": r_tok.as_deref().map(|t| proxy.probe_url(t)),
+                        "subTrackBase": r_tok.as_deref().map(|t| proxy.sub_track_base_url(t)),
+                        "streamKind": infer_kind(&r_url),
+                        "isPreview": is_preview,
+                    }));
+                }
+            }
+
+            let cfg = config::load();
+            let session_id = DESKTOP_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+            let initial_pos = req.resume_seconds.unwrap_or(0);
+            if !req.subject_id.is_empty() && !is_live {
+                let mut hist = HistoryManager::new();
+                let stype = if req.media_type.eq_ignore_ascii_case("series") {
+                    2
+                } else {
+                    1
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let entry = WatchHistoryItem {
+                    provider: kind.cache_key().to_string(),
+                    subject_id: req.subject_id.clone(),
+                    title: req.title.clone(),
+                    cover_url: req.cover_url.clone(),
+                    stype,
+                    release_year: req.year.clone().unwrap_or_default(),
+                    season: req.season,
+                    episode: req.episode,
+                    timestamp: now,
+                    duration_seconds: None,
+                    progress_seconds: initial_pos,
+                    completed: false,
+                    stream_filename: None,
+                };
+                hist.record_start(&entry, initial_pos);
+                hist.save();
+            }
+
+            let payload = serde_json::json!({
+                "session_id": session_id,
+                "provider": kind.cache_key(),
+                "subject_id": req.subject_id,
+                "title": req.title,
+                "display_title": display_title,
+                "cover_url": req.cover_url,
+                "media_type": req.media_type,
+                "year": req.year,
+                "season": req.season,
+                "episode": req.episode,
+                "stream_url": proxied_url,
+                "remux_url": remux_url,
+                "probe_url": probe_url,
+                "sub_track_base": sub_track_base,
+                "subtitle_url": proxied_sub,
+                "stream_kind": infer_kind(&stream_url),
+                "is_local": is_local,
+                "is_live": is_live,
+                "resume_seconds": initial_pos,
+                "next_season": req.next_season,
+                "next_episode": req.next_episode,
+                "prev_season": req.prev_season,
+                "prev_episode": req.prev_episode,
+                "auto_next": req.auto_next.unwrap_or(cfg.auto_next),
+                "quality_options": quality_opts,
+            });
+            app.emit("playora://builtin-play", payload)
+                .map_err(|e| format!("Failed to launch built-in player: {e}"))?;
+            return Ok("Opened in Built-in Player".to_string());
+        }
+
         let subtitle_path = if let Some(sub_url) = req.subtitle_url.as_deref() {
             if !sub_url.is_empty() {
                 state
@@ -1135,6 +1398,20 @@ async fn play_media(
             player::clear_cached_player_executables();
         }
         let using_bundled_mpv = bundled_mpv.is_some();
+
+        // Same bundle also ships ffmpeg/ffprobe for the built-in
+        // WebView player (staged by desktop-release.yml next to mpv).
+        // Pointing the env vars at them makes stream_proxy use the
+        // bundled copies instead of failing when the system has none.
+        // (stream_proxy::ffmpeg_binary reads these vars first.)
+        if let Some((ffmpeg, ffprobe)) =
+            mpv_ipc::bundled_ffmpeg_paths(app.path().resource_dir().ok())
+        {
+            unsafe {
+                std::env::set_var("MOVIEBOX_FFMPEG_PATH", &ffmpeg);
+                std::env::set_var("MOVIEBOX_FFPROBE_PATH", &ffprobe);
+            }
+        }
 
         // Desktop supports MPV and VLC natively. Pick the requested one (if installed),
         // route DASH (.mpd) streams to MPV, or fall back when unparseable.
@@ -1258,6 +1535,18 @@ async fn play_media(
             // Hindi first, like the Android player; mpv falls back to
             // the file default when no Hindi track exists.
             extra_mpv_args.push("--alang=hin,hi,eng,en".to_string());
+            // In-window playback (Linux/X11): the frontend prepared an
+            // X11 child window over the video viewport — mpv draws into
+            // it instead of opening its own window. --osc=no also tells
+            // the core player code to skip its default --osc=yes, so
+            // mpv's own controls never draw over the video; our HTML
+            // panel is the controls. No embed prepared (Wayland, or
+            // prepare failed) means a separate mpv window, as before.
+            #[cfg(all(target_os = "linux", not(target_os = "android")))]
+            if let Some(child) = xembed::active_child() {
+                extra_mpv_args.push(format!("--wid={child}"));
+                extra_mpv_args.push("--osc=no".to_string());
+            }
             extra_mpv_args.push(format!("--force-media-title={display_title}"));
             let vol_pct = (vol * 100.0).round() as i32;
             extra_mpv_args.push(format!("--volume={vol_pct}"));
@@ -1507,23 +1796,41 @@ async fn play_media(
 /// Android background downloads: drive the foreground service +
 /// notification from Rust (the worker's owner), so it works while the
 /// WebView is backgrounded. No-op off Android. Never fails the download.
-fn set_download_service(app: &tauri::AppHandle, active: bool, title: &str, percent: i64) {
+/// `state` is one of "downloading" | "paused" | "failed": the
+/// notification shows exactly one action button matching it (Pause /
+/// Resume / Retry — see DownloadService.kt). `download_id` is the
+/// entry the button acts on.
+fn set_download_service(
+    app: &tauri::AppHandle,
+    active: bool,
+    download_id: &str,
+    state: &str,
+    title: &str,
+    percent: i64,
+) {
     #[cfg(target_os = "android")]
     {
         let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
         let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin(
             "setDownloadService",
-            serde_json::json!({ "active": active, "title": title, "percent": percent }),
+            serde_json::json!({ "active": active, "downloadId": download_id, "state": state, "title": title, "percent": percent }),
         );
         let _ = res;
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (app, active, title, percent);
+        let _ = (app, active, download_id, state, title, percent);
     }
 }
 
 fn notify_download_done(app: &tauri::AppHandle, title: &str, success: bool) {
+    // Failures post no separate notice: the main download notification
+    // stays up with a Retry button for the failed entry (see
+    // refresh_download_service), so a second "Download stopped" notice
+    // would only duplicate it.
+    if !success {
+        return;
+    }
     #[cfg(target_os = "android")]
     {
         let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
@@ -1541,24 +1848,46 @@ fn notify_download_done(app: &tauri::AppHandle, title: &str, success: bool) {
 
 /// Recompute the foreground-service state from the download list: keep
 /// it running (with the first active title) while anything downloads,
-/// stop it when nothing does.
+/// stop it when nothing does. The notification follows ONE download —
+/// the first Downloading, else the first Paused, else the first Failed
+/// — and its single action button always matches that download's
+/// state, so a paused download keeps a Resume button and a failed one
+/// keeps a Retry button instead of the service going quiet.
 async fn refresh_download_service(
     app: &tauri::AppHandle,
     downloads_ref: &Arc<Mutex<Vec<UiDownloadItem>>>,
 ) {
-    let active = {
+    let primary = {
         let list = downloads_ref.lock().await;
-        list.iter()
-            .find(|d| d.status == "Downloading")
-            .map(|d| (d.title.clone(), d.percent.round() as i64))
+        let pick = |pred: &dyn Fn(&UiDownloadItem) -> bool| {
+            list.iter().find(|d| pred(d)).map(|d| {
+                (
+                    d.id.clone(),
+                    d.title.clone(),
+                    d.percent.round() as i64,
+                )
+            })
+        };
+        pick(&|d: &UiDownloadItem| d.status == "Downloading")
+            .map(|(id, title, percent)| ("downloading", id, title, percent))
+            .or_else(|| {
+                pick(&|d: &UiDownloadItem| d.status == "Paused")
+                    .map(|(id, title, percent)| ("paused", id, title, percent))
+            })
+            .or_else(|| {
+                pick(&|d: &UiDownloadItem| d.status.starts_with("Failed"))
+                    .map(|(id, title, percent)| ("failed", id, title, percent))
+            })
     };
-    match active {
-        Some((title, percent)) => set_download_service(app, true, &title, percent),
-        None => set_download_service(app, false, "", -1),
+    match primary {
+        Some((state, id, title, percent)) => {
+            set_download_service(app, true, &id, state, &title, percent)
+        }
+        None => set_download_service(app, false, "", "", "", -1),
     }
 }
 
-/// Publish a finished staging file to the public Download/MovieBox
+/// Publish a finished staging file to the public Download/Playora
 /// folder (Android, via MediaStore — see PlayerPlugin.publishDownload).
 /// Returns the public path on success; on any failure the staging file
 /// is kept and None is returned, so the download is never lost.
@@ -1600,11 +1929,47 @@ async fn publish_download_public(app: &tauri::AppHandle, staging: &PathBuf) -> O
     }
 }
 
-/// Public Download/MovieBox dir on Android (library scan + delete
+/// Public Download/Playora dir on Android (library scan + delete
 /// allowlist). The files there are ours (published via MediaStore).
+#[cfg(target_os = "android")]
+fn public_playora_dir() -> PathBuf {
+    PathBuf::from("/storage/emulated/0/Download/Playora")
+}
+
+/// The pre-rename public folder. Files were published here before the
+/// Playora rename; the startup migration moves them (see
+/// migrate_public_download_folder) and the library scan still reads
+/// this folder during the transition, so nothing already downloaded
+/// is ever lost.
 #[cfg(target_os = "android")]
 fn public_moviebox_dir() -> PathBuf {
     PathBuf::from("/storage/emulated/0/Download/MovieBox")
+}
+
+/// Move already-downloaded files from the old public folder to the
+/// new one (rename, not copy — no duplicates, no second 4 GB write).
+/// Files already at the new location are left alone; the old folder
+/// is removed only once it is empty. Runs once at startup.
+#[cfg(target_os = "android")]
+fn migrate_public_download_folder() {
+    let old_dir = public_moviebox_dir();
+    let new_dir = public_playora_dir();
+    if !old_dir.exists() || old_dir == new_dir {
+        return;
+    }
+    if std::fs::create_dir_all(&new_dir).is_err() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(&old_dir) {
+        for entry in entries.flatten() {
+            let dest = new_dir.join(entry.file_name());
+            if dest.exists() {
+                continue;
+            }
+            let _ = std::fs::rename(entry.path(), &dest);
+        }
+    }
+    let _ = std::fs::remove_dir(&old_dir);
 }
 
 async fn spawn_download_worker(
@@ -1671,7 +2036,20 @@ async fn spawn_download_worker(
                 let final_dest = dest.with_extension(ext);
                 match tokio::fs::copy(&cached_path, &final_dest).await {
                     Ok(_) => Ok(final_dest),
-                    Err(e) => Err(format!("Could not save the downloaded file: {e}")),
+                    Err(e) => {
+                        // A finished file already at the destination is
+                        // a success, not a failure — verify instead of
+                        // trusting the copy error.
+                        let landed = tokio::fs::metadata(&final_dest)
+                            .await
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        if landed > 0 {
+                            Ok(final_dest)
+                        } else {
+                            Err(torrent_stream::save_failed_message(&e))
+                        }
+                    }
                 }
             } else {
                 torrent_stream::download_torrent_file(
@@ -1726,7 +2104,7 @@ async fn spawn_download_worker(
                                 }
                             }
                             if let Some((title, pct)) = notify {
-                                set_download_service(&app_inner, true, &title, pct);
+                                set_download_service(&app_inner, true, &id_inner, "downloading", &title, pct);
                             }
                         });
                     },
@@ -1753,7 +2131,7 @@ async fn spawn_download_worker(
                                 .to_string_lossy()
                                 .into_owned();
                             if public_path.is_some() {
-                                entry.subtitle = format!("{} · Download/MovieBox", entry.subtitle);
+                                entry.subtitle = format!("{} · Download/Playora", entry.subtitle);
                             }
                             done_notice = Some((entry.title.clone(), true));
                         }
@@ -1994,14 +2372,14 @@ async fn spawn_download_worker(
                             }
                         }
                         if let Some((title, pct)) = notify {
-                            set_download_service(&app_inner, true, &title, pct);
+                            set_download_service(&app_inner, true, &id_inner, "downloading", &title, pct);
                         }
                     });
                 },
             )
             .await;
 
-            // Finished file: publish to public Download/MovieBox
+            // Finished file: publish to public Download/Playora
             // (Android). Failure keeps the staging file — status still
             // Completed, path still points at a real file.
             let completed = matches!(
@@ -2029,7 +2407,7 @@ async fn spawn_download_worker(
                             entry.status = "Completed".to_string();
                             if let Some(public) = &public_path {
                                 entry.path = public.to_string_lossy().into_owned();
-                                entry.subtitle = format!("{} · Download/MovieBox", entry.subtitle);
+                                entry.subtitle = format!("{} · Download/Playora", entry.subtitle);
                             }
                             done_notice = Some((entry.title.clone(), true));
                         }
@@ -2070,20 +2448,10 @@ async fn start_download(
     let _ = tokio::fs::create_dir_all(&target_dir).await;
     let dest = target_dir.join(format!("{file_stem}.mp4"));
 
-    // Double-tap guard: two workers on one file fight over the same
-    // .part file. One active download per destination.
-    {
-        let list = state.downloads.lock().await;
-        if list.iter().any(|d| {
-            d.path == dest.to_string_lossy() && (d.status == "Downloading" || d.status == "Paused")
-        }) {
-            return Err("This is already in Downloads — resume it there instead".to_string());
-        }
-    }
     // Free-space guard: a big file on a nearly-full phone otherwise
     // fails late in technical words.
     if let Some(size) = req.release.size_bytes.filter(|&n| n > 0) {
-        // Android publishes a second copy to Download/MovieBox, so
+        // Android publishes a second copy to Download/Playora, so
         // the file must fit twice until staging is cleaned.
         let needed = if cfg!(target_os = "android") {
             size.saturating_mul(2)
@@ -2101,50 +2469,107 @@ async fn start_download(
         }
     }
 
-    let dl_id = format!(
-        "{}-{}",
-        safe_title,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-    );
-    let subtitle = format!(
-        "{} · {}",
-        req.release.quality.as_deref().unwrap_or("Auto"),
-        req.provider
-    );
-    let item = UiDownloadItem {
-        id: dl_id.clone(),
-        title: file_stem.clone(),
-        subtitle,
-        downloaded: 0,
-        total: req.release.size_bytes,
-        percent: 0.0,
-        bytes_per_second: 0.0,
-        status: "Downloading".to_string(),
-        path: dest.to_string_lossy().into_owned(),
+    // One entry per destination, forever. The guard-check and the
+    // insert happen under one lock acquisition (downloads, then
+    // controls — the same order everywhere, so no deadlock), so a
+    // double-tap or an auto-retry cascade cannot insert twice.
+    // The match is on the staging dest, not entry.path: a Completed
+    // entry's path is the public file, while its control still points
+    // at staging. Re-tapping Download, or an automatic retry, reuses
+    // the one entry — Failed/Paused restarts on it (resuming from the
+    // partial files), Downloading/Completed just returns it.
+    enum Start {
+        New(UiDownloadItem),
+        Restart(String, UiDownloadItem),
+        Existing(UiDownloadItem),
+    }
+    let dest_str = dest.to_string_lossy().into_owned();
+    let action = {
+        let mut list = state.downloads.lock().await;
+        let ctrls = state.download_controls.lock().await;
+        let existing = list
+            .iter()
+            .find(|d| {
+                d.path == dest_str
+                    || ctrls
+                        .get(&d.id)
+                        .is_some_and(|c| c.dest.to_string_lossy() == dest_str)
+            })
+            .cloned();
+        match existing {
+            Some(item) if item.status == "Downloading" || item.status == "Completed" => {
+                Start::Existing(item)
+            }
+            Some(item) => {
+                if let Some(entry) = list.iter_mut().find(|d| d.id == item.id) {
+                    entry.status = "Downloading".to_string();
+                    entry.bytes_per_second = 0.0;
+                    if entry.cover_url.is_none() {
+                        entry.cover_url = req.cover_url.clone();
+                    }
+                }
+                Start::Restart(item.id.clone(), item)
+            }
+            None => {
+                let dl_id = format!(
+                    "{}-{}",
+                    safe_title,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                );
+                let subtitle = format!(
+                    "{} · {}",
+                    req.release.quality.as_deref().unwrap_or("Auto"),
+                    req.provider
+                );
+                let item = UiDownloadItem {
+                    id: dl_id.clone(),
+                    title: file_stem.clone(),
+                    subtitle,
+                    downloaded: 0,
+                    total: req.release.size_bytes,
+                    percent: 0.0,
+                    bytes_per_second: 0.0,
+                    status: "Downloading".to_string(),
+                    path: dest_str.clone(),
+                    cover_url: req.cover_url.clone(),
+                };
+                list.insert(0, item.clone());
+                Start::New(item)
+            }
+        }
+    };
+    let (dl_id, item) = match action {
+        Start::Existing(item) => return Ok(item),
+        Start::New(item) => (item.id.clone(), item),
+        Start::Restart(id, item) => (id, item),
     };
 
+    // Restart reuses the existing entry but swaps in this attempt's
+    // request (a fallback retry may be a different source for the same
+    // file). The old worker must fully exit before its replacement
+    // touches the same partial files — same rule as retry_download.
+    let old_control = state.download_controls.lock().await.get(&dl_id).cloned();
+    if let Some(old) = old_control {
+        old.await_exit().await;
+    }
     let control = DownloadControl::new(req.clone(), dest.clone());
     let cancel = Arc::clone(&control.cancel);
     let pid_slot = Arc::clone(&control.pid);
     let exited = Arc::clone(&control.exited);
     let done = Arc::clone(&control.done);
-
-    {
-        let mut list = state.downloads.lock().await;
-        list.insert(0, item.clone());
-    }
-    {
-        let mut ctrls = state.download_controls.lock().await;
-        ctrls.insert(dl_id.clone(), control);
-    }
+    state
+        .download_controls
+        .lock()
+        .await
+        .insert(dl_id.clone(), control);
     persist_downloads(&state.downloads, &state.download_controls).await;
 
     // Foreground service from the first byte: backgrounding the app
     // (or swiping it from Recents) must not kill the download.
-    set_download_service(&app, true, &item.title, 0);
+    set_download_service(&app, true, &item.id, "downloading", &item.title, 0);
     if let Err(e) = spawn_download_worker(
         app.clone(),
         Arc::clone(&state.service),
@@ -2176,11 +2601,14 @@ async fn start_download(
     Ok(item)
 }
 
-#[tauri::command]
-async fn pause_download(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    id: String,
+/// The pause core, shared by the frontend `pause_download` command
+/// and the notification action (JNI — see below). Same rules: only a
+/// Downloading entry can pause; cancelling the control stops the
+/// worker (and any external downloader pid) at the next check.
+async fn pause_download_inner(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    id: &str,
 ) -> Result<(), String> {
     {
         let mut list = state.downloads.lock().await;
@@ -2193,7 +2621,7 @@ async fn pause_download(
         entry.status = "Paused".to_string();
         entry.bytes_per_second = 0.0;
     }
-    let ctrl = state.download_controls.lock().await.get(&id).cloned();
+    let ctrl = state.download_controls.lock().await.get(id).cloned();
     if let Some(c) = ctrl {
         c.cancel.store(true, Ordering::SeqCst);
         if let Some(pid) = *c.pid.lock().await {
@@ -2203,15 +2631,28 @@ async fn pause_download(
         }
     }
     persist_downloads(&state.downloads, &state.download_controls).await;
-    refresh_download_service(&app, &state.downloads).await;
+    refresh_download_service(app, &state.downloads).await;
     Ok(())
 }
 
 #[tauri::command]
-async fn retry_download(
+async fn pause_download(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: String,
+) -> Result<(), String> {
+    pause_download_inner(&app, &state, &id).await
+}
+
+/// The retry/resume core, shared by the frontend `retry_download`
+/// command and the notification action (JNI — see below). Resuming a
+/// paused download IS a retry: the worker restarts against the same
+/// partial file and the engine resumes via HTTP Range where the
+/// server supports it (see moviebox-core download.rs).
+async fn retry_download_inner(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    id: &str,
 ) -> Result<(), String> {
     {
         let mut list = state.downloads.lock().await;
@@ -2231,7 +2672,7 @@ async fn retry_download(
         .download_controls
         .lock()
         .await
-        .get(&id)
+        .get(id)
         .cloned()
         .ok_or_else(|| "Download entry not found".to_string())?;
     // Pause→Retry race: the old worker must fully exit before its
@@ -2250,15 +2691,15 @@ async fn retry_download(
         .download_controls
         .lock()
         .await
-        .insert(id.clone(), control);
+        .insert(id.to_string(), control);
     persist_downloads(&state.downloads, &state.download_controls).await;
-    refresh_download_service(&app, &state.downloads).await;
+    refresh_download_service(app, &state.downloads).await;
     if let Err(e) = spawn_download_worker(
         app.clone(),
         Arc::clone(&state.service),
         Arc::clone(&state.downloads),
         Arc::clone(&state.proxy),
-        id.clone(),
+        id.to_string(),
         dest,
         req,
         cancel,
@@ -2276,10 +2717,77 @@ async fn retry_download(
                 entry.bytes_per_second = 0.0;
             }
         }
-        refresh_download_service(&app, &state.downloads).await;
+        refresh_download_service(app, &state.downloads).await;
         return Err(e);
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn retry_download(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    retry_download_inner(&app, &state, &id).await
+}
+
+/// The AppHandle for the download notification's JNI action path
+/// (below). Set once in `setup` on Android; the JNI call runs on an
+/// Android thread, not a Tauri thread, so it cannot take a State.
+#[cfg(target_os = "android")]
+static NOTIFICATION_APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+/// JNI entry point for the download notification's single action
+/// button (DownloadActionBridge.kt in the Android plugin). Tauri has
+/// no Kotlin→Rust call, so the button reaches Rust through JNI — the
+/// exact path Tauri's own mobile-plugin docs bless ("using JNI on
+/// Android … allows plugins to call shared code, even when the
+/// application WebView is suspended"). The app's .so is already loaded
+/// by the Tauri runtime, so no System.loadLibrary is needed: the JVM
+/// resolves the native against the loaded library.
+/// `action` is "pause" | "resume" | "retry"; "resume" and "retry" are
+/// the same core (a paused download resumes by retrying against its
+/// partial file). Runs the same pause/retry core as the frontend
+/// commands, on the Tauri runtime — the notification button flips
+/// when that core's refresh re-posts it. Returns false when the
+/// handle isn't ready, the strings don't parse, or the action is
+/// unknown; the Kotlin side then falls back to opening the app, so
+/// the button is never silently dead.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_moviebox_gui_DownloadActionBridge_requestDownloadAction(
+    mut env: jni::JNIEnv,
+    _obj: jni::objects::JObject,
+    action: jni::objects::JString,
+    id: jni::objects::JString,
+) -> jni::sys::jboolean {
+    // get_string returns a JavaStr in jni 0.21 (not a String); the
+    // crate's own docs say `.into()` converts it into a Rust String.
+    let action: String = match env.get_string(&action) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+    let id: String = match env.get_string(&id) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+    if action != "pause" && action != "resume" && action != "retry" {
+        return 0;
+    }
+    let Some(handle) = NOTIFICATION_APP_HANDLE.get() else {
+        return 0;
+    };
+    let handle = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = handle.state::<AppState>();
+        let res = match action.as_str() {
+            "pause" => pause_download_inner(&handle, &state, &id).await,
+            _ => retry_download_inner(&handle, &state, &id).await,
+        };
+        let _ = res;
+    });
+    1
 }
 
 #[tauri::command]
@@ -2317,7 +2825,7 @@ async fn delete_download(
     }
     {
         let mut list = state.downloads.lock().await;
-        // After publishing, entry.path is the public Download/MovieBox
+        // After publishing, entry.path is the public Download/Playora
         // file while the control still points at staging — delete both.
         if delete_file {
             if let Some(entry) = list.iter().find(|d| d.id == id) {
@@ -2399,19 +2907,22 @@ fn get_downloaded_library() -> Result<Vec<LocalMediaFile>, String> {
     let base_dir = moviebox_tui::service::resolve_download_dir(custom_dir.as_deref());
     let mut files = Vec::new();
     collect_media_files(&base_dir, &mut files, &base_dir);
-    // Finished downloads are published to public Download/MovieBox
-    // (Android) — scan it too, deduped by path. Unreadable (scoped
-    // storage) simply yields nothing; the staging copy is only deleted
-    // after a successful publish, and our own MediaStore files are
-    // readable by direct path.
+    // Finished downloads are published to public Download/Playora
+    // (Android) — scan it too, deduped by path. The old
+    // Download/MovieBox folder is scanned as well during the
+    // transition, so files not yet migrated still play. Unreadable
+    // (scoped storage) simply yields nothing; the staging copy is only
+    // deleted after a successful publish, and our own MediaStore files
+    // are readable by direct path.
     #[cfg(target_os = "android")]
     {
-        let public_dir = public_moviebox_dir();
-        let mut public_files = Vec::new();
-        collect_media_files(&public_dir, &mut public_files, &public_dir);
-        for f in public_files {
-            if !files.iter().any(|x| x.path == f.path) {
-                files.push(f);
+        for dir in [public_playora_dir(), public_moviebox_dir()] {
+            let mut public_files = Vec::new();
+            collect_media_files(&dir, &mut public_files, &dir);
+            for f in public_files {
+                if !files.iter().any(|x| x.path == f.path) {
+                    files.push(f);
+                }
             }
         }
     }
@@ -2433,7 +2944,12 @@ fn delete_local_file(path: String) -> Result<(), String> {
     );
     let cache_dir = config::cache_dir();
     #[cfg(target_os = "android")]
-    let roots = vec![dl_dir, cache_dir, public_moviebox_dir()];
+    let roots = vec![
+        dl_dir,
+        cache_dir,
+        public_playora_dir(),
+        public_moviebox_dir(),
+    ];
     #[cfg(not(target_os = "android"))]
     let roots = vec![dl_dir, cache_dir];
     let allowed = roots.into_iter().any(|root| {
@@ -2442,21 +2958,42 @@ fn delete_local_file(path: String) -> Result<(), String> {
             .unwrap_or(false)
     });
     if !allowed {
-        return Err("Refusing to delete file outside MovieBox directories".to_string());
+        return Err("Refusing to delete file outside Playora directories".to_string());
     }
     std::fs::remove_file(&canonical).map_err(|e| format!("Failed to delete file: {e}"))?;
     Ok(())
 }
 
 #[tauri::command]
-fn open_in_folder(path: String) -> Result<(), String> {
+async fn open_in_folder(app: tauri::AppHandle, path: String) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        let _ = path;
-        return Ok(());
+        // Android has no desktop file manager to spawn: route the
+        // file to Kotlin, which opens its parent folder with an
+        // ACTION_VIEW intent on a FileProvider URI. A rejection (no
+        // file manager installed) surfaces as a toast, never silence.
+        let app_clone = app.clone();
+        let path_clone = path.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            let handle = app_clone.state::<AndroidPlayerHandle<tauri::Wry>>();
+            let res: Result<serde_json::Value, _> = handle
+                .0
+                .run_mobile_plugin("openInFolder", serde_json::json!({ "path": path_clone }));
+            res.map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("Could not open folder: {e}"))?;
+        return joined.map(|_| ()).map_err(|e| {
+            if e.contains("No file manager") {
+                "No file manager app found on this device".to_string()
+            } else {
+                format!("Could not open folder: {e}")
+            }
+        });
     }
     #[cfg(not(target_os = "android"))]
     {
+        let _ = app;
         let p = PathBuf::from(&path);
         let target = p.parent().unwrap_or(&p);
         let mut cmd = std::process::Command::new("xdg-open");
@@ -2609,22 +3146,10 @@ async fn add_tv_playlist(url: String) -> Result<usize, String> {
     Ok(count)
 }
 
-/// Built-in/default player name for this target ("builtin" on Android,
-/// "mpv" or "vlc" on desktop).
+/// Built-in/default player name for this target ("builtin" on both
+/// Android and Desktop WebView player).
 fn builtin_player_name() -> String {
-    #[cfg(target_os = "android")]
-    return "builtin".to_string();
-    #[cfg(not(target_os = "android"))]
-    {
-        let detected = player::detect();
-        if detected.iter().any(|k| *k == PlayerKind::Mpv) {
-            "mpv".to_string()
-        } else if detected.iter().any(|k| *k == PlayerKind::Vlc) {
-            "vlc".to_string()
-        } else {
-            "mpv".to_string()
-        }
-    }
+    "builtin".to_string()
 }
 
 /// Normalize legacy or platform-mismatched player values cleanly.
@@ -2636,6 +3161,7 @@ fn normalize_default_player(value: &str) -> String {
     }
     #[cfg(not(target_os = "android"))]
     match value.to_ascii_lowercase().as_str() {
+        "builtin" => "builtin".to_string(),
         "mpv" => "mpv".to_string(),
         "vlc" => "vlc".to_string(),
         _ => builtin_player_name(),
@@ -2681,14 +3207,15 @@ fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
             player::clear_cached_player_executables();
             found = player::detect();
         }
-        found
-            .into_iter()
-            .filter_map(|k| match k {
-                PlayerKind::Mpv => Some("mpv".to_string()),
-                PlayerKind::Vlc => Some("vlc".to_string()),
-                _ => None,
-            })
-            .collect()
+        let mut players = vec!["builtin".to_string()];
+        for k in found {
+            match k {
+                PlayerKind::Mpv => players.push("mpv".to_string()),
+                PlayerKind::Vlc => players.push("vlc".to_string()),
+                _ => {}
+            }
+        }
+        players
     };
 
     let dl_dir = moviebox_tui::service::resolve_download_dir(
@@ -2818,6 +3345,14 @@ pub struct PlayerPrefs {
     #[serde(rename = "speed", alias = "playback_speed")]
     pub playback_speed: f32,
     pub auto_next: bool,
+    #[serde(rename = "volume_boost_pct", default = "default_volume_boost_pct")]
+    pub volume_boost_pct: u32,
+    #[serde(rename = "builtin_player_custom", default)]
+    pub builtin_player_custom: String,
+}
+
+fn default_volume_boost_pct() -> u32 {
+    100
 }
 
 impl Default for PlayerPrefs {
@@ -2831,6 +3366,8 @@ impl Default for PlayerPrefs {
             player_volume: 1.0,
             playback_speed: 1.0,
             auto_next: true,
+            volume_boost_pct: 100,
+            builtin_player_custom: String::new(),
         }
     }
 }
@@ -2854,6 +3391,8 @@ fn get_player_prefs() -> Result<PlayerPrefs, String> {
         player_volume: cfg.player_volume,
         playback_speed: cfg.playback_speed,
         auto_next: cfg.auto_next,
+        volume_boost_pct: cfg.volume_boost_pct.clamp(100, 200),
+        builtin_player_custom: cfg.builtin_player_custom,
     })
 }
 
@@ -2872,6 +3411,8 @@ fn save_player_prefs(prefs: PlayerPrefs) -> Result<(), String> {
         cfg.player_volume = prefs.player_volume.clamp(0.0, 1.5);
         cfg.playback_speed = prefs.playback_speed.clamp(0.25, 4.0);
         cfg.auto_next = prefs.auto_next;
+        cfg.volume_boost_pct = prefs.volume_boost_pct.clamp(100, 200);
+        cfg.builtin_player_custom = prefs.builtin_player_custom;
     });
     Ok(())
 }
@@ -3164,6 +3705,56 @@ fn desktop_player_control(
     Err("Desktop player control is not available on Android".to_string())
 }
 
+/// In-window desktop video (Linux/X11 only): create or reuse the X11
+/// child window mpv draws into, over the frontend video viewport.
+/// Returns the child XID. Any error means embedding is unavailable
+/// (Wayland, geometry mismatch, no X11) and the frontend falls back
+/// to the separate mpv window — never a hard failure.
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[tauri::command]
+fn prepare_video_embed(
+    app: tauri::AppHandle,
+    rect: xembed::ViewportRect,
+) -> Result<u64, String> {
+    xembed::prepare(&app, rect)
+}
+
+/// Move/resize the embedded video window over the viewport, and map
+/// or unmap it (hidden while scrolled out of view; audio continues).
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[tauri::command]
+fn set_video_viewport(rect: xembed::ViewportRect, visible: bool) -> Result<(), String> {
+    xembed::set_rect(rect, visible)
+}
+
+/// Destroy the embedded video window (detail closed / playback failed).
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[tauri::command]
+fn destroy_video_embed() {
+    xembed::destroy()
+}
+
+// Other platforms have no X11 window to embed into: the same commands
+// exist so the frontend needs no platform check — they just refuse,
+// and playback falls back to a separate mpv window.
+#[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+#[tauri::command]
+fn prepare_video_embed(rect: serde_json::Value) -> Result<u64, String> {
+    let _ = rect;
+    Err("In-window video is only available on Linux (X11)".to_string())
+}
+
+#[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+#[tauri::command]
+fn set_video_viewport(rect: serde_json::Value, visible: bool) -> Result<(), String> {
+    let _ = (rect, visible);
+    Err("In-window video is only available on Linux (X11)".to_string())
+}
+
+#[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+#[tauri::command]
+fn destroy_video_embed() {}
+
 #[cfg(target_os = "android")]
 fn init_android_player_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("android-player")
@@ -3190,6 +3781,14 @@ pub fn run() {
     let builder = tauri::Builder::default().manage(state).setup(|app| {
         #[cfg(target_os = "android")]
         {
+            // The download notification's action button reaches Rust
+            // through JNI (see the DownloadActionBridge export) — it
+            // needs the AppHandle, so keep one here.
+            let _ = NOTIFICATION_APP_HANDLE.set(app.handle().clone());
+            // Move already-downloaded files from the old public
+            // Download/MovieBox folder to Download/Playora (rename,
+            // not copy — nothing is lost or duplicated).
+            migrate_public_download_folder();
             if let Ok(data_dir) = app.path().app_data_dir() {
                 let _ = std::fs::create_dir_all::<&PathBuf>(&data_dir);
                 let cfg_dir = data_dir.join("config");
@@ -3260,6 +3859,9 @@ pub fn run() {
             get_player_state,
             get_desktop_tracks,
             desktop_player_control,
+            prepare_video_embed,
+            set_video_viewport,
+            destroy_video_embed,
             app_update::check_app_update,
             app_update::download_app_update,
             app_update::install_app_update,
