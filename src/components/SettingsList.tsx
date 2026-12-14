@@ -60,7 +60,7 @@ export function SettingsRow({
   )
   const cls = `w-full min-h-[56px] px-1 py-3 flex items-center justify-between gap-3 rounded-xl transition-colors ${
     disabled ? 'opacity-50' : ''
-  } ${onClick && !disabled ? 'hover:bg-white/[0.04] active:bg-white/[0.06] cursor-pointer' : ''}`
+  } ${onClick && !disabled ? 'hover:bg-white/4 active:bg-white/6 cursor-pointer' : ''}`
   if (onClick && !disabled) {
     return (
       <button type="button" onClick={onClick} className={cls}>
@@ -135,7 +135,7 @@ export function SettingsOptionRow({
     <button
       type="button"
       onClick={onSelect}
-      className="w-full min-h-[52px] px-1 py-2.5 flex items-center justify-between gap-3 rounded-xl hover:bg-white/[0.04] active:bg-white/[0.06] transition-colors text-left"
+      className="w-full min-h-[52px] px-1 py-2.5 flex items-center justify-between gap-3 rounded-xl hover:bg-white/4 active:bg-white/6 transition-colors text-left"
     >
       <span className="min-w-0">
         <span className="block text-sm text-white">{label}</span>

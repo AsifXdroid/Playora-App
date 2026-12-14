@@ -142,7 +142,7 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
                   {downloadProgress >= 0 ? `${Math.round(downloadProgress * 100)}%` : ''}
                 </span>
               </div>
-              <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+              <div className="h-1 rounded-full bg-white/8 overflow-hidden">
                 <div
                   className="h-full bg-white rounded-full transition-all duration-300"
                   style={{ width: `${Math.max(0, Math.min(1, downloadProgress)) * 100}%` }}
@@ -317,7 +317,7 @@ export function UpdateNotificationPopup(props: UpdateNotificationPopupProps) {
         {expanded && bullets.length > 0 && (
           <ul className="text-xs text-zinc-200 space-y-1 pl-4 list-disc max-h-40 overflow-y-auto">
             {bullets.map((b, i) => (
-              <li key={i} className="break-words">{b}</li>
+              <li key={i} className="wrap-break-word">{b}</li>
             ))}
           </ul>
         )}
@@ -327,7 +327,7 @@ export function UpdateNotificationPopup(props: UpdateNotificationPopupProps) {
               <span>Downloading…</span>
               <span>{props.downloadProgress >= 0 ? `${Math.round(props.downloadProgress * 100)}%` : ''}</span>
             </div>
-            <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+            <div className="h-1 rounded-full bg-white/8 overflow-hidden">
               <div className="h-full bg-white rounded-full transition-all duration-300" style={{ width: `${Math.max(0, Math.min(1, props.downloadProgress)) * 100}%` }} />
             </div>
           </div>

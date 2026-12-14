@@ -104,7 +104,7 @@ export function PosterArt({
       )}
 
       {/* Bottom-up readability vignette */}
-      <div className="absolute inset-0 bg-gradient-to-t from-[#08090A] via-[#08090A]/30 to-transparent" />
+      <div className="absolute inset-0 bg-linear-to-t from-[#08090A] via-[#08090A]/30 to-transparent" />
 
       {showOverlayText && (
         <div className="absolute inset-x-0 bottom-0 p-3.5 flex flex-col justify-end">

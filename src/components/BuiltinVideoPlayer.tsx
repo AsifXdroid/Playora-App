@@ -1290,7 +1290,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
         ? 'text-white bg-black/80 px-3 py-1 rounded-lg border border-white/15'
         : custom.subTheme === 'cinema'
           ? 'text-amber-50 font-serif drop-shadow-[0_2px_6px_rgba(0,0,0,0.95)]'
-          : 'text-white bg-black/50 px-2.5 py-0.5 rounded drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]'
+          : 'text-white bg-black/50 px-2.5 py-0.5 rounded-sm drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]'
 
   const aspectLabel =
     custom.aspectMode === 'contain' ? 'Fit' : custom.aspectMode === 'cover' ? 'Zoom' : 'Fill'
@@ -1325,7 +1325,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
       onMouseLeave={() => {
         if (playing && !settingsOpen) setControlsVisible(false)
       }}
-      className={`fixed inset-0 z-[100] bg-black select-none outline-none ${
+      className={`fixed inset-0 z-100 bg-black select-none outline-hidden ${
         hideCursor ? 'cursor-none' : ''
       }`}
     >
@@ -1362,12 +1362,12 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
 
       {/* Top & Bottom scrim gradients when controls are visible */}
       <div
-        className={`pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-black/75 via-black/30 to-transparent transition-opacity duration-200 ${
+        className={`pointer-events-none absolute inset-x-0 top-0 h-28 bg-linear-to-b from-black/75 via-black/30 to-transparent transition-opacity duration-200 ${
           controlsVisible ? 'opacity-100' : 'opacity-0'
         }`}
       />
       <div
-        className={`pointer-events-none absolute inset-x-0 bottom-0 h-36 bg-gradient-to-t from-black/85 via-black/40 to-transparent transition-opacity duration-200 ${
+        className={`pointer-events-none absolute inset-x-0 bottom-0 h-36 bg-linear-to-t from-black/85 via-black/40 to-transparent transition-opacity duration-200 ${
           controlsVisible ? 'opacity-100' : 'opacity-0'
         }`}
       />
@@ -1426,7 +1426,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
               {startFailed && (
                 <button
                   onClick={onClose}
-                  className="h-8 px-4 rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-xs text-white"
+                  className="h-8 px-4 rounded-full bg-white/8 hover:bg-white/15 text-xs text-white"
                 >
                   Dismiss
                 </button>
@@ -1437,7 +1437,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
                     setErrorMsg(null)
                     setActiveKind('remux')
                   }}
-                  className="h-8 px-4 rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-xs text-white"
+                  className="h-8 px-4 rounded-full bg-white/8 hover:bg-white/15 text-xs text-white"
                 >
                   Force FFmpeg Remux
                 </button>
@@ -1445,7 +1445,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
               {hasMpvFallback && onFallbackMpv && (
                 <button
                   onClick={onFallbackMpv}
-                  className="h-8 px-4 rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-xs text-white inline-flex items-center gap-1.5"
+                  className="h-8 px-4 rounded-full bg-white/8 hover:bg-white/15 text-xs text-white inline-flex items-center gap-1.5"
                 >
                   <ExternalLink className="w-3.5 h-3.5" /> Open in MPV
                 </button>
@@ -1467,7 +1467,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
             <div className="flex items-center justify-center gap-2 pt-1">
               <button
                 onClick={() => setAutoNextCountdown(null)}
-                className="h-8 px-4 rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-xs text-white"
+                className="h-8 px-4 rounded-full bg-white/8 hover:bg-white/15 text-xs text-white"
               >
                 Cancel
               </button>
@@ -1548,16 +1548,16 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
         <img src={popcornLogo} alt="Playora" className="w-7 h-7 rounded-full shrink-0" />
 
         <div className="min-w-0 flex items-center gap-2">
-          <span className="text-sm font-semibold text-white truncate drop-shadow">
+          <span className="text-sm font-semibold text-white truncate drop-shadow-sm">
             {session.display_title}
           </span>
           {session.is_live && (
-            <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-rose-500/25 text-rose-200 border border-rose-400/40 shrink-0">
+            <span className="px-1.5 py-0.5 rounded-sm text-[10px] font-semibold bg-rose-500/25 text-rose-200 border border-rose-400/40 shrink-0">
               LIVE
             </span>
           )}
           {activeKind === 'remux' && (
-            <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-white/10 text-zinc-200 shrink-0">
+            <span className="px-1.5 py-0.5 rounded-sm text-[10px] font-mono bg-white/10 text-zinc-200 shrink-0">
               {useTranscodeVideo ? 'H264' : 'REMUX'}
             </span>
           )}
@@ -1615,7 +1615,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
             onClick={(e) => e.stopPropagation()}
             className="flex flex-col overflow-hidden h-full"
           >
-            <div className="flex items-center gap-1 pb-2.5 border-b border-white/[0.08]">
+            <div className="flex items-center gap-1 pb-2.5 border-b border-white/8">
               {(
                 [
                   { id: 'playback', label: 'Playback' },
@@ -1629,7 +1629,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
                   className={`flex-1 py-1.5 rounded-full text-[11px] font-medium transition-colors ${
                     settingsTab === tab.id
                       ? 'bg-white text-[#08090A]'
-                      : 'text-[#8A8F98] hover:text-white bg-white/[0.04]'
+                      : 'text-[#8A8F98] hover:text-white bg-white/4'
                   }`}
                 >
                   {tab.label}
@@ -1777,7 +1777,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
                           onUpdatePrefs?.({ captions_enabled: next })
                         }}
                         className={`px-2 py-0.5 rounded-full text-[10px] ${
-                          captionsEnabled ? 'bg-white text-[#08090A] font-medium' : 'bg-white/[0.08] text-zinc-300'
+                          captionsEnabled ? 'bg-white text-[#08090A] font-medium' : 'bg-white/8 text-zinc-300'
                         }`}
                       >
                         {captionsEnabled ? 'On' : 'Off'}
@@ -1806,7 +1806,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
                           }}
                           className={`px-2.5 py-1 rounded-full text-[11px] ${
                             s.disabled
-                              ? 'bg-white/[0.03] text-zinc-500 cursor-not-allowed'
+                              ? 'bg-white/3 text-zinc-500 cursor-not-allowed'
                               : selectedSubId === s.id
                                 ? 'bg-white text-[#08090A] font-medium'
                                 : 'bg-white/[0.07] text-white hover:bg-white/[0.14]'
@@ -2034,7 +2034,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
             >
               {hoverTime && (
                 <div
-                  className="pointer-events-none absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded bg-black/90 border border-white/15 text-[10px] font-mono text-white"
+                  className="pointer-events-none absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded-sm bg-black/90 border border-white/15 text-[10px] font-mono text-white"
                   style={{ left: `${hoverTime.x}px` }}
                 >
                   {formatTime(hoverTime.time)}
@@ -2051,7 +2051,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
                 />
               </div>
               <div
-                className="w-3.5 h-3.5 rounded-full shadow -translate-x-1/2 transition-transform group-hover:scale-125 absolute pointer-events-none"
+                className="w-3.5 h-3.5 rounded-full shadow-sm -translate-x-1/2 transition-transform group-hover:scale-125 absolute pointer-events-none"
                 style={{ left: `${progressPct}%`, backgroundColor: accentColor }}
               />
             </div>
