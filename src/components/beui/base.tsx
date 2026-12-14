@@ -66,13 +66,13 @@ export interface ButtonLinkProps extends Omit<
 
 type Ripple = { id: number; x: number; y: number; size: number };
 
-// Playora palette (Tailwind v3 — no shadcn v4 theme tokens in this app).
+// Playora palette (Tailwind v4 — no shadcn theme tokens in this app).
 const VARIANT_CLASS: Record<ButtonVariant, string> = {
   primary: "bg-white text-[#08090A] hover:bg-zinc-200",
   secondary: "liquid-glass-pill text-zinc-100",
-  ghost: "text-[#A0A5B0] hover:text-zinc-100 hover:bg-white/[0.06]",
+  ghost: "text-[#A0A5B0] hover:text-zinc-100 hover:bg-white/6",
   outline:
-    "border border-white/[0.12] bg-transparent text-zinc-100 hover:bg-white/[0.06]",
+    "border border-white/12 bg-transparent text-zinc-100 hover:bg-white/6",
 };
 
 const SIZE_CLASS: Record<ButtonSize, string> = {

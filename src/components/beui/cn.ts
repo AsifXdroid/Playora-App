@@ -27,8 +27,8 @@ function groupOf(cls: string): string | null {
       ? 'text-size'
       : 'text-color'
   } else if (/^bg-/.test(base)) g = 'bg'
-  else if (/^rounded/.test(base)) g = 'rounded'
-  else if (/^shadow/.test(base)) g = 'shadow'
+  else if (/^rounded/.test(base)) g = 'rounded-sm'
+  else if (/^shadow/.test(base)) g = 'shadow-sm'
   else if (/^opacity-/.test(base)) g = 'opacity'
   return g ? `${prefix}::${g}` : null
 }
