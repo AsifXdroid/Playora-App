@@ -115,6 +115,12 @@ import { MOCK_MEDIA } from './data/mockMedia'
 import { PosterArt } from './components/PosterArt'
 import { LiquidGlass } from './components/LiquidGlass'
 import { GlassCard } from './components/liquid-glass/glass-card'
+import { GlassButton } from './components/liquid-glass/glass-button'
+import {
+  GlassButtonGroup,
+  GlassButtonGroupItem,
+} from './components/liquid-glass/glass-button-group'
+import { GlassTabs } from './components/liquid-glass/glass-tabs'
 import {
   GlassDialog,
   GlassDialogClose,
@@ -651,17 +657,18 @@ function HistoryCard({
             onPointerDown={(e) => e.stopPropagation()}
             onContextMenu={(e) => e.stopPropagation()}
           >
-            <GlassDropdownMenu>
-              <GlassDropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  aria-label={`More options for ${item.title}`}
-                  className="w-7 h-7 rounded-full bg-black/60 border border-white/15 text-white flex items-center justify-center backdrop-blur-sm"
-                >
-                  <MoreHorizontal className="w-4 h-4" />
-                </button>
-              </GlassDropdownMenuTrigger>
-              <GlassDropdownMenuContent align="end">
+            <GlassDropdownMenu over="center">
+              <GlassButtonGroup size="sm" className="bg-neutral-900 text-white">
+                <GlassDropdownMenuTrigger asChild>
+                  <GlassButtonGroupItem
+                    aria-label={`More options for ${item.title}`}
+                    className="px-0"
+                  >
+                    <MoreHorizontal className="w-4 h-4" />
+                  </GlassButtonGroupItem>
+                </GlassDropdownMenuTrigger>
+              </GlassButtonGroup>
+              <GlassDropdownMenuContent>
                 <GlassDropdownMenuItem onSelect={onPlay}>
                   <Play className="w-4 h-4" />
                   Play
@@ -1358,23 +1365,24 @@ export default function App() {
     <GlassDropdownMenu
       open={searchProviderMenu === which}
       onOpenChange={(open) => setSearchProviderMenu(open ? which : null)}
+      over="center"
     >
-      <GlassDropdownMenuTrigger asChild>
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          aria-label="Search provider"
-          className="shrink-0 flex items-center gap-1 text-[11px] font-medium text-white/90 bg-white/8 hover:bg-white/13 border border-white/8 rounded-full pl-2.5 pr-1.5 py-1 transition-colors"
-        >
-          {searchProviderLabel}
-          <ChevronDown
-            className={`w-3 h-3 text-[#8A8F98] transition-transform ${
-              searchProviderMenu === which ? 'rotate-180' : ''
-            }`}
-          />
-        </button>
-      </GlassDropdownMenuTrigger>
-      <GlassDropdownMenuContent align="end">
+      <GlassButtonGroup size="sm" className="bg-neutral-900 text-white">
+        <GlassDropdownMenuTrigger asChild>
+          <GlassButtonGroupItem
+            aria-label="Search provider"
+            onMouseDown={(e) => e.preventDefault()}
+          >
+            {searchProviderLabel}
+            <ChevronDown
+              className={`w-3 h-3 text-[#8A8F98] transition-transform ${
+                searchProviderMenu === which ? 'rotate-180' : ''
+              }`}
+            />
+          </GlassButtonGroupItem>
+        </GlassDropdownMenuTrigger>
+      </GlassButtonGroup>
+      <GlassDropdownMenuContent>
         {[{ id: 'all' as const, label: 'All sources' }, ...PROVIDERS].map((opt) => (
           <GlassDropdownMenuItem key={opt.id} onSelect={() => chooseSearchProvider(opt.id)}>
             {opt.label}
@@ -4814,36 +4822,19 @@ export default function App() {
         }`}
       >
         <div className="pointer-events-auto flex items-center gap-2">
-          <nav
+          <GlassTabs
             aria-label="Main navigation"
-            className="liquid-glass-pill bg-white/8 border border-white/16 shadow-[0_14px_40px_rgba(0,0,0,0.55)] rounded-full p-1.5 flex items-center gap-1 max-w-full overflow-x-auto"
-          >
-            {navLinks.map((item) => {
-              const active = page === item.id && !selectedCatalog
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => navigateTo(item.id)}
-                  title={item.label}
-                  aria-label={item.label}
-                  aria-current={active ? 'page' : undefined}
-                  className={`relative px-3.5 sm:px-3 py-2.5 sm:py-2 rounded-full text-xs font-medium inline-flex items-center gap-2 transition-all duration-200 z-10 shrink-0 active:scale-95 ${
-                    active ? 'text-[#08090A] font-semibold' : 'text-[#A0A5B0] hover:text-zinc-100'
-                  }`}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="liquid-nav-pill"
-                      transition={SPRING_SNAPPY}
-                      className="absolute inset-0 rounded-full bg-white shadow-[0_4px_16px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,1)] -z-10"
-                    />
-                  )}
-                  {item.icon}
-                  {active && <span>{item.label}</span>}
-                </button>
-              )
-            })}
-          </nav>
+            size="lg"
+            value={selectedCatalog ? null : page}
+            onValueChange={navigateTo}
+            options={navLinks.map((item) => ({
+              value: item.id,
+              label: page === item.id && !selectedCatalog ? item.label : '',
+              icon: item.icon,
+              'aria-label': item.label,
+            }))}
+            className="border border-white/16 shadow-[0_14px_40px_rgba(0,0,0,0.55)] max-w-full overflow-x-auto"
+          />
           {/* beUI magnetic button: pulls toward the cursor on desktop
               (off on touch / reduced motion), spring press on tap. */}
           <MagneticButton
@@ -4852,9 +4843,9 @@ export default function App() {
             title={lastWatched ? `Resume ${lastWatched.title}` : 'Nothing watched yet'}
             aria-label="Resume last watched"
             magneticClassName="shrink-0"
-            className="w-12 h-12 sm:w-14 sm:h-14 bg-[#FF3B30] hover:bg-[#ff5147] disabled:opacity-40 text-white shadow-[0_10px_28px_rgba(255,59,48,0.45)]"
+            className="w-12 h-12 sm:w-14 sm:h-14 bg-[#FF3B30] hover:bg-[#ff5147] disabled:opacity-40 text-white shadow-[0_10px_28px_rgba(255,59,48,0.45)] px-0"
           >
-            <Play className="w-5 h-5 fill-current ml-0.5" />
+            <Play className="w-6 h-6 fill-current -ml-0.5" />
           </MagneticButton>
         </div>
       </header>
@@ -4880,7 +4871,7 @@ export default function App() {
                 <ProminentBackButton onBack={closeDetail} />
               </div>
 
-              <LiquidGlass radius={34} bezelWidth={22} className="p-5 sm:p-8" refract={false}>
+              <GlassCard className="p-5 sm:p-8 rounded-[34px]">
                 {/* items-stretch (not items-center) on mobile: with a
                     column flex, items-center sizes the text column to
                     its max-content — the unwrapped single-line width of
@@ -5192,11 +5183,12 @@ export default function App() {
                       {/* beUI magnetic button: the main Play action. Spring
                           press (0.97) on tap; magnetic pull on desktop
                           hover only — on touch it is a plain button. */}
-                      <MagneticButton
+                      <GlassButton
+                        material="tinted"
                         autoFocus={!isAndroid}
                         onClick={() => handlePlay()}
                         disabled={launchingPlayer || detailsLoading || !details}
-                        className="h-9 px-5 text-xs shadow-lg disabled:opacity-60"
+                        className="bg-white text-[#08090A] hover:bg-zinc-200 shadow-lg"
                       >
                         {launchingPlayer || streamsLoading || detailsLoading ? (
                           <PillLoader />
@@ -5214,32 +5206,22 @@ export default function App() {
                                 : selectedRelease && isTorrentRelease(selectedRelease)
                                   ? 'Play in torrent app'
                                   : `Play in ${formatPlayerName(player)}`}
-                      </MagneticButton>
+                      </GlassButton>
 
                       {activeSeasons.length > 0 && (
-                        <motion.button
-                          whileHover={{ scale: 1.02 }}
-                          whileTap={{ scale: 0.97 }}
-                          transition={SPRING_SNAPPY}
+                        <GlassButton
                           onClick={handlePlayNextEpisode}
                           disabled={launchingPlayer}
-                          className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100 inline-flex items-center gap-1.5"
                         >
                           <span>Next Ep →</span>
-                        </motion.button>
+                        </GlassButton>
                       )}
 
                       {/* Labelled "Sources" first: a bare quality ("1080p")
                           reads as a badge, not a provider switcher — the
                           user never found it. The picker rows above carry
                           the same choices; this opens the full drawer. */}
-                      <motion.button
-                        whileHover={{ scale: 1.02 }}
-                        whileTap={{ scale: 0.97 }}
-                        transition={SPRING_SNAPPY}
-                        onClick={() => setDrawerOpen(true)}
-                        className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100 inline-flex items-center gap-2"
-                      >
+                      <GlassButton onClick={() => setDrawerOpen(true)}>
                         <List className="w-3.5 h-3.5" />
                         <span>
                           Sources
@@ -5248,7 +5230,7 @@ export default function App() {
                           {selectedRelease && isTorrentRelease(selectedRelease) ? ' (Torrent)' : ''}
                           {selectedSubtitle ? ` · ${selectedSubtitle.name}` : ''}
                         </span>
-                      </motion.button>
+                      </GlassButton>
 
                       {/* Provenance chip: persistent, not a toast — shows
                           where the streams actually came from after a
@@ -5269,48 +5251,37 @@ export default function App() {
                         </motion.button>
                       )}
 
-                      <motion.button
-                        whileHover={{ scale: 1.02 }}
-                        whileTap={{ scale: 0.97 }}
-                        transition={SPRING_SNAPPY}
-                        onClick={openDownloadSheet}
-                        className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-200 inline-flex items-center gap-1.5"
-                      >
+                      <GlassButton onClick={openDownloadSheet}>
                         <Download className="w-3.5 h-3.5" />
                         Download
-                      </motion.button>
+                      </GlassButton>
 
-                      <motion.button
-                        whileHover={{ scale: 1.05 }}
-                        whileTap={{ scale: 0.94 }}
-                        transition={SPRING_SNAPPY}
+                      <GlassButton
+                        material="tinted"
+                        aria-label={isFavorited ? 'Remove from favourites' : 'Add to favourites'}
                         onClick={handleToggleFavorite}
-                        className={`h-9 w-9 rounded-full flex items-center justify-center transition-colors ${
+                        className={
                           isFavorited
-                            ? 'bg-white/16 border border-white/[0.28] text-white'
-                            : 'liquid-glass-pill text-[#8A8F98] hover:text-white'
-                        }`}
+                            ? 'w-10 !px-0 bg-white/16 border border-white/[0.28] text-white'
+                            : 'w-10 !px-0 bg-neutral-900 text-[#8A8F98] hover:text-white'
+                        }
                       >
                         <Heart className={`w-3.5 h-3.5 ${isFavorited ? 'fill-current' : ''}`} />
-                      </motion.button>
+                      </GlassButton>
 
                       {/* More actions: the kit's menu grows out of the
                           button. Open in MPV is a one-off — the saved
                           default player is untouched. (Copy title is
                           not here: the app has no clipboard use yet.) */}
-                      <GlassDropdownMenu>
-                        <GlassDropdownMenuTrigger asChild>
-                          <motion.button
-                            whileHover={{ scale: 1.05 }}
-                            whileTap={{ scale: 0.94 }}
-                            transition={SPRING_SNAPPY}
-                            aria-label="More options"
-                            className="h-9 w-9 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-white flex items-center justify-center transition-colors"
-                          >
-                            <MoreHorizontal className="w-4 h-4" />
-                          </motion.button>
-                        </GlassDropdownMenuTrigger>
-                        <GlassDropdownMenuContent align="end">
+                      <GlassDropdownMenu over="center">
+                        <GlassButtonGroup className="bg-neutral-900 text-white">
+                          <GlassDropdownMenuTrigger asChild>
+                            <GlassButtonGroupItem aria-label="More options" className="px-0">
+                              <MoreHorizontal className="w-4 h-4" />
+                            </GlassButtonGroupItem>
+                          </GlassDropdownMenuTrigger>
+                        </GlassButtonGroup>
+                        <GlassDropdownMenuContent>
                           {!isAndroid && (
                             <GlassDropdownMenuItem
                               onSelect={() =>
@@ -5387,12 +5358,14 @@ export default function App() {
                             ? ` · ${torrentStatus.peers_connected} peers`
                             : ''}
                         </p>
-                        <button
+                        <GlassButton
+                          size="sm"
+                          material="tinted"
                           onClick={() => void stopTorrentIfActive()}
-                          className="h-8 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium transition-colors"
+                          className="bg-white text-[#08090A] hover:bg-zinc-200"
                         >
                           Stop torrent
-                        </button>
+                        </GlassButton>
                       </div>
                     )}
 
@@ -5434,12 +5407,14 @@ export default function App() {
                         <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
                           The player didn’t start — check your connection, then try again.
                         </p>
-                        <button
+                        <GlassButton
+                          size="sm"
+                          material="tinted"
                           onClick={() => void handlePlay()}
-                          className="h-8 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium transition-colors"
+                          className="bg-white text-[#08090A] hover:bg-zinc-200"
                         >
                           Retry
-                        </button>
+                        </GlassButton>
                         <button
                           onClick={() => setDesktopStartFailed(false)}
                           className="h-8 px-4 rounded-full bg-white/[0.07] hover:bg-white/13 text-xs text-white transition-colors"
@@ -5477,12 +5452,14 @@ export default function App() {
                             >
                               -10s
                             </button>
-                            <button
+                            <GlassButton
+                              size="sm"
+                              material="tinted"
                               onClick={() => void desktopPlayerControl('toggle-pause').catch(() => {})}
-                              className="h-8 px-3 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium transition-colors"
+                              className="bg-white text-[#08090A] hover:bg-zinc-200"
                             >
                               {desktopTracks.paused ? 'Play' : 'Pause'}
-                            </button>
+                            </GlassButton>
                             <button
                               onClick={() => void desktopPlayerControl('seek', 10).catch(() => {})}
                               className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/13 text-xs text-white transition-colors"
@@ -5612,7 +5589,9 @@ export default function App() {
                           on {providerLabel(pendingCandidate.provider)} — is this the same{' '}
                           {details?.media_type === 'series' ? 'show' : 'movie'}?
                         </p>
-                        <button
+                        <GlassButton
+                          size="sm"
+                          material="tinted"
                           onClick={() => {
                             const c = pendingCandidate
                             if (!details) return
@@ -5624,21 +5603,21 @@ export default function App() {
                               autoSwitch: false,
                             })
                           }}
-                          className="h-8 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium transition-colors"
+                          className="bg-white text-[#08090A] hover:bg-zinc-200"
                         >
                           Yes, play
-                        </button>
-                        <button
+                        </GlassButton>
+                        <GlassButton
+                          size="sm"
                           onClick={() => {
                             rejectedCandidatesRef.current.add(
                               `${pendingCandidate.provider}:${pendingCandidate.details.id.value}`,
                             )
                             advanceAfterRejection(alternatives)
                           }}
-                          className="h-8 px-4 rounded-full liquid-glass-pill text-xs text-zinc-200 transition-colors"
                         >
                           No, keep looking
-                        </button>
+                        </GlassButton>
                       </div>
                     )}
 
@@ -5650,12 +5629,13 @@ export default function App() {
                       !noProvider &&
                       (previewOnly || releases.length === 0) && (
                         <div className="mt-4">
-                          <button
+                          <GlassButton
+                            material="tinted"
                             onClick={() => void handleTryAnotherProvider()}
-                            className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium transition-colors"
+                            className="bg-white text-[#08090A] hover:bg-zinc-200"
                           >
                             Try another provider
-                          </button>
+                          </GlassButton>
                           <p className="text-[11px] text-[#8A8F98] mt-2">
                             Look for a full-length copy on Dramachi or 4KHDHub.
                           </p>
@@ -5693,15 +5673,14 @@ export default function App() {
                           </p>
                         )}
                         {selectedRelease && !isPreviewRelease(selectedRelease) && (
-                          <button
-                            onClick={openDownloadSheet}
-                            className="h-8 px-4 rounded-full liquid-glass-pill text-xs text-zinc-200 transition-colors"
-                          >
+                          <GlassButton size="sm" onClick={openDownloadSheet}>
                             Download full {selectedRelease.quality ?? 'copy'}
-                          </button>
+                          </GlassButton>
                         )}
                         <div>
-                          <button
+                          <GlassButton
+                            size="sm"
+                            material="tinted"
                             onClick={() => {
                               if (!details) return
                               // Explicit Retry = fresh source search.
@@ -5717,16 +5696,16 @@ export default function App() {
                                 mediaType: details.media_type,
                               })
                             }}
-                            className="h-8 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium transition-colors"
+                            className="bg-white text-[#08090A] hover:bg-zinc-200"
                           >
                             Retry
-                          </button>
+                          </GlassButton>
                         </div>
                       </div>
                     )}
                   </div>
                 </div>
-              </LiquidGlass>
+              </GlassCard>
             </motion.div>
           ) : page === 'home' ? (
             /* First Screen: Full Blank Canvas + Big Playora Logo + Centered Glass Search Bar
@@ -5951,11 +5930,9 @@ export default function App() {
                         { id: 'live', label: 'Live TV' },
                       ] as const
                     ).map((pill) => (
-                      <motion.button
+                      <GlassButton
                         key={pill.id}
-                        whileHover={{ scale: 1.04, y: -1 }}
-                        whileTap={{ scale: 0.96 }}
-                        transition={SPRING_SNAPPY}
+                        size="sm"
                         onClick={() => {
                           if (isAndroid && pill.id === 'live') {
                             setBrowseFilter('live')
@@ -5966,10 +5943,9 @@ export default function App() {
                             navigateTo(pill.id)
                           }
                         }}
-                        className="px-4 py-1.5 rounded-full liquid-glass-pill text-xs text-[#8A8F98] hover:text-white transition-colors"
                       >
                         {pill.label}
-                      </motion.button>
+                      </GlassButton>
                     ))}
                   </motion.div>
                 )}
@@ -6086,22 +6062,16 @@ export default function App() {
                   tap it (or swipe down) to expand the bar. Favorites left
                   Browse and will live in the Settings redesign instead. */}
               <div className="flex items-center justify-between gap-3">
-                <button
+                <GlassButton
                   onClick={() => setBrowseSearchOpen((v) => !v)}
                   aria-label="Search browse"
-                  className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors shrink-0 ${
-                    browseSearchOpen
-                      ? 'bg-white text-[#08090A]'
-                      : 'liquid-glass-pill text-[#8A8F98] hover:text-white'
-                  }`}
+                  material={browseSearchOpen ? 'tinted' : 'clear'}
+                  className={browseSearchOpen ? 'w-10 !px-0 bg-white text-[#08090A]' : 'w-10 !px-0'}
                 >
                   <Search className="w-4 h-4" />
-                </button>
+                </GlassButton>
 
-                <button
-                  onClick={() => setBrowseFilterOpen((v) => !v)}
-                  className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-white inline-flex items-center gap-1.5"
-                >
+                <GlassButton onClick={() => setBrowseFilterOpen((v) => !v)}>
                   <span>
                     {browseFilter === 'movie'
                       ? 'Movies'
@@ -6116,7 +6086,7 @@ export default function App() {
                   <ChevronDown
                     className={`w-3.5 h-3.5 transition-transform ${browseFilterOpen ? 'rotate-180' : ''}`}
                   />
-                </button>
+                </GlassButton>
               </div>
 
               <AnimatePresence>
@@ -6178,45 +6148,26 @@ export default function App() {
                     transition={{ duration: 0.16, ease: 'easeOut' }}
                     className="flex flex-wrap gap-2"
                   >
-                    {(
-                      [
-                        { id: 'all', label: 'All' },
-                        { id: 'movie', label: 'Movies' },
-                        { id: 'series', label: 'Series' },
-                        { id: 'anime', label: 'Anime' },
-                        { id: 'live', label: 'Live TV' },
-                      ] as const
-                    ).map((tab) => {
-                      const active = browseFilter === tab.id
-                      return (
-                        <button
-                          key={tab.id}
-                          onClick={() => {
-                            const sections: BrowseFilter[] = [
-                              'all',
-                              'movie',
-                              'series',
-                              'anime',
-                              'live',
-                            ]
-                            setBrowseSwipeDir(
-                              sections.indexOf(tab.id) >= sections.indexOf(browseFilter)
-                                ? 1
-                                : -1,
-                            )
-                            setBrowseFilter(tab.id)
-                            setBrowseFilterOpen(false)
-                          }}
-                          className={`relative px-4 py-1.5 rounded-full text-xs transition-colors z-10 ${
-                            active
-                              ? 'bg-white text-[#08090A] font-medium'
-                              : 'liquid-glass-pill text-[#8A8F98] hover:text-white'
-                          }`}
-                        >
-                          {tab.label}
-                        </button>
-                      )
-                    })}
+                    <GlassTabs<BrowseFilter>
+                      size="sm"
+                      aria-label="Browse filter"
+                      options={[
+                        { value: 'all', label: 'All' },
+                        { value: 'movie', label: 'Movies' },
+                        { value: 'series', label: 'Series' },
+                        { value: 'anime', label: 'Anime' },
+                        { value: 'live', label: 'Live TV' },
+                      ]}
+                      value={browseFilter}
+                      onValueChange={(v) => {
+                        const sections: BrowseFilter[] = ['all', 'movie', 'series', 'anime', 'live']
+                        setBrowseSwipeDir(
+                          sections.indexOf(v) >= sections.indexOf(browseFilter) ? 1 : -1,
+                        )
+                        setBrowseFilter(v)
+                        setBrowseFilterOpen(false)
+                      }}
+                    />
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -6240,8 +6191,9 @@ export default function App() {
                       exit={{ opacity: 0, y: 14, scale: 0.96 }}
                       transition={SPRING_SOFT}
                       onClick={(e) => e.stopPropagation()}
-                      className="liquid-glass-pill w-full max-w-[320px] rounded-[28px] px-6 pt-7 pb-5 flex flex-col items-center text-center shadow-2xl"
+                      className="w-full max-w-[320px]"
                     >
+                      <GlassCard className="rounded-[28px] px-6 pt-7 pb-5 flex flex-col items-center text-center shadow-2xl">
                       <div className="flex items-center gap-4 text-white" aria-hidden>
                         <motion.span
                           animate={{ x: [0, -10, 0], opacity: [0.45, 1, 0.45] }}
@@ -6271,8 +6223,9 @@ export default function App() {
                       <p className="mt-1.5 text-sm text-white/70">
                         Swipe left or right · Movies · Series · Anime
                       </p>
-                      <button
-                        type="button"
+                      <GlassButton
+                        size="lg"
+                        material="tinted"
                         onClick={() => {
                           // Demo it: dismiss and actually swipe the
                           // section over to Anime so the user sees
@@ -6295,10 +6248,11 @@ export default function App() {
                           setBrowseFilter('anime')
                           setBrowseFilterOpen(false)
                         }}
-                        className="mt-6 w-full min-h-[48px] rounded-full bg-white text-black text-sm font-semibold active:scale-[0.98] transition-transform"
+                        className="mt-6 w-full bg-white text-black font-semibold"
                       >
                         Okay
-                      </button>
+                      </GlassButton>
+                      </GlassCard>
                     </motion.div>
                   </motion.div>
                 )}
@@ -6314,19 +6268,21 @@ export default function App() {
                 <div className="space-y-4">
                   <form onSubmit={handleAddM3u} className="flex gap-2">
                     <div className="flex-1">
-                      <LiquidGlass radius={22} bezelWidth={14} refract={false}>
+                      <GlassCard className="rounded-[22px]">
                         <input
                           value={m3uInput}
                           onChange={(e) => setM3uInput(e.target.value)}
                           placeholder="Paste M3U / M3U8 playlist URL..."
                           className="w-full h-11 px-4 bg-transparent text-xs text-white placeholder:text-[#8A8F98] focus:outline-hidden"
                         />
-                      </LiquidGlass>
+                      </GlassCard>
                     </div>
-                    <button
+                    <GlassButton
+                      size="lg"
+                      material="tinted"
                       type="submit"
                       disabled={addingM3u}
-                      className="h-11 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors shrink-0"
+                      className="bg-white text-[#08090A] hover:bg-zinc-200 shrink-0"
                     >
                       {addingM3u ? (
                         <PillLoader />
@@ -6334,7 +6290,7 @@ export default function App() {
                         <Plus className="w-3.5 h-3.5" />
                       )}
                       Add M3U
-                    </button>
+                    </GlassButton>
                   </form>
 
                     <div className="divide-y divide-white/6 max-h-[60vh] overflow-y-auto [touch-action:pan-y]">
@@ -6355,10 +6311,9 @@ export default function App() {
                               {ch.group || 'General'}
                             </p>
                           </div>
-                          <motion.button
-                            whileHover={{ scale: 1.04 }}
-                            whileTap={{ scale: 0.96 }}
-                            transition={SPRING_SNAPPY}
+                          <GlassButton
+                            size="sm"
+                            material="tinted"
                             onClick={() => {
                               if (!inTauri) return
                               playMedia({
@@ -6378,11 +6333,11 @@ export default function App() {
                                 .then(showToast)
                                 .catch((e) => showToast(String(e)))
                             }}
-                            className="h-8 px-3.5 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 shrink-0"
+                            className="bg-white text-[#08090A] hover:bg-zinc-200 shrink-0"
                           >
                             <Play className="w-3 h-3 fill-current" />
                             Watch
-                          </motion.button>
+                          </GlassButton>
                         </div>
                       ))}
                       {liveChannels.length === 0 && (
@@ -6421,7 +6376,7 @@ export default function App() {
                 </div>
               </div>
               ) : filteredBrowseItems.length === 0 ? (
-              <LiquidGlass radius={26} bezelWidth={18} refract>
+              <GlassCard>
                 <p className="text-xs text-[#8A8F98] text-center py-10 px-4">
                   {browseQuery.trim()
                     ? `No results for “${browseQuery.trim()}”.`
@@ -6431,7 +6386,7 @@ export default function App() {
                         ? (animeNotice ?? 'No anime found right now.')
                         : (browseNotice ?? 'No catalog items available.')}
                 </p>
-              </LiquidGlass>
+              </GlassCard>
               ) : (
               <>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
@@ -6479,17 +6434,18 @@ export default function App() {
                       className="absolute bottom-2.5 right-2.5 z-10"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <GlassDropdownMenu>
-                        <GlassDropdownMenuTrigger asChild>
-                          <button
-                            type="button"
-                            aria-label={`More options for ${item.title}`}
-                            className="w-8 h-8 rounded-full bg-black/60 border border-white/15 text-white flex items-center justify-center backdrop-blur-sm"
-                          >
-                            <MoreHorizontal className="w-4 h-4" />
-                          </button>
-                        </GlassDropdownMenuTrigger>
-                        <GlassDropdownMenuContent align="end">
+                      <GlassDropdownMenu over="center">
+                        <GlassButtonGroup size="sm" className="bg-neutral-900 text-white">
+                          <GlassDropdownMenuTrigger asChild>
+                            <GlassButtonGroupItem
+                              aria-label={`More options for ${item.title}`}
+                              className="px-0"
+                            >
+                              <MoreHorizontal className="w-4 h-4" />
+                            </GlassButtonGroupItem>
+                          </GlassDropdownMenuTrigger>
+                        </GlassButtonGroup>
+                        <GlassDropdownMenuContent>
                           <GlassDropdownMenuItem
                             onSelect={() => void openDetail(item, undefined, undefined, 'play')}
                           >
@@ -6525,16 +6481,16 @@ export default function App() {
                   browseFilter === 'anime') &&
                 (browseFilter === 'anime' ? animeHasMore : browseHasMore) && (
                   <div className="flex justify-center pt-2">
-                    <button
+                    <GlassButton
+                      size="sm"
                       onClick={loadMoreBrowse}
                       disabled={browseLoadingMore}
-                      className="px-5 py-2 rounded-full liquid-glass-pill text-xs text-white hover:text-white/90 transition-colors inline-flex items-center gap-2 disabled:opacity-50"
                     >
                       {browseLoadingMore && (
                         <PillLoader />
                       )}
                       {browseLoadingMore ? 'Loading…' : 'Load more'}
-                    </button>
+                    </GlassButton>
                   </div>
                 )}
               </>
@@ -6597,11 +6553,11 @@ export default function App() {
               {historyLoading && historyItems.length === 0 ? (
                 <PillLoader label="Loading…" />
               ) : historyItems.length === 0 ? (
-                <LiquidGlass radius={26} bezelWidth={18} refract>
+                <GlassCard>
                   <p className="text-xs text-[#8A8F98] text-center py-10 px-4">
                     No watch history recorded yet.
                   </p>
-                </LiquidGlass>
+                </GlassCard>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
                   {historyItems.map((item, idx) => {
@@ -6634,19 +6590,21 @@ export default function App() {
 
               <form onSubmit={handleAddM3u} className="flex gap-2">
                 <div className="flex-1">
-                  <LiquidGlass radius={22} bezelWidth={14} refract={false}>
+                  <GlassCard className="rounded-[22px]">
                     <input
                       value={m3uInput}
                       onChange={(e) => setM3uInput(e.target.value)}
                       placeholder="Paste M3U / M3U8 playlist URL..."
                       className="w-full h-11 px-4 bg-transparent text-xs text-white placeholder:text-[#8A8F98] focus:outline-hidden"
                     />
-                  </LiquidGlass>
+                  </GlassCard>
                 </div>
-                <button
+                <GlassButton
+                  size="lg"
+                  material="tinted"
                   type="submit"
                   disabled={addingM3u}
-                  className="h-11 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors shrink-0"
+                  className="bg-white text-[#08090A] hover:bg-zinc-200 shrink-0"
                 >
                   {addingM3u ? (
                     <PillLoader />
@@ -6654,7 +6612,7 @@ export default function App() {
                     <Plus className="w-3.5 h-3.5" />
                   )}
                   Add M3U
-                </button>
+                </GlassButton>
               </form>
 
                 <div className="divide-y divide-white/6 max-h-[60vh] overflow-y-auto">
@@ -6675,10 +6633,9 @@ export default function App() {
                           {ch.group || 'General'}
                         </p>
                       </div>
-                      <motion.button
-                        whileHover={{ scale: 1.04 }}
-                        whileTap={{ scale: 0.96 }}
-                        transition={SPRING_SNAPPY}
+                      <GlassButton
+                        size="sm"
+                        material="tinted"
                         onClick={() => {
                           if (!inTauri) return
                           playMedia({
@@ -6698,10 +6655,10 @@ export default function App() {
                             .then(showToast)
                             .catch((e) => showToast(String(e)))
                         }}
-                        className="h-8 px-3.5 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 shrink-0"
+                        className="bg-white text-[#08090A] hover:bg-zinc-200 shrink-0"
                       >
                         <Play className="w-3 h-3 fill-current" /> Watch
-                      </motion.button>
+                      </GlassButton>
                     </div>
                   ))}
                   {liveChannels.length === 0 && (
@@ -6797,56 +6754,60 @@ export default function App() {
                             </div>
 
                             <div className="flex items-center gap-1.5 shrink-0">
-                              {isDownloading && (
-                                <button
-                                  title="Pause"
-                                  onClick={() =>
-                                    pauseDownload(dl.id)
-                                      .then(() => getDownloads().then(setDownloads))
-                                      .catch((e) => showToast(String(e)))
-                                  }
-                                  className="w-8 h-8 rounded-full liquid-glass-pill text-zinc-200 hover:text-white flex items-center justify-center"
-                                >
-                                  <Pause className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-
-                              {isPausedOrFailed && (
-                                <button
-                                  title="Resume / Retry"
-                                  onClick={() =>
-                                    retryDownload(dl.id)
-                                      .then(() => getDownloads().then(setDownloads))
-                                      .catch((e) => showToast(String(e)))
-                                  }
-                                  className="w-8 h-8 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 flex items-center justify-center"
-                                >
-                                  <RotateCw className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-
-                              <button
-                                title="Delete"
-                                aria-label={`Delete ${dl.title}`}
-                                onClick={() =>
-                                  setConfirmAction({
-                                    title: 'Delete this download?',
-                                    body: `“${clean.title}${clean.year ? ` (${clean.year})` : ''}” and its file will be deleted from this device.`,
-                                    confirmLabel: 'Delete',
-                                    destructive: true,
-                                    onConfirm: () =>
-                                      deleteDownload(dl.id, true)
-                                        .then(() => {
-                                          getDownloads().then(setDownloads)
-                                          getDownloadedLibrary().then(setLocalLibrary)
-                                        })
-                                        .catch((e) => showToast(String(e))),
-                                  })
-                                }
-                                className="w-8 h-8 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center"
+                              <GlassButtonGroup
+                                size="sm"
+                                aria-label="Download actions"
+                                className="bg-neutral-900 text-white"
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                                {isDownloading && (
+                                  <GlassButtonGroupItem
+                                    title="Pause"
+                                    aria-label="Pause"
+                                    onClick={() =>
+                                      pauseDownload(dl.id)
+                                        .then(() => getDownloads().then(setDownloads))
+                                        .catch((e) => showToast(String(e)))
+                                    }
+                                  >
+                                    <Pause className="w-3.5 h-3.5" />
+                                  </GlassButtonGroupItem>
+                                )}
+                                {isPausedOrFailed && (
+                                  <GlassButtonGroupItem
+                                    title="Resume / Retry"
+                                    aria-label="Resume / Retry"
+                                    onClick={() =>
+                                      retryDownload(dl.id)
+                                        .then(() => getDownloads().then(setDownloads))
+                                        .catch((e) => showToast(String(e)))
+                                    }
+                                  >
+                                    <RotateCw className="w-3.5 h-3.5" />
+                                  </GlassButtonGroupItem>
+                                )}
+                                <GlassButtonGroupItem
+                                  title="Delete"
+                                  aria-label={`Delete ${dl.title}`}
+                                  onClick={() =>
+                                    setConfirmAction({
+                                      title: 'Delete this download?',
+                                      body: `“${clean.title}${clean.year ? ` (${clean.year})` : ''}” and its file will be deleted from this device.`,
+                                      confirmLabel: 'Delete',
+                                      destructive: true,
+                                      onConfirm: () =>
+                                        deleteDownload(dl.id, true)
+                                          .then(() => {
+                                            getDownloads().then(setDownloads)
+                                            getDownloadedLibrary().then(setLocalLibrary)
+                                          })
+                                          .catch((e) => showToast(String(e))),
+                                    })
+                                  }
+                                  className="text-[#8A8F98] hover:text-rose-400"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </GlassButtonGroupItem>
+                              </GlassButtonGroup>
                             </div>
                             </div>
                             {/* Phone progress block (sm+ uses the column
@@ -6889,29 +6850,17 @@ export default function App() {
                     </h2>
                   </div>
 
-                  <div className="liquid-glass-pill rounded-full p-1 flex items-center gap-1">
-                    {(['all', 'Movie', 'Series'] as const).map((f) => {
-                      const active = libFilter === f
-                      return (
-                        <button
-                          key={f}
-                          onClick={() => setLibFilter(f)}
-                          className={`relative px-3.5 py-1 rounded-full text-xs transition-colors z-10 ${
-                            active ? 'text-white' : 'text-[#8A8F98] hover:text-white'
-                          }`}
-                        >
-                          {active && (
-                            <motion.span
-                              layoutId="lib-filter-pill"
-                              transition={SPRING_SNAPPY}
-                              className="absolute inset-0 rounded-full liquid-active-indicator -z-10"
-                            />
-                          )}
-                          {f === 'all' ? 'All' : f === 'Movie' ? 'Movies' : 'Series'}
-                        </button>
-                      )
-                    })}
-                  </div>
+                  <GlassTabs
+                    size="sm"
+                    aria-label="Library filter"
+                    options={[
+                      { value: 'all', label: 'All' },
+                      { value: 'Movie', label: 'Movies' },
+                      { value: 'Series', label: 'Series' },
+                    ]}
+                    value={libFilter}
+                    onValueChange={setLibFilter}
+                  />
                 </div>
 
                 {localLibrary.filter((f) => libFilter === 'all' || f.category === libFilter)
@@ -6950,7 +6899,9 @@ export default function App() {
                           </div>
 
                           <div className="flex items-center justify-between pt-2 border-t border-white/6">
-                            <button
+                            <GlassButton
+                              size="sm"
+                              material="tinted"
                               onClick={() =>
                                 playMedia({
                                   player,
@@ -6969,22 +6920,27 @@ export default function App() {
                                   .then(showToast)
                                   .catch((e) => showToast(String(e)))
                               }
-                              className="h-8 px-3.5 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+                              className="bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium"
                             >
                               <Play className="w-3 h-3 fill-current" /> Play
-                            </button>
+                            </GlassButton>
 
                             <div className="flex items-center gap-1.5">
-                              <button
+                              <GlassButton
+                                size="sm"
+                                material="tinted"
                                 title="Open folder"
+                                aria-label="Open folder"
                                 onClick={() =>
                                   openInFolder(file.path).catch((e) => showToast(String(e)))
                                 }
-                                className="w-8 h-8 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-white flex items-center justify-center"
+                                className="w-8 !px-0 bg-neutral-900 text-[#8A8F98] hover:text-white"
                               >
                                 <FolderOpen className="w-3.5 h-3.5" />
-                              </button>
-                              <button
+                              </GlassButton>
+                              <GlassButton
+                                size="sm"
+                                material="tinted"
                                 title="Delete file"
                                 aria-label={`Delete ${file.title}`}
                                 onClick={() =>
@@ -7002,10 +6958,10 @@ export default function App() {
                                         .catch((e) => showToast(String(e))),
                                   })
                                 }
-                                className="w-8 h-8 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center"
+                                className="w-8 !px-0 bg-neutral-900 text-[#8A8F98] hover:text-rose-400"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                              </GlassButton>
                             </div>
                           </div>
                         </div>
@@ -7519,18 +7475,12 @@ export default function App() {
                               hint="GitHub needs a token to download preview builds, even though the repo is public"
                             />
                             <div className="flex gap-2 px-1 pt-2">
-                              <button
-                                onClick={() => setShowTokenInput(true)}
-                                className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100"
-                              >
+                              <GlassButton onClick={() => setShowTokenInput(true)}>
                                 Replace token
-                              </button>
-                              <button
-                                onClick={() => void handleRemovePreviewToken()}
-                                className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100"
-                              >
+                              </GlassButton>
+                              <GlassButton onClick={() => void handleRemovePreviewToken()}>
                                 Remove token
-                              </button>
+                              </GlassButton>
                             </div>
                           </>
                         ) : (
@@ -7547,27 +7497,27 @@ export default function App() {
                               />
                             </div>
                             <div className="flex gap-2 px-1 pt-2">
-                              <button
+                              <GlassButton
+                                material="tinted"
                                 onClick={() => void handleSavePreviewToken()}
                                 disabled={previewTokenSaving || !previewTokenInput.trim()}
-                                className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium disabled:opacity-60"
+                                className="bg-white text-[#08090A] hover:bg-zinc-200"
                               >
                                 {previewTokenSaving ? (
                                   <PillLoader />
                                 ) : (
                                   'Save token'
                                 )}
-                              </button>
+                              </GlassButton>
                               {previewToken && (
-                                <button
+                                <GlassButton
                                   onClick={() => {
                                     setShowTokenInput(false)
                                     setPreviewTokenInput('')
                                   }}
-                                  className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100"
                                 >
                                   Cancel
-                                </button>
+                                </GlassButton>
                               )}
                             </div>
                             <SettingsNote>
@@ -7641,10 +7591,11 @@ export default function App() {
                             )}
                             <div className="flex flex-wrap gap-2">
                               {!downloadedPreviewPath ? (
-                                <button
+                                <GlassButton
+                                  material="tinted"
                                   onClick={() => void handleDownloadPreview()}
                                   disabled={previewDownloading || !previewInfo.artifact_id}
-                                  className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
+                                  className="bg-white text-[#08090A] hover:bg-zinc-200"
                                 >
                                   {previewDownloading ? (
                                     <PillLoader />
@@ -7652,12 +7603,13 @@ export default function App() {
                                     <Download className="w-3.5 h-3.5" />
                                   )}
                                   Download preview
-                                </button>
+                                </GlassButton>
                               ) : (
-                                <button
+                                <GlassButton
+                                  material="tinted"
                                   onClick={() => void handleInstallPreview()}
                                   disabled={previewInstalling}
-                                  className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
+                                  className="bg-white text-[#08090A] hover:bg-zinc-200"
                                 >
                                   {previewInstalling ? (
                                     <PillLoader />
@@ -7665,15 +7617,12 @@ export default function App() {
                                     <Download className="w-3.5 h-3.5" />
                                   )}
                                   Install preview
-                                </button>
+                                </GlassButton>
                               )}
                               {needsInstallPermission && (
-                                <button
-                                  onClick={() => void handleOpenInstallSettings()}
-                                  className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100 inline-flex items-center gap-1.5"
-                                >
+                                <GlassButton onClick={() => void handleOpenInstallSettings()}>
                                   Allow installs from Playora
-                                </button>
+                                </GlassButton>
                               )}
                             </div>
                             <p className="text-[10px] text-[#8A8F98] leading-relaxed">
@@ -7915,7 +7864,7 @@ export default function App() {
               // the cut are unreachable (the "stuck" quality list).
               className="fixed inset-x-3 bottom-20 top-auto h-[70vh] sm:inset-y-4 sm:right-4 sm:left-auto sm:w-80 sm:h-auto z-40"
             >
-              <LiquidGlass radius={30} bezelWidth={18} className="h-full p-5 flex flex-col" refract>
+              <GlassCard className="h-full p-5 flex flex-col rounded-[30px]">
                 <div className="flex flex-col h-full min-h-0">
                   <div className="flex items-center justify-between pb-3 border-b border-white/8">
                     <span className="text-xs font-medium text-white">Sources & Subtitles</span>
@@ -7997,7 +7946,7 @@ export default function App() {
                     </div>
                   </div>
                 </div>
-              </LiquidGlass>
+              </GlassCard>
             </motion.div>
           </>
         )}
@@ -8099,7 +8048,7 @@ export default function App() {
 
       {/* Kit toasts: one host, bottom end — the old spot (bottom
           right on desktop, bottom on mobile). showToast() feeds it. */}
-      <GlassToaster side="bottom" align="end" />
+      <GlassToaster side="bottom" align="end" offset={84} />
 
       {showUpdatePopup && updateInfo && (
         <UpdateNotificationPopup
@@ -8185,15 +8134,17 @@ export default function App() {
                   </p>
                   <p className="mt-1 text-xs text-[#8A8F98]">Try again later.</p>
                   {torrentWaitExpired && !torrentStartFailed && (
-                    <button
+                    <GlassButton
+                      size="lg"
+                      material="tinted"
                       onClick={() => {
                         setTorrentWaitExpired(false)
                         setTorrentCountdownRound((r) => r + 1)
                       }}
-                      className="mt-4 w-full h-11 rounded-full bg-white text-[#08090A] text-sm font-medium hover:bg-zinc-200 active:scale-[0.98] transition"
+                      className="mt-4 w-full bg-white text-[#08090A] hover:bg-zinc-200"
                     >
                       Wait longer
-                    </button>
+                    </GlassButton>
                   )}
                   <button
                     onClick={() => {
@@ -8233,12 +8184,14 @@ export default function App() {
                 <>
                   <p className="mt-1 text-xs text-[#8A8F98]">Starting video…</p>
                   <CountdownOdometer value={Math.max(0, 15 - torrentStartElapsed)} />
-                  <button
+                  <GlassButton
+                    size="lg"
+                    material="tinted"
                     onClick={() => setTorrentBackgroundBoth(true)}
-                    className="mt-4 w-full h-11 rounded-full bg-white text-[#08090A] text-sm font-medium hover:bg-zinc-200 active:scale-[0.98] transition"
+                    className="mt-4 w-full bg-white text-[#08090A] hover:bg-zinc-200"
                   >
                     Browse while waiting
-                  </button>
+                  </GlassButton>
                   <button
                     onClick={cancelTorrentStart}
                     className="mt-2 w-full h-9 rounded-full text-sm text-[#8A8F98] hover:text-white transition-colors"
@@ -8397,7 +8350,8 @@ export default function App() {
                 free with no ads — one tap installs it from Google Play.
               </p>
               <div className="flex flex-col gap-2 pt-1">
-                <button
+                <GlassButton
+                  material="tinted"
                   onClick={async () => {
                     setMagnetNoApp(false)
                     try {
@@ -8408,10 +8362,10 @@ export default function App() {
                       showToast(String(e))
                     }
                   }}
-                  className="h-10 rounded-full bg-white text-[#08090A] text-xs font-medium"
+                  className="bg-white text-[#08090A]"
                 >
                   Get LibreTorrent (free)
-                </button>
+                </GlassButton>
                 <button
                   onClick={() => setMagnetNoApp(false)}
                   className="h-9 rounded-full text-xs text-[#8A8F98] hover:text-white transition-colors"
@@ -8675,14 +8629,16 @@ export default function App() {
                 <p className="text-[11px] text-[#8A8F98] text-center mb-2.5">
                   Saves to {isAndroid ? 'Download/Playora' : downloadDir}
                 </p>
-                <MagneticButton
+                <GlassButton
+                  size="lg"
+                  material="tinted"
                   onClick={confirmDownloadPick}
                   disabled={!downloadPick}
-                  className="w-full h-12 text-sm font-semibold disabled:opacity-40"
+                  className="w-full bg-white text-[#08090A] hover:bg-zinc-200"
                 >
                   <Download className="w-4 h-4" />
                   Download
-                </MagneticButton>
+                </GlassButton>
                 <button
                   onClick={() => setDownloadSheetOpen(false)}
                   className="mt-1.5 w-full h-9 rounded-full text-xs text-[#8A8F98] hover:text-white transition-colors"
