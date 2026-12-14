@@ -1,0 +1,13 @@
+/* Sileo theme overrides — Playora's liquid glass, and nothing else.
+   Sileo's own CSS is injected by the package at import time; these
+   rules only re-theme it. The selectors are deliberately more
+   specific than Sileo's `:root` so they win regardless of the order
+   the injected style lands in. */
+
+/* Success is the default toast state (a plain `sileo.show({ title })`
+   is a success toast), and Sileo paints it green. Green is out
+   everywhere in Playora — the accent is white, so the title text
+   and the check badge go white with it. */
+[data-sileo-viewport] [data-sileo-toast] {
+  --sileo-state-success: #ffffff;
+}
