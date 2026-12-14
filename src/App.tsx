@@ -508,7 +508,7 @@ function DownloadTile({ coverUrl, title }: { coverUrl?: string | null; title: st
     )
   }
   return (
-    <div className="w-11 h-14 rounded-[12px] shrink-0 bg-white/[0.05] border border-white/[0.06] flex items-center justify-center">
+    <div className="w-11 h-14 rounded-[12px] shrink-0 bg-white/5 border border-white/6 flex items-center justify-center">
       <Film className="w-4 h-4 text-[#8A8F98]" />
     </div>
   )
@@ -591,7 +591,7 @@ function HistoryCard({
           else onOpen()
         }
       }}
-      className={`group row-card poster-specular-frame relative aspect-[2/3] rounded-[22px] overflow-hidden text-left shadow-2xl cursor-pointer select-none min-w-0 ${
+      className={`group row-card poster-specular-frame relative aspect-2/3 rounded-[22px] overflow-hidden text-left shadow-2xl cursor-pointer select-none min-w-0 ${
         selected ? 'ring-2 ring-white' : ''
       }`}
     >
@@ -603,7 +603,7 @@ function HistoryCard({
         showOverlayText={false}
       />
       <div className="absolute top-2.5 inset-x-2.5 flex items-start justify-between gap-2">
-        <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-black/70 text-zinc-200 border border-white/[0.1] truncate max-w-[60%]">
+        <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-black/70 text-zinc-200 border border-white/10 truncate max-w-[60%]">
           {item.stype === 2 && item.season > 0
             ? `S${String(item.season).padStart(2, '0')}E${String(item.episode).padStart(2, '0')}`
             : item.stype === 2
@@ -628,8 +628,8 @@ function HistoryCard({
       <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-[transform,opacity] duration-300 w-11 h-11 rounded-full bg-white text-[#08090A] flex items-center justify-center shadow-2xl pointer-events-none">
         <Play className="w-4 h-4 fill-current ml-0.5" />
       </div>
-      <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-3 pt-8 pb-3 min-w-0">
-        <p className="text-sm font-medium text-white leading-snug line-clamp-2 break-words">
+      <div className="absolute inset-x-0 bottom-0 bg-linear-to-t from-black/95 via-black/70 to-transparent px-3 pt-8 pb-3 min-w-0">
+        <p className="text-sm font-medium text-white leading-snug line-clamp-2 wrap-break-word">
           {item.title}
         </p>
         <p className="font-mono text-[10px] text-zinc-300 truncate mt-1">
@@ -870,8 +870,8 @@ function ReleaseOptions({
         onClick={() => onPick(rel)}
         className={`w-full text-left p-2.5 rounded-[14px] border transition-colors flex items-center justify-between ${
           active
-            ? 'bg-emerald-400/[0.12] border-emerald-400/50 text-white shadow-[0_0_0_1px_rgba(52,211,153,0.35),0_0_18px_rgba(52,211,153,0.15)]'
-            : 'bg-white/[0.02] border-white/[0.06] text-zinc-300 hover:bg-white/[0.06]'
+            ? 'bg-emerald-400/12 border-emerald-400/50 text-white shadow-[0_0_0_1px_rgba(52,211,153,0.35),0_0_18px_rgba(52,211,153,0.15)]'
+            : 'bg-white/2 border-white/6 text-zinc-300 hover:bg-white/6'
         }`}
       >
         <div className="min-w-0 pr-2">
@@ -917,7 +917,7 @@ function ReleaseOptions({
       {friendlyAll.length > FOLD_AT && (
         <button
           onClick={() => setShowAll((v) => !v)}
-          className="w-full text-left px-2.5 py-2 rounded-[14px] text-[11px] text-[#8A8F98] hover:text-white hover:bg-white/[0.04] transition-colors flex items-center justify-between"
+          className="w-full text-left px-2.5 py-2 rounded-[14px] text-[11px] text-[#8A8F98] hover:text-white hover:bg-white/4 transition-colors flex items-center justify-between"
         >
           <span>
             {showAll ? 'Show fewer' : `Show all ${friendlyAll.length} options`}
@@ -931,7 +931,7 @@ function ReleaseOptions({
       {bigFolded.length > 0 && (
         <button
           onClick={() => setShowBig((v) => !v)}
-          className="w-full text-left px-2.5 py-2 rounded-[14px] text-[11px] text-[#8A8F98] hover:text-white hover:bg-white/[0.04] transition-colors flex items-center justify-between"
+          className="w-full text-left px-2.5 py-2 rounded-[14px] text-[11px] text-[#8A8F98] hover:text-white hover:bg-white/4 transition-colors flex items-center justify-between"
         >
           <span>
             {showBig
@@ -1028,7 +1028,7 @@ function AllSourcesCompare({
       {best && bestGroup && (
         <button
           onClick={pickBest}
-          className="w-full text-left p-3 rounded-[16px] border border-emerald-400/25 bg-emerald-400/[0.07] hover:bg-emerald-400/[0.11] active:bg-emerald-400/[0.14] transition-colors flex items-center justify-between gap-3 min-w-0"
+          className="w-full text-left p-3 rounded-[16px] border border-emerald-400/25 bg-emerald-400/[0.07] hover:bg-emerald-400/11 active:bg-emerald-400/[0.14] transition-colors flex items-center justify-between gap-3 min-w-0"
         >
           <span className="min-w-0">
             <span className="flex items-center gap-2 min-w-0">
@@ -1068,8 +1068,8 @@ function AllSourcesCompare({
             key={g.key}
             className={`rounded-[16px] border overflow-hidden ${
               isCurrent
-                ? 'bg-emerald-400/[0.06] border-emerald-400/45 shadow-[0_0_0_1px_rgba(52,211,153,0.3),0_0_22px_rgba(52,211,153,0.12)]'
-                : 'bg-white/[0.02] border-white/[0.06]'
+                ? 'bg-emerald-400/6 border-emerald-400/45 shadow-[0_0_0_1px_rgba(52,211,153,0.3),0_0_22px_rgba(52,211,153,0.12)]'
+                : 'bg-white/2 border-white/6'
             }`}
           >
             {/* Folded header: name + badges, summary below, arrow right.
@@ -1078,7 +1078,7 @@ function AllSourcesCompare({
             <button
               onClick={() => setExpandedKey(expanded ? null : g.key)}
               aria-expanded={expanded}
-              className="w-full min-h-[52px] px-3 py-2.5 text-left flex items-center justify-between gap-3 hover:bg-white/[0.04] active:bg-white/[0.06] transition-colors min-w-0"
+              className="w-full min-h-[52px] px-3 py-2.5 text-left flex items-center justify-between gap-3 hover:bg-white/4 active:bg-white/6 transition-colors min-w-0"
             >
               <span className="min-w-0 flex-1">
                 <span className="flex items-center gap-2 min-w-0">
@@ -1123,7 +1123,7 @@ function AllSourcesCompare({
               />
             </button>
             {expanded && (
-              <div className="pl-5 pr-2.5 pb-2.5 border-t border-white/[0.05] pt-2.5">
+              <div className="pl-5 pr-2.5 pb-2.5 border-t border-white/5 pt-2.5">
                 {g.releases.length > 0 ? (
                   <ReleaseOptions
                     releases={g.releases}
@@ -1182,10 +1182,10 @@ function PickerRow({
   children: React.ReactNode
 }) {
   return (
-    <div className="border-b border-white/[0.06] last:border-b-0">
+    <div className="border-b border-white/6 last:border-b-0">
       <button
         onClick={onToggle}
-        className="w-full min-h-[48px] px-1 py-2.5 flex items-center justify-between gap-3 text-left rounded-xl hover:bg-white/[0.04] active:bg-white/[0.06] transition-colors"
+        className="w-full min-h-[48px] px-1 py-2.5 flex items-center justify-between gap-3 text-left rounded-xl hover:bg-white/4 active:bg-white/6 transition-colors"
       >
         <span className="text-xs font-medium text-[#8A8F98] shrink-0">{label}</span>
         <span className="flex items-center gap-1.5 min-w-0">
@@ -1311,7 +1311,7 @@ export default function App() {
           setSearchProviderMenu((v) => (v === which ? null : which))
         }
         aria-label="Search provider"
-        className="shrink-0 flex items-center gap-1 text-[11px] font-medium text-white/90 bg-white/[0.08] hover:bg-white/[0.13] border border-white/[0.08] rounded-full pl-2.5 pr-1.5 py-1 transition-colors"
+        className="shrink-0 flex items-center gap-1 text-[11px] font-medium text-white/90 bg-white/8 hover:bg-white/13 border border-white/8 rounded-full pl-2.5 pr-1.5 py-1 transition-colors"
       >
         {searchProviderLabel}
         <ChevronDown
@@ -1334,7 +1334,7 @@ export default function App() {
             className={`text-[11px] font-medium rounded-full px-3 py-1.5 border transition-colors ${
               searchProvider === opt.id
                 ? 'bg-white text-black border-white'
-                : 'bg-white/[0.06] text-white/85 border-white/[0.08] hover:bg-white/[0.12]'
+                : 'bg-white/6 text-white/85 border-white/8 hover:bg-white/12'
             }`}
           >
             {opt.label}
@@ -4676,7 +4676,7 @@ export default function App() {
   return (
     <div
       style={visualViewportHeight ? { height: `${visualViewportHeight}px` } : undefined}
-      className="h-[100dvh] w-full flex flex-col linear-canvas text-[#F7F8F8] overflow-hidden select-none relative"
+      className="h-dvh w-full flex flex-col linear-canvas text-[#F7F8F8] overflow-hidden select-none relative"
     >
       {/* Drifting Subtle Ambient Light Orbs — gradients only, NO filter
           blur: the radial gradients already fade to transparent, so the
@@ -4721,7 +4721,7 @@ export default function App() {
         <div className="pointer-events-auto flex items-center gap-2">
           <nav
             aria-label="Main navigation"
-            className="liquid-glass-pill bg-white/[0.08] border border-white/[0.16] shadow-[0_14px_40px_rgba(0,0,0,0.55)] rounded-full p-1.5 flex items-center gap-1 max-w-full overflow-x-auto"
+            className="liquid-glass-pill bg-white/8 border border-white/16 shadow-[0_14px_40px_rgba(0,0,0,0.55)] rounded-full p-1.5 flex items-center gap-1 max-w-full overflow-x-auto"
           >
             {navLinks.map((item) => {
               const active = page === item.id && !selectedCatalog
@@ -4798,7 +4798,7 @@ export default function App() {
                     initial={{ opacity: 0, scale: 0.94 }}
                     animate={{ opacity: 1, scale: 1 }}
                     transition={SPRING_SOFT}
-                    className="w-36 sm:w-44 aspect-[2/3] rounded-[20px] poster-specular-frame shrink-0 self-center md:self-auto overflow-hidden shadow-2xl"
+                    className="w-36 sm:w-44 aspect-2/3 rounded-[20px] poster-specular-frame shrink-0 self-center md:self-auto overflow-hidden shadow-2xl"
                   >
                     <PosterArt
                       title={details?.title ?? selectedCatalog.title}
@@ -4811,7 +4811,7 @@ export default function App() {
                   <div className="flex-1 min-w-0 w-full max-w-full">
                     <div className="flex items-center gap-2.5 mb-2.5">
                       {details?.imdb_rating && (
-                        <span className="font-mono text-[11px] px-2.5 py-0.5 rounded-full bg-white/[0.08] text-zinc-200 border border-white/[0.1]">
+                        <span className="font-mono text-[11px] px-2.5 py-0.5 rounded-full bg-white/8 text-zinc-200 border border-white/10">
                           ★ {details.imdb_rating}
                         </span>
                       )}
@@ -4819,12 +4819,12 @@ export default function App() {
                         {details?.year ?? selectedCatalog.year ?? ''}
                         {details?.duration ? ` · ${details.duration}` : ''}
                       </span>
-                      <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-white/[0.06] text-[#8A8F98]">
+                      <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-white/6 text-[#8A8F98]">
                         {selectedCatalog.id.provider}
                       </span>
                     </div>
 
-                    <h1 className="text-3xl font-semibold tracking-tight text-white break-words">
+                    <h1 className="text-3xl font-semibold tracking-tight text-white wrap-break-word">
                       {details?.title ?? selectedCatalog.title}
                     </h1>
                     {details?.tagline && (
@@ -4836,7 +4836,7 @@ export default function App() {
                         {details.genres.slice(0, 5).map((g) => (
                           <span
                             key={g}
-                            className="text-[11px] px-2.5 py-0.5 rounded-full bg-white/[0.05] border border-white/[0.08] text-zinc-300"
+                            className="text-[11px] px-2.5 py-0.5 rounded-full bg-white/5 border border-white/8 text-zinc-300"
                           >
                             {g}
                           </span>
@@ -4849,7 +4849,7 @@ export default function App() {
                         <PillLoader inline label="Loading…" />
                       </div>
                     ) : (
-                      <p className="text-sm text-zinc-300 leading-relaxed mt-4 max-w-2xl break-words">
+                      <p className="text-sm text-zinc-300 leading-relaxed mt-4 max-w-2xl wrap-break-word">
                         {details?.description ?? 'No synopsis available for this title.'}
                       </p>
                     )}
@@ -4867,7 +4867,7 @@ export default function App() {
                               className={`px-3 py-1 rounded-full text-xs font-mono transition-colors ${
                                 selectedSeason === s.number
                                   ? 'bg-white text-[#08090A] font-medium'
-                                  : 'bg-white/[0.06] text-[#8A8F98] hover:text-white'
+                                  : 'bg-white/6 text-[#8A8F98] hover:text-white'
                               }`}
                             >
                               S{String(s.number).padStart(2, '0')}
@@ -4885,8 +4885,8 @@ export default function App() {
                                 title={ep.title ?? `Episode ${ep.number}`}
                                 className={`px-2.5 py-1 rounded-[10px] text-[11px] font-mono transition-colors ${
                                   selectedEpisode === ep.number
-                                    ? 'bg-white/[0.2] text-white border border-white/[0.28]'
-                                    : 'bg-white/[0.04] text-[#8A8F98] hover:text-white'
+                                    ? 'bg-white/20 text-white border border-white/[0.28]'
+                                    : 'bg-white/4 text-[#8A8F98] hover:text-white'
                                 }`}
                               >
                                 E{String(ep.number).padStart(2, '0')}
@@ -4902,7 +4902,7 @@ export default function App() {
                         choice marked; audio row hides when the source
                         offers no known languages (never invented). */}
                     {details && !detailsLoading && (
-                      <div className="mt-6 rounded-[18px] border border-white/[0.1] bg-white/[0.03] px-3 py-1 min-w-0 max-w-full overflow-hidden">
+                      <div className="mt-6 rounded-[18px] border border-white/10 bg-white/3 px-3 py-1 min-w-0 max-w-full overflow-hidden">
                         <PickerRow
                           label="All sources"
                           value={
@@ -4992,7 +4992,7 @@ export default function App() {
                                   className={`px-3 py-1.5 rounded-full text-xs transition-colors inline-flex items-center gap-1.5 ${
                                     currentAudio === lang
                                       ? 'bg-white text-[#08090A] font-medium'
-                                      : 'bg-white/[0.06] text-zinc-200 hover:bg-white/[0.1]'
+                                      : 'bg-white/6 text-zinc-200 hover:bg-white/10'
                                   }`}
                                 >
                                   {currentAudio === lang && <Check className="w-3 h-3" />}
@@ -5021,8 +5021,8 @@ export default function App() {
                                   }}
                                   className={`w-full text-left px-3 py-2 rounded-[12px] text-xs flex items-center justify-between transition-colors ${
                                     selectedSubtitle === null
-                                      ? 'bg-white/[0.12] text-white'
-                                      : 'text-[#8A8F98] hover:bg-white/[0.05] hover:text-white'
+                                      ? 'bg-white/12 text-white'
+                                      : 'text-[#8A8F98] hover:bg-white/5 hover:text-white'
                                   }`}
                                 >
                                   <span>Off</span>
@@ -5039,8 +5039,8 @@ export default function App() {
                                     }}
                                     className={`w-full text-left px-3 py-2 rounded-[12px] text-xs flex items-center justify-between transition-colors ${
                                       selectedSubtitle?.url === sub.url
-                                        ? 'bg-white/[0.12] text-white'
-                                        : 'text-[#8A8F98] hover:bg-white/[0.05] hover:text-white'
+                                        ? 'bg-white/12 text-white'
+                                        : 'text-[#8A8F98] hover:bg-white/5 hover:text-white'
                                     }`}
                                   >
                                     <span className="truncate">{sub.name}</span>
@@ -5077,7 +5077,7 @@ export default function App() {
                             if (owner) handlePickCandidateRelease(owner, best)
                             else setSelectedRelease(best)
                           }}
-                          className="mt-4 w-full text-left rounded-[14px] border border-emerald-400/25 bg-emerald-400/[0.07] px-4 py-3 flex items-center gap-3 hover:bg-emerald-400/[0.12] transition-colors"
+                          className="mt-4 w-full text-left rounded-[14px] border border-emerald-400/25 bg-emerald-400/[0.07] px-4 py-3 flex items-center gap-3 hover:bg-emerald-400/12 transition-colors"
                         >
                           <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
                             Best
@@ -5165,7 +5165,7 @@ export default function App() {
                           transition={SPRING_SNAPPY}
                           onClick={() => setDrawerOpen(true)}
                           title={`Switched from ${providerLabel(switchedFrom)} — tap for other sources`}
-                          className="h-9 px-3 rounded-full bg-white/[0.08] border border-white/[0.12] text-xs text-zinc-100 inline-flex items-center gap-1.5"
+                          className="h-9 px-3 rounded-full bg-white/8 border border-white/12 text-xs text-zinc-100 inline-flex items-center gap-1.5"
                         >
                           <span>
                             Full {details?.media_type === 'series' ? 'episode' : 'movie'} ·{' '}
@@ -5192,7 +5192,7 @@ export default function App() {
                         onClick={handleToggleFavorite}
                         className={`h-9 w-9 rounded-full flex items-center justify-center transition-colors ${
                           isFavorited
-                            ? 'bg-white/[0.16] border border-white/[0.28] text-white'
+                            ? 'bg-white/16 border border-white/[0.28] text-white'
                             : 'liquid-glass-pill text-[#8A8F98] hover:text-white'
                         }`}
                       >
@@ -5205,7 +5205,7 @@ export default function App() {
                         so this banner is the persistent proof a switch
                         happened. The provenance chip stays next to it. */}
                     {switchedFrom && !streamsLoading && (
-                      <div className="mt-4 rounded-[14px] border border-emerald-400/30 bg-emerald-400/[0.08] px-4 py-3 flex flex-wrap items-center gap-3">
+                      <div className="mt-4 rounded-[14px] border border-emerald-400/30 bg-emerald-400/8 px-4 py-3 flex flex-wrap items-center gap-3">
                         <Check className="w-4 h-4 text-emerald-300 shrink-0" />
                         <p className="flex-1 min-w-[200px] text-xs text-emerald-100/90">
                           Switched to {providerLabel(servedBy)} — full{' '}
@@ -5226,7 +5226,7 @@ export default function App() {
                     )}
 
                     {selectedRelease && isTorrentRelease(selectedRelease) && !streamsLoading && (
-                      <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 flex flex-wrap items-center gap-3">
+                      <div className="mt-4 rounded-[14px] border border-white/12 bg-white/4 px-4 py-3 flex flex-wrap items-center gap-3">
                         <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
                           Torrent stream — it plays inside Playora. Small files
                           (up to 5 GB) can stream over mobile data; big files
@@ -5241,7 +5241,7 @@ export default function App() {
                         keeps running (and downloading) until it is stopped,
                         playback ends, or this title is closed. */}
                     {torrentActive && (
-                      <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 flex flex-wrap items-center gap-3">
+                      <div className="mt-4 rounded-[14px] border border-white/12 bg-white/4 px-4 py-3 flex flex-wrap items-center gap-3">
                         <PillLoader />
                         <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
                           Torrent stream active
@@ -5292,7 +5292,7 @@ export default function App() {
                         appears once a snapshot is running. Same card
                         styling as the panel, small pill loader only. */}
                     {!isAndroid && playerPolling && desktopStarting && (
-                      <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3">
+                      <div className="mt-4 rounded-[14px] border border-white/12 bg-white/4 px-4 py-3">
                         <PillLoader label="Starting video…" />
                       </div>
                     )}
@@ -5301,7 +5301,7 @@ export default function App() {
                         + Retry, never a stuck spinner. Retry re-runs the
                         same launch; Dismiss just clears this row. */}
                     {!isAndroid && playerPolling && desktopStartFailed && !desktopStarting && (
-                      <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 flex flex-wrap items-center gap-3">
+                      <div className="mt-4 rounded-[14px] border border-white/12 bg-white/4 px-4 py-3 flex flex-wrap items-center gap-3">
                         <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
                           The player didn’t start — check your connection, then try again.
                         </p>
@@ -5313,7 +5313,7 @@ export default function App() {
                         </button>
                         <button
                           onClick={() => setDesktopStartFailed(false)}
-                          className="h-8 px-4 rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-xs text-white transition-colors"
+                          className="h-8 px-4 rounded-full bg-white/[0.07] hover:bg-white/13 text-xs text-white transition-colors"
                         >
                           Dismiss
                         </button>
@@ -5324,7 +5324,7 @@ export default function App() {
                         list via IPC (bundled mpv in AppImage/exe, system
                         mpv fallback). Audio/captions switch live. */}
                     {!isAndroid && playerPolling && desktopTracks?.running && (
-                      <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 space-y-3">
+                      <div className="mt-4 rounded-[14px] border border-white/12 bg-white/4 px-4 py-3 space-y-3">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-xs font-medium text-white">
                             Now playing{desktopTracks.bundled ? ' · built-in player' : ''}
@@ -5344,7 +5344,7 @@ export default function App() {
                           <div className="ml-auto flex items-center gap-1.5">
                             <button
                               onClick={() => void desktopPlayerControl('seek', -10).catch(() => {})}
-                              className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-xs text-white transition-colors"
+                              className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/13 text-xs text-white transition-colors"
                             >
                               -10s
                             </button>
@@ -5356,14 +5356,14 @@ export default function App() {
                             </button>
                             <button
                               onClick={() => void desktopPlayerControl('seek', 10).catch(() => {})}
-                              className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-xs text-white transition-colors"
+                              className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/13 text-xs text-white transition-colors"
                             >
                               +10s
                             </button>
                             <button
                               onClick={() => void desktopPlayerControl('volume-down').catch(() => {})}
                               aria-label="Volume down"
-                              className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-xs text-white transition-colors"
+                              className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/13 text-xs text-white transition-colors"
                             >
                               Vol -
                             </button>
@@ -5373,7 +5373,7 @@ export default function App() {
                             <button
                               onClick={() => void desktopPlayerControl('volume-up').catch(() => {})}
                               aria-label="Volume up"
-                              className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-xs text-white transition-colors"
+                              className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/13 text-xs text-white transition-colors"
                             >
                               Vol +
                             </button>
@@ -5395,7 +5395,7 @@ export default function App() {
                                 className={`h-8 px-3 rounded-full text-xs transition-colors ${
                                   t.selected
                                     ? 'bg-white text-[#08090A] font-medium'
-                                    : 'bg-white/[0.07] text-white hover:bg-white/[0.13]'
+                                    : 'bg-white/[0.07] text-white hover:bg-white/13'
                                 }`}
                               >
                                 {trackLanguageLabel(t)}
@@ -5418,7 +5418,7 @@ export default function App() {
                               className={`h-8 px-3 rounded-full text-xs transition-colors ${
                                 desktopTracks.subtitles.every((t) => !t.selected)
                                   ? 'bg-white text-[#08090A] font-medium'
-                                  : 'bg-white/[0.07] text-white hover:bg-white/[0.13]'
+                                  : 'bg-white/[0.07] text-white hover:bg-white/13'
                               }`}
                             >
                               Off
@@ -5434,7 +5434,7 @@ export default function App() {
                                 className={`h-8 px-3 rounded-full text-xs transition-colors ${
                                   t.selected
                                     ? 'bg-white text-[#08090A] font-medium'
-                                    : 'bg-white/[0.07] text-white hover:bg-white/[0.13]'
+                                    : 'bg-white/[0.07] text-white hover:bg-white/13'
                                 }`}
                               >
                                 {trackLanguageLabel(t)}
@@ -5446,7 +5446,7 @@ export default function App() {
                     )}
 
                     {previewOnly && !previewAcked && !streamsLoading && (
-                      <div className="mt-4 rounded-[14px] border border-amber-400/30 bg-amber-400/[0.08] px-4 py-3 flex flex-wrap items-center gap-3">
+                      <div className="mt-4 rounded-[14px] border border-amber-400/30 bg-amber-400/8 px-4 py-3 flex flex-wrap items-center gap-3">
                         <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
                         <p className="flex-1 min-w-[200px] text-xs text-amber-100/90">
                           Only a 15-min preview is available for this title on{' '}
@@ -5474,7 +5474,7 @@ export default function App() {
 
                     {/* Ambiguous match (0.70–0.89): ask once, inline — never auto-play. */}
                     {pendingCandidate && !streamsLoading && (
-                      <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.05] px-4 py-3 flex flex-wrap items-center gap-3">
+                      <div className="mt-4 rounded-[14px] border border-white/12 bg-white/5 px-4 py-3 flex flex-wrap items-center gap-3">
                         <p className="flex-1 min-w-[200px] text-xs text-zinc-200">
                           Found {pendingCandidate.details.title}
                           {pendingCandidate.details.year
@@ -5535,7 +5535,7 @@ export default function App() {
 
                     {/* §6 empty states, in place of the stream list. */}
                     {noProvider && !streamsLoading && details && (
-                      <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 space-y-2">
+                      <div className="mt-4 rounded-[14px] border border-white/12 bg-white/4 px-4 py-3 space-y-2">
                         {noProvider.unreachable.length > 0 ? (
                           <p className="text-xs text-zinc-200">
                             Couldn&apos;t reach{' '}
@@ -5619,7 +5619,7 @@ export default function App() {
                 transition={SPRING_SOFT}
                 className="text-center overflow-hidden pointer-events-none shrink-0"
               >
-                <h1 className="text-6xl sm:text-7xl font-semibold tracking-[-0.045em] bg-gradient-to-b from-white via-white to-zinc-500 bg-clip-text text-transparent pb-1">
+                <h1 className="text-6xl sm:text-7xl font-semibold tracking-[-0.045em] bg-linear-to-b from-white via-white to-zinc-500 bg-clip-text text-transparent pb-1">
                   Playora
                 </h1>
               </motion.div>
@@ -5670,7 +5670,7 @@ export default function App() {
                         }
                       }}
                       placeholder={`Search ${searchProvider === 'all' ? 'all sources' : searchProviderLabel}...`}
-                      className="flex-1 min-w-0 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-none"
+                      className="flex-1 min-w-0 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-hidden"
                     />
                     {renderSearchProviderPicker('home')}
                     {homeQuery ? (
@@ -5694,7 +5694,7 @@ export default function App() {
                         Cancel
                       </button>
                     ) : !isAndroid ? (
-                      <kbd className="font-mono text-[10px] px-2 py-1 rounded-[8px] bg-white/[0.06] text-[#8A8F98] border border-white/[0.08]">
+                      <kbd className="font-mono text-[10px] px-2 py-1 rounded-[8px] bg-white/6 text-[#8A8F98] border border-white/8">
                         ⌘K
                       </kbd>
                     ) : null}
@@ -5740,8 +5740,8 @@ export default function App() {
                               onClick={() => openDetail(item)}
                               className={`w-full px-3 py-2.5 rounded-[14px] flex items-center justify-between text-left transition-colors ${
                                 idx === homeIndex
-                                  ? 'bg-white/[0.11] text-white'
-                                  : 'hover:bg-white/[0.06]'
+                                  ? 'bg-white/11 text-white'
+                                  : 'hover:bg-white/6'
                               }`}
                             >
                               <div className="flex items-center gap-3 min-w-0">
@@ -5779,10 +5779,10 @@ export default function App() {
                                     key={i}
                                     className="px-3 py-2.5 flex items-center gap-3"
                                   >
-                                    <div className="w-7 h-10 rounded-md bg-white/[0.08] shrink-0" />
+                                    <div className="w-7 h-10 rounded-md bg-white/8 shrink-0" />
                                     <div className="flex-1 min-w-0 space-y-2">
-                                      <div className="h-2.5 w-3/4 rounded bg-white/[0.08]" />
-                                      <div className="h-2 w-1/3 rounded bg-white/[0.06]" />
+                                      <div className="h-2.5 w-3/4 rounded-sm bg-white/8" />
+                                      <div className="h-2 w-1/3 rounded-sm bg-white/6" />
                                     </div>
                                   </div>
                                 ))}
@@ -5796,7 +5796,7 @@ export default function App() {
                           )}
                         </div>
                         {homeResults.length > 0 && !mobileSearchActive && (
-                          <div className="px-3 pt-2 pb-1 mt-1 border-t border-white/[0.06] flex items-center justify-between text-[10px] font-mono text-[#8A8F98]">
+                          <div className="px-3 pt-2 pb-1 mt-1 border-t border-white/6 flex items-center justify-between text-[10px] font-mono text-[#8A8F98]">
                             <span>↑↓ Navigate</span>
                             <span>↵ Open · Esc Clear</span>
                           </div>
@@ -6017,7 +6017,7 @@ export default function App() {
                             }
                           }}
                           placeholder={`Search ${searchProvider === 'all' ? 'all sources' : searchProviderLabel}...`}
-                          className="flex-1 min-w-0 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-none"
+                          className="flex-1 min-w-0 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-hidden"
                         />
                         {renderSearchProviderPicker('browse')}
                         <button
@@ -6187,7 +6187,7 @@ export default function App() {
                           value={m3uInput}
                           onChange={(e) => setM3uInput(e.target.value)}
                           placeholder="Paste M3U / M3U8 playlist URL..."
-                          className="w-full h-11 px-4 bg-transparent text-xs text-white placeholder:text-[#8A8F98] focus:outline-none"
+                          className="w-full h-11 px-4 bg-transparent text-xs text-white placeholder:text-[#8A8F98] focus:outline-hidden"
                         />
                       </LiquidGlass>
                     </div>
@@ -6206,16 +6206,16 @@ export default function App() {
                   </form>
 
                   <LiquidGlass radius={26} bezelWidth={18} refract>
-                    <div className="divide-y divide-white/[0.06] max-h-[60vh] overflow-y-auto [touch-action:pan-y]">
+                    <div className="divide-y divide-white/6 max-h-[60vh] overflow-y-auto [touch-action:pan-y]">
                       {liveChannels.map((ch) => (
                         <div
                           key={`${ch.id}-${ch.stream_url}`}
-                          className="p-4 flex items-center justify-between hover:bg-white/[0.04] transition-colors"
+                          className="p-4 flex items-center justify-between hover:bg-white/4 transition-colors"
                         >
                           <div className="min-w-0 pr-4">
                             <div className="flex items-center gap-2">
                               <p className="text-sm font-medium text-white truncate">{ch.name}</p>
-                              <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/[0.08] text-zinc-200 inline-flex items-center gap-1.5 shrink-0">
+                              <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/8 text-zinc-200 inline-flex items-center gap-1.5 shrink-0">
                                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                                 LIVE
                               </span>
@@ -6285,7 +6285,7 @@ export default function App() {
                   {Array.from({ length: 10 }).map((_, i) => (
                     <div
                       key={i}
-                      className="aspect-[2/3] rounded-[22px] bg-white/[0.06]"
+                      className="aspect-2/3 rounded-[22px] bg-white/6"
                     />
                   ))}
                 </div>
@@ -6318,7 +6318,7 @@ export default function App() {
                     whileHover={{ y: -5, scale: 1.02 }}
                     whileTap={{ scale: 0.98 }}
                     onClick={() => openDetail(item)}
-                    className="group row-card poster-specular-frame relative aspect-[2/3] rounded-[22px] overflow-hidden text-left shadow-2xl"
+                    className="group row-card poster-specular-frame relative aspect-2/3 rounded-[22px] overflow-hidden text-left shadow-2xl"
                   >
                     <PosterArt
                       title={item.title}
@@ -6328,11 +6328,11 @@ export default function App() {
                     />
 
                     <div className="absolute top-2.5 inset-x-2.5 flex items-center justify-between pointer-events-none">
-                      <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-black/70 text-zinc-200 border border-white/[0.1]">
+                      <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-black/70 text-zinc-200 border border-white/10">
                         {item.media_type}
                       </span>
                       {item.year && (
-                        <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-black/70 text-zinc-200 border border-white/[0.08]">
+                        <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-black/70 text-zinc-200 border border-white/8">
                           {item.year}
                         </span>
                       )}
@@ -6469,7 +6469,7 @@ export default function App() {
                       value={m3uInput}
                       onChange={(e) => setM3uInput(e.target.value)}
                       placeholder="Paste M3U / M3U8 playlist URL..."
-                      className="w-full h-11 px-4 bg-transparent text-xs text-white placeholder:text-[#8A8F98] focus:outline-none"
+                      className="w-full h-11 px-4 bg-transparent text-xs text-white placeholder:text-[#8A8F98] focus:outline-hidden"
                     />
                   </LiquidGlass>
                 </div>
@@ -6488,16 +6488,16 @@ export default function App() {
               </form>
 
               <LiquidGlass radius={26} bezelWidth={18} refract>
-                <div className="divide-y divide-white/[0.06] max-h-[60vh] overflow-y-auto">
+                <div className="divide-y divide-white/6 max-h-[60vh] overflow-y-auto">
                   {liveChannels.map((ch) => (
                     <div
                       key={`${ch.id}-${ch.stream_url}`}
-                      className="p-4 flex items-center justify-between hover:bg-white/[0.04] transition-colors"
+                      className="p-4 flex items-center justify-between hover:bg-white/4 transition-colors"
                     >
                       <div className="min-w-0 pr-4">
                         <div className="flex items-center gap-2">
                           <p className="text-sm font-medium text-white truncate">{ch.name}</p>
-                          <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/[0.08] text-zinc-200 inline-flex items-center gap-1.5 shrink-0">
+                          <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/8 text-zinc-200 inline-flex items-center gap-1.5 shrink-0">
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                             LIVE
                           </span>
@@ -6558,7 +6558,7 @@ export default function App() {
                       Active Queue ({downloads.length})
                     </h2>
                   </div>
-                  <div className="divide-y divide-white/[0.06]">
+                  <div className="divide-y divide-white/6">
                       {downloads.map((dl) => {
                         const isDownloading = dl.status === 'Downloading'
                         const isPausedOrFailed =
@@ -6618,7 +6618,7 @@ export default function App() {
                                 <span>{Math.max(0, Math.min(100, dl.percent)).toFixed(0)}%</span>
                                 <span className="ml-2 text-right">{shortStatus}</span>
                               </div>
-                              <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+                              <div className="h-1 rounded-full bg-white/8 overflow-hidden">
                                 <div
                                   className="h-full w-full origin-left rounded-full bg-white transition-transform duration-300"
                                   style={{ transform: `scaleX(${Math.max(0, Math.min(100, dl.percent)) / 100})` }}
@@ -6714,7 +6714,7 @@ export default function App() {
                                 <span>{Math.max(0, Math.min(100, dl.percent)).toFixed(0)}%</span>
                                 <span>{shortStatus}</span>
                               </div>
-                              <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+                              <div className="h-1 rounded-full bg-white/8 overflow-hidden">
                                 <div
                                   className="h-full w-full origin-left rounded-full bg-white transition-transform duration-300"
                                   style={{ transform: `scaleX(${Math.max(0, Math.min(100, dl.percent)) / 100})` }}
@@ -6778,7 +6778,7 @@ export default function App() {
                       .map((file) => (
                         <div
                           key={file.path}
-                          className="rounded-[22px] bg-white/[0.03] p-4 flex flex-col justify-between gap-4"
+                          className="rounded-[22px] bg-white/3 p-4 flex flex-col justify-between gap-4"
                         >
                           <div className="flex items-start gap-3.5">
                             <DownloadTile title={file.group || file.title} />
@@ -6805,7 +6805,7 @@ export default function App() {
                             </div>
                           </div>
 
-                          <div className="flex items-center justify-between pt-2 border-t border-white/[0.06]">
+                          <div className="flex items-center justify-between pt-2 border-t border-white/6">
                             <button
                               onClick={() =>
                                 playMedia({
@@ -7259,7 +7259,7 @@ export default function App() {
                           {favorites.map((f) => (
                             <div
                               key={`${f.provider}:${f.subject_id}`}
-                              className="min-h-[56px] px-1 py-2 flex items-center gap-3 rounded-xl hover:bg-white/[0.04] transition-colors"
+                              className="min-h-[56px] px-1 py-2 flex items-center gap-3 rounded-xl hover:bg-white/4 transition-colors"
                             >
                               <button
                                 type="button"
@@ -7275,7 +7275,7 @@ export default function App() {
                                     className="w-8 h-12 rounded-md object-cover shrink-0"
                                   />
                                 ) : (
-                                  <span className="w-8 h-12 rounded-md bg-white/[0.06] flex items-center justify-center shrink-0">
+                                  <span className="w-8 h-12 rounded-md bg-white/6 flex items-center justify-center shrink-0">
                                     <Heart className="w-3.5 h-3.5 text-[#8A8F98]" />
                                   </span>
                                 )}
@@ -7395,7 +7395,7 @@ export default function App() {
                                 placeholder="Paste your GitHub token here"
                                 autoCapitalize="off"
                                 autoCorrect="off"
-                                className="w-full h-11 px-3.5 rounded-[14px] bg-white/[0.06] border border-white/[0.1] text-sm text-white placeholder:text-[#8A8F98] focus:outline-none"
+                                className="w-full h-11 px-3.5 rounded-[14px] bg-white/6 border border-white/10 text-sm text-white placeholder:text-[#8A8F98] focus:outline-hidden"
                               />
                             </div>
                             <div className="flex gap-2 px-1 pt-2">
@@ -7458,7 +7458,7 @@ export default function App() {
                           </div>
                         )}
                         {previewInfo && (
-                          <div className="rounded-[16px] bg-white/[0.06] border border-white/[0.1] p-3.5 space-y-2.5 mt-2">
+                          <div className="rounded-[16px] bg-white/6 border border-white/10 p-3.5 space-y-2.5 mt-2">
                             <p className="text-xs font-medium text-white min-w-0">
                               Preview #{previewInfo.run_number} · {previewInfo.head_sha}
                               {previewInfo.artifact_size_bytes
@@ -7481,7 +7481,7 @@ export default function App() {
                                       : ''}
                                   </span>
                                 </div>
-                                <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+                                <div className="h-1 rounded-full bg-white/8 overflow-hidden">
                                   <div
                                     className="h-full bg-white rounded-full transition-all duration-300"
                                     style={{
@@ -7733,7 +7733,7 @@ export default function App() {
                           and ffmpeg.org.
                         </SettingsNote>
                       </SettingsSection>
-                      <pre className="mt-2 max-h-[60vh] overflow-y-auto whitespace-pre-wrap break-words rounded-xl bg-white/[0.04] border border-white/[0.08] p-3 text-[10px] leading-relaxed text-[#8A8F98]">
+                      <pre className="mt-2 max-h-[60vh] overflow-y-auto whitespace-pre-wrap wrap-break-word rounded-xl bg-white/4 border border-white/8 p-3 text-[10px] leading-relaxed text-[#8A8F98]">
                         {apacheLicenseText}
                       </pre>
                     </>
@@ -7769,7 +7769,7 @@ export default function App() {
             >
               <LiquidGlass radius={30} bezelWidth={18} className="h-full p-5 flex flex-col" refract>
                 <div className="flex flex-col h-full min-h-0">
-                  <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
+                  <div className="flex items-center justify-between pb-3 border-b border-white/8">
                     <span className="text-xs font-medium text-white">Sources & Subtitles</span>
                     <button
                       onClick={() => setDrawerOpen(false)}
@@ -7816,8 +7816,8 @@ export default function App() {
                           onClick={() => setSelectedSubtitle(null)}
                           className={`w-full text-left px-3 py-2 rounded-[12px] text-xs flex items-center justify-between transition-colors ${
                             selectedSubtitle === null
-                              ? 'bg-white/[0.12] text-white'
-                              : 'text-[#8A8F98] hover:bg-white/[0.05] hover:text-white'
+                              ? 'bg-white/12 text-white'
+                              : 'text-[#8A8F98] hover:bg-white/5 hover:text-white'
                           }`}
                         >
                           <span>Off</span>
@@ -7829,8 +7829,8 @@ export default function App() {
                             onClick={() => setSelectedSubtitle(sub)}
                             className={`w-full text-left px-3 py-2 rounded-[12px] text-xs flex items-center justify-between transition-colors ${
                               selectedSubtitle?.url === sub.url
-                                ? 'bg-white/[0.12] text-white'
-                                : 'text-[#8A8F98] hover:bg-white/[0.05] hover:text-white'
+                                ? 'bg-white/12 text-white'
+                                : 'text-[#8A8F98] hover:bg-white/5 hover:text-white'
                             }`}
                           >
                             <span className="truncate">{sub.name}</span>
@@ -7858,7 +7858,7 @@ export default function App() {
       {/* Global Cmd+K Command Palette */}
       <AnimatePresence>
         {cmdOpen && (
-          /* No backdrop-blur on this overlay: a full-screen live blur
+          /* No backdrop-blur-sm on this overlay: a full-screen live blur
              over the results list re-rasterized on every keystroke
              while the user types in Cmd+K — that stuttered badly on
              the Linux desktop webview. A solid dim overlay looks the
@@ -7880,7 +7880,7 @@ export default function App() {
               onClick={(e) => e.stopPropagation()}
             >
               <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} refract>
-                <div className="flex items-center gap-3 px-4 h-12 border-b border-white/[0.08]">
+                <div className="flex items-center gap-3 px-4 h-12 border-b border-white/8">
                   {cmdSearching ? (
                     <PillLoader />
                   ) : (
@@ -7891,9 +7891,9 @@ export default function App() {
                     value={cmdQuery}
                     onChange={(e) => setCmdQuery(e.target.value)}
                     placeholder="Search Playora catalog..."
-                    className="flex-1 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-none"
+                    className="flex-1 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-hidden"
                   />
-                  <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded-[7px] bg-white/[0.06] text-[#8A8F98]">
+                  <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded-[7px] bg-white/6 text-[#8A8F98]">
                     ESC
                   </kbd>
                 </div>
@@ -7905,7 +7905,7 @@ export default function App() {
                       onMouseEnter={() => setCmdIndex(idx)}
                       onClick={() => openDetail(item)}
                       className={`w-full px-3 py-2 rounded-[14px] flex items-center justify-between text-left transition-colors ${
-                        idx === cmdIndex ? 'bg-white/[0.1] text-white' : 'hover:bg-white/[0.05]'
+                        idx === cmdIndex ? 'bg-white/10 text-white' : 'hover:bg-white/5'
                       }`}
                     >
                       <div className="flex items-center gap-3 min-w-0">
@@ -7918,7 +7918,7 @@ export default function App() {
                             className="w-7 h-10 rounded-md object-cover shrink-0"
                           />
                         ) : null}
-                        <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-white/[0.06] text-[#8A8F98] shrink-0">
+                        <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-white/6 text-[#8A8F98] shrink-0">
                           {item.media_type}
                         </span>
                         <span className="text-xs font-medium text-white truncate">{item.title}</span>
@@ -7938,7 +7938,7 @@ export default function App() {
                   )}
                 </div>
                 {cmdResults.length > 0 && (
-                  <div className="px-3 pt-2 pb-1 mt-1 border-t border-white/[0.06] flex items-center justify-between text-[10px] font-mono text-[#8A8F98]">
+                  <div className="px-3 pt-2 pb-1 mt-1 border-t border-white/6 flex items-center justify-between text-[10px] font-mono text-[#8A8F98]">
                     <span>{cmdResults.length} result{cmdResults.length === 1 ? '' : 's'}</span>
                     <span>↑↓ Navigate · ↵ Open · Esc Close</span>
                   </div>
@@ -8035,7 +8035,7 @@ export default function App() {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 10, scale: 0.97 }}
               transition={SPRING_SNAPPY}
-              className="w-full max-w-[300px] rounded-[24px] bg-[#101114]/95 backdrop-blur-xl border border-white/[0.1] px-5 py-5 shadow-2xl text-center"
+              className="w-full max-w-[300px] rounded-[24px] bg-[#101114]/95 backdrop-blur-xl border border-white/10 px-5 py-5 shadow-2xl text-center"
               onClick={(e) => e.stopPropagation()}
             >
               {torrentStartFailed || torrentWaitExpired ? (
@@ -8062,7 +8062,7 @@ export default function App() {
                       cancelTorrentStart()
                       window.setTimeout(() => torrentRetryRef.current?.(), 600)
                     }}
-                    className="mt-2.5 w-full h-11 rounded-full border border-white/[0.14] text-sm text-white hover:bg-white/[0.06] active:scale-[0.98] transition"
+                    className="mt-2.5 w-full h-11 rounded-full border border-white/[0.14] text-sm text-white hover:bg-white/6 active:scale-[0.98] transition"
                   >
                     Try again
                   </button>
@@ -8074,7 +8074,7 @@ export default function App() {
                         cancelTorrentStart()
                         torrentTryAnotherRef.current?.()
                       }}
-                      className="mt-2.5 w-full h-11 rounded-full border border-white/[0.14] text-sm text-white hover:bg-white/[0.06] active:scale-[0.98] transition"
+                      className="mt-2.5 w-full h-11 rounded-full border border-white/[0.14] text-sm text-white hover:bg-white/6 active:scale-[0.98] transition"
                     >
                       Try another source · {torrentNextSource}
                     </button>
@@ -8247,7 +8247,7 @@ export default function App() {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 12, scale: 0.97 }}
               transition={SPRING_SNAPPY}
-              className="w-full max-w-sm rounded-[22px] bg-[#141518] border border-white/[0.1] p-5 space-y-3 shadow-2xl"
+              className="w-full max-w-sm rounded-[22px] bg-[#141518] border border-white/10 p-5 space-y-3 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
               <p className="text-sm font-medium text-white">No torrent app installed</p>
@@ -8318,7 +8318,7 @@ export default function App() {
                 <button
                   onClick={() => setDownloadSheetOpen(false)}
                   aria-label="Close download options"
-                  className="w-8 h-8 rounded-full bg-white/[0.06] border border-white/[0.1] flex items-center justify-center text-zinc-300 hover:text-white shrink-0"
+                  className="w-8 h-8 rounded-full bg-white/6 border border-white/10 flex items-center justify-center text-zinc-300 hover:text-white shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -8342,7 +8342,7 @@ export default function App() {
                       className={`h-8 px-3.5 rounded-full text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
                         downloadLang === lang
                           ? 'bg-white text-[#08090A]'
-                          : 'bg-white/[0.06] border border-white/[0.1] text-zinc-300 hover:bg-white/[0.1]'
+                          : 'bg-white/6 border border-white/10 text-zinc-300 hover:bg-white/10'
                       }`}
                     >
                       {lang ?? 'Any language'}
@@ -8387,15 +8387,15 @@ export default function App() {
                           aria-pressed={active}
                           className={`w-full text-left p-3.5 rounded-[16px] border transition-colors flex items-start gap-3 min-w-0 ${
                             active
-                              ? 'bg-emerald-400/[0.12] border-emerald-400/50 shadow-[0_0_0_1px_rgba(52,211,153,0.35),0_0_18px_rgba(52,211,153,0.15)]'
-                              : 'bg-white/[0.03] border-white/[0.07] hover:bg-white/[0.06]'
+                              ? 'bg-emerald-400/12 border-emerald-400/50 shadow-[0_0_0_1px_rgba(52,211,153,0.35),0_0_18px_rgba(52,211,153,0.15)]'
+                              : 'bg-white/3 border-white/[0.07] hover:bg-white/6'
                           }`}
                         >
                           <span
                             className={`mt-0.5 w-5 h-5 rounded-full flex items-center justify-center shrink-0 border ${
                               active
                                 ? 'bg-emerald-400 border-emerald-400'
-                                : 'border-white/[0.25]'
+                                : 'border-white/25'
                             }`}
                           >
                             {active && <Check className="w-3.5 h-3.5 text-black" />}
@@ -8448,7 +8448,7 @@ export default function App() {
                           <button
                             onClick={() => setDownloadShowAll((v) => !v)}
                             aria-expanded={downloadShowAll}
-                            className="w-full text-left px-3 py-2.5 rounded-[14px] text-xs text-[#8A8F98] hover:text-white hover:bg-white/[0.04] transition-colors flex items-center justify-between gap-2 min-w-0"
+                            className="w-full text-left px-3 py-2.5 rounded-[14px] text-xs text-[#8A8F98] hover:text-white hover:bg-white/4 transition-colors flex items-center justify-between gap-2 min-w-0"
                           >
                             <span className="truncate">
                               {downloadShowAll
@@ -8477,7 +8477,7 @@ export default function App() {
                     <button
                       onClick={() => setDownloadShowBlocked((v) => !v)}
                       aria-expanded={downloadShowBlocked}
-                      className="w-full text-left px-3 py-2 rounded-[14px] text-[11px] text-[#8A8F98] hover:text-white hover:bg-white/[0.04] transition-colors flex items-center justify-between"
+                      className="w-full text-left px-3 py-2 rounded-[14px] text-[11px] text-[#8A8F98] hover:text-white hover:bg-white/4 transition-colors flex items-center justify-between"
                     >
                       <span>Not downloadable ({blockedOptions.length})</span>
                       <ChevronDown
@@ -8490,9 +8490,9 @@ export default function App() {
                           <div
                             key={o.key}
                             aria-disabled="true"
-                            className="w-full text-left p-3.5 rounded-[16px] border border-white/[0.05] bg-white/[0.015] opacity-55 flex items-start gap-3 min-w-0"
+                            className="w-full text-left p-3.5 rounded-[16px] border border-white/5 bg-white/1.5 opacity-55 flex items-start gap-3 min-w-0"
                           >
-                            <span className="w-5 h-5 rounded-full border border-white/[0.15] shrink-0" />
+                            <span className="w-5 h-5 rounded-full border border-white/15 shrink-0" />
                             <span className="min-w-0 flex-1">
                               <span className="block text-sm font-bold text-zinc-400 truncate">
                                 {providerLabel(o.provider)}
@@ -8566,7 +8566,7 @@ export default function App() {
           >
             <motion.div
               {...MODAL_TRANSITION}
-              className="w-full max-w-sm rounded-[22px] bg-[#141518] border border-white/[0.1] p-5 space-y-3 shadow-2xl"
+              className="w-full max-w-sm rounded-[22px] bg-[#141518] border border-white/10 p-5 space-y-3 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
               <p className="text-sm font-medium text-white">{confirmAction.title}</p>
