@@ -121,9 +121,10 @@ export function SettingsSection({
   )
 }
 
-// Global back-button rule: prominent icon-only 48px circle, no text
-// naming the previous page next to it. Every screen uses this one
-// button — the screen title stays beside it, the parent-page label
+// Global back-button rule: a BARE icon, no plate/circle behind it —
+// the circle background is gone app-wide (detail, Settings,
+// everywhere). The 48px tap target stays so it is easily tappable;
+// the screen title stays beside it, the parent-page label
 // ("Settings", "Back", ...) never does.
 export function ProminentBackButton({ onBack }: { onBack: () => void }) {
   return (
@@ -131,7 +132,7 @@ export function ProminentBackButton({ onBack }: { onBack: () => void }) {
       type="button"
       onClick={onBack}
       aria-label="Back"
-      className="w-12 h-12 shrink-0 rounded-full bg-white/10 border border-white/20 text-white hover:bg-white/20 active:bg-white/25 flex items-center justify-center transition-colors"
+      className="w-12 h-12 shrink-0 flex items-center justify-center text-white"
     >
       <ChevronLeft className="w-7 h-7" strokeWidth={2.5} />
     </button>
