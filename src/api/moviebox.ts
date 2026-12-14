@@ -169,15 +169,6 @@ export interface LocalMediaFile {
   modified: number
 }
 
-export interface LiveChannelItem {
-  id: string
-  name: string
-  group: string
-  logo: string
-  stream_url: string
-  playlist: string
-}
-
 export interface UiSettings {
   default_player: string
   active_provider: string
@@ -534,14 +525,6 @@ export async function getFavorites(): Promise<FavoriteItem[]> {
 
 export async function toggleFavorite(provider: string, details: MediaDetails): Promise<boolean> {
   return invoke<boolean>('toggle_favorite', { provider, details })
-}
-
-export async function getLiveChannels(): Promise<LiveChannelItem[]> {
-  return invoke<LiveChannelItem[]>('get_live_channels')
-}
-
-export async function addTvPlaylist(url: string): Promise<number> {
-  return invoke<number>('add_tv_playlist', { url })
 }
 
 export async function getSettings(): Promise<UiSettings> {
