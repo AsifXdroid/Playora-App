@@ -166,9 +166,9 @@ export function LiquidGlass({
       )}
 
       {interactive && (
-        <div className="pointer-events-none absolute inset-0 opacity-0 group-hover/glass:opacity-100 transition-opacity duration-500 glass-interactive-glow z-[1]" />
+        <div className="pointer-events-none absolute inset-0 opacity-0 group-hover/glass:opacity-100 transition-opacity duration-500 glass-interactive-glow z-1" />
       )}
-      <div className="relative z-[3] h-full w-full">{children}</div>
+      <div className="relative z-3 h-full w-full">{children}</div>
     </div>
   )
 }

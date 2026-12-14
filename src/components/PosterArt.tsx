@@ -11,7 +11,7 @@ interface PosterArtProps {
 const PALETTES: [string, string][] = [
   ['#7C84EC', '#232852'],
   ['#38BDF8', '#152F4B'],
-  ['#34D399', '#12392F'],
+  ['#E8E8EC', '#232326'],
   ['#F59E0B', '#422911'],
   ['#FB7185', '#441A2B'],
   ['#A78BFA', '#2E2252'],
@@ -104,7 +104,7 @@ export function PosterArt({
       )}
 
       {/* Bottom-up readability vignette */}
-      <div className="absolute inset-0 bg-gradient-to-t from-[#08090A] via-[#08090A]/30 to-transparent" />
+      <div className="absolute inset-0 bg-linear-to-t from-[#08090A] via-[#08090A]/30 to-transparent" />
 
       {showOverlayText && (
         <div className="absolute inset-x-0 bottom-0 p-3.5 flex flex-col justify-end">

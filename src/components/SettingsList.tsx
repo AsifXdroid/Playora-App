@@ -7,8 +7,20 @@
 // them inside App would remount them on every App render and steal focus
 // from controlled inputs (e.g. a text field).
 import React from 'react'
-import { Check, ChevronLeft, ChevronRight } from 'lucide-react'
+import { Check, ChevronLeft, ChevronRight, Info } from 'lucide-react'
+import { LiquidSwitch } from './bencho/LiquidSwitch'
+import { PopoverTrigger } from '@ui-sdk/react/popover'
+import {
+  GlassPopover,
+  GlassPopoverContent,
+  GlassPopoverDescription,
+  GlassPopoverTitle,
+} from './liquid-glass/glass-popover'
 
+// Bencho liquid toggle (bencho.dev, MIT): the droplet stretches as it
+// slides across the track, and it can be dragged, not just tapped. Same
+// behaviour as before (controlled checked + onToggle, role="switch"),
+// same 46x23 footprint in the row — only the visuals changed.
 export function SettingsSwitch({
   checked,
   onToggle,
@@ -18,32 +30,13 @@ export function SettingsSwitch({
   onToggle: () => void
   label: string
 }) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      onClick={(e) => {
-        e.stopPropagation()
-        onToggle()
-      }}
-      className={`w-11 h-6 rounded-full relative transition-colors shrink-0 ${
-        checked ? 'bg-white' : 'bg-white/[0.15]'
-      }`}
-    >
-      <span
-        className={`absolute top-0.5 w-5 h-5 rounded-full bg-[#08090A] transition-all ${
-          checked ? 'left-[22px]' : 'left-0.5'
-        }`}
-      />
-    </button>
-  )
+  return <LiquidSwitch checked={checked} onChange={onToggle} label={label} />
 }
 
 export function SettingsRow({
   label,
   hint,
+  info,
   value,
   onClick,
   chevron,
@@ -52,6 +45,10 @@ export function SettingsRow({
 }: {
   label: string
   hint?: string
+  // Long explanation, hidden behind a tap-to-explain (i) instead of
+  // an inline hint. Only renders on non-button rows: a button inside
+  // a button row would be invalid HTML.
+  info?: string
   value?: string
   onClick?: () => void
   chevron?: boolean
@@ -61,7 +58,28 @@ export function SettingsRow({
   const inner = (
     <>
       <span className="min-w-0 text-left">
-        <span className="block text-sm text-white">{label}</span>
+        <span className="flex items-center gap-1.5">
+          <span className="block text-sm text-white">{label}</span>
+          {info && !onClick && (
+            <GlassPopover>
+              <PopoverTrigger
+                render={
+                  <button
+                    type="button"
+                    aria-label={`About ${label}`}
+                    className="w-5 h-5 rounded-full border border-white/20 text-[#8A8F98] hover:text-white flex items-center justify-center shrink-0"
+                  >
+                    <Info className="w-3 h-3" />
+                  </button>
+                }
+              />
+              <GlassPopoverContent over="edge" side="bottom" align="start">
+                <GlassPopoverTitle>{label}</GlassPopoverTitle>
+                <GlassPopoverDescription>{info}</GlassPopoverDescription>
+              </GlassPopoverContent>
+            </GlassPopover>
+          )}
+        </span>
         {hint && <span className="block text-xs text-[#8A8F98] mt-0.5">{hint}</span>}
       </span>
       <span className="flex items-center gap-1.5 shrink-0 min-w-0">
@@ -75,7 +93,7 @@ export function SettingsRow({
   )
   const cls = `w-full min-h-[56px] px-1 py-3 flex items-center justify-between gap-3 rounded-xl transition-colors ${
     disabled ? 'opacity-50' : ''
-  } ${onClick && !disabled ? 'hover:bg-white/[0.04] active:bg-white/[0.06] cursor-pointer' : ''}`
+  } ${onClick && !disabled ? 'hover:bg-white/4 active:bg-white/6 cursor-pointer' : ''}`
   if (onClick && !disabled) {
     return (
       <button type="button" onClick={onClick} className={cls}>
@@ -103,9 +121,10 @@ export function SettingsSection({
   )
 }
 
-// Global back-button rule: prominent icon-only 48px circle, no text
-// naming the previous page next to it. Every screen uses this one
-// button — the screen title stays beside it, the parent-page label
+// Global back-button rule: a BARE icon, no plate/circle behind it —
+// the circle background is gone app-wide (detail, Settings,
+// everywhere). The 48px tap target stays so it is easily tappable;
+// the screen title stays beside it, the parent-page label
 // ("Settings", "Back", ...) never does.
 export function ProminentBackButton({ onBack }: { onBack: () => void }) {
   return (
@@ -113,7 +132,7 @@ export function ProminentBackButton({ onBack }: { onBack: () => void }) {
       type="button"
       onClick={onBack}
       aria-label="Back"
-      className="w-12 h-12 shrink-0 rounded-full bg-white/10 border border-white/20 text-white hover:bg-white/20 active:bg-white/25 flex items-center justify-center transition-colors"
+      className="w-12 h-12 shrink-0 flex items-center justify-center text-white"
     >
       <ChevronLeft className="w-7 h-7" strokeWidth={2.5} />
     </button>
@@ -150,7 +169,7 @@ export function SettingsOptionRow({
     <button
       type="button"
       onClick={onSelect}
-      className="w-full min-h-[52px] px-1 py-2.5 flex items-center justify-between gap-3 rounded-xl hover:bg-white/[0.04] active:bg-white/[0.06] transition-colors text-left"
+      className="w-full min-h-[52px] px-1 py-2.5 flex items-center justify-between gap-3 rounded-xl hover:bg-white/4 active:bg-white/6 transition-colors text-left"
     >
       <span className="min-w-0">
         <span className="block text-sm text-white">{label}</span>
