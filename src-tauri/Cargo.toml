@@ -1,6 +1,6 @@
 [package]
 name = "moviebox-ui"
-version = "1.0.4"
+version = "1.1.0"
 description = "Dark minimal Rust-based UI for Playora"
 authors = ["Playora"]
 edition = "2021"
