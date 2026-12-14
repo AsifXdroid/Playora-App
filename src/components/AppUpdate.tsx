@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { ChevronDown, Download, ExternalLink } from 'lucide-react'
 import { AppUpdateInfo, formatBytes } from '../api/moviebox'
 import { GlassCard } from './liquid-glass/glass-card'
+import { GlassButton } from './liquid-glass/glass-button'
 import { SettingsNote, SettingsRow, SettingsSection, SettingsSwitch } from './SettingsList'
 
 export interface AppUpdateCardProps {
@@ -154,10 +155,12 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
           <div className="pt-2 space-y-2">
             {info.apk_url ? (
               !downloadedPath ? (
-                <button
+                <GlassButton
+                  size="lg"
+                  material="tinted"
                   onClick={onDownload}
                   disabled={downloading}
-                  className="w-full h-12 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-sm font-medium inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                  className="w-full bg-white text-[#08090A] hover:bg-zinc-200"
                 >
                   {downloading ? (
                     <span aria-hidden="true" className="loader loader--sm shrink-0" />
@@ -165,12 +168,14 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
                     <Download className="w-4 h-4" />
                   )}
                   Download update
-                </button>
+                </GlassButton>
               ) : (
-                <button
+                <GlassButton
+                  size="lg"
+                  material="tinted"
                   onClick={onInstall}
                   disabled={installing}
-                  className="w-full h-12 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-sm font-medium inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                  className="w-full bg-white text-[#08090A] hover:bg-zinc-200"
                 >
                   {installing ? (
                     <span aria-hidden="true" className="loader loader--sm shrink-0" />
@@ -182,18 +187,20 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
                     : info.install_mode === 'installer'
                       ? 'Open Installer'
                       : 'Install update'}
-                </button>
+                </GlassButton>
               )
             ) : info.release_url ? (
-              <a
-                href={info.release_url}
-                target="_blank"
-                rel="noreferrer"
-                className="w-full h-12 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-sm font-medium inline-flex items-center justify-center gap-2"
+              <GlassButton
+                size="lg"
+                material="tinted"
+                asChild
+                className="w-full bg-white text-[#08090A] hover:bg-zinc-200"
               >
-                <ExternalLink className="w-4 h-4" />
-                Open Release
-              </a>
+                <a href={info.release_url} target="_blank" rel="noreferrer">
+                  <ExternalLink className="w-4 h-4" />
+                  Open Release
+                </a>
+              </GlassButton>
             ) : null}
             {needsInstallPermission && (
               <button
@@ -304,15 +311,16 @@ export function UpdateNotificationPopup(props: UpdateNotificationPopupProps) {
             </p>
           </div>
           {bullets.length > 0 && (
-            <button
+            <GlassButton
+              size="sm"
               type="button"
               aria-label={expanded ? 'Hide changes' : 'Show changes'}
               aria-expanded={expanded}
               onClick={() => setExpanded((v) => !v)}
-              className="w-8 h-8 rounded-full liquid-glass-pill flex items-center justify-center shrink-0"
+              className="w-8 !px-0 shrink-0"
             >
               <ChevronDown className={`w-4 h-4 transition-transform ${expanded ? 'rotate-180' : ''}`} />
-            </button>
+            </GlassButton>
           )}
         </div>
         {expanded && bullets.length > 0 && (
@@ -334,17 +342,22 @@ export function UpdateNotificationPopup(props: UpdateNotificationPopupProps) {
           </div>
         )}
         <div className="flex gap-2">
-          <button onClick={props.onIgnore} disabled={busy} className="h-10 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100 disabled:opacity-50">
+          <GlassButton onClick={props.onIgnore} disabled={busy} className="text-zinc-100">
             Ignore
-          </button>
-          <button onClick={props.onUpdate} disabled={busy} className="h-10 px-5 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60">
+          </GlassButton>
+          <GlassButton
+            material="tinted"
+            onClick={props.onUpdate}
+            disabled={busy}
+            className="bg-white text-[#08090A] hover:bg-zinc-200"
+          >
             {busy ? <span aria-hidden="true" className="loader loader--sm shrink-0" /> : <Download className="w-3.5 h-3.5" />}
             {props.installing ? 'Installing…' : props.downloading ? 'Downloading…' : 'Update'}
-          </button>
+          </GlassButton>
           {props.needsInstallPermission && (
-            <button onClick={props.onOpenInstallSettings} className="h-10 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100">
+            <GlassButton onClick={props.onOpenInstallSettings} className="text-zinc-100">
               Allow installs
-            </button>
+            </GlassButton>
           )}
         </div>
       </GlassCard>
