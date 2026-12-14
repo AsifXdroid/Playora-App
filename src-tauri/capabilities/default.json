@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Default capabilities: allow the frontend to listen for app-update progress events.",
   "windows": ["main"],
-  "permissions": ["core:event:default"]
+  "permissions": ["core:event:default", "core:window:allow-set-fullscreen", "core:window:allow-is-fullscreen"]
 }
