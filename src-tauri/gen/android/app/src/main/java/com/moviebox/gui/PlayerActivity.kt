@@ -70,6 +70,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
+import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
 import java.io.File
 import java.util.Locale
@@ -349,7 +350,7 @@ class PlayerActivity : AppCompatActivity() {
 
   /**
    * True transparent Liquid Glass surface inspired by liquidglassdesign.com:
-   * diagonal specular highlight + subtle frosted dark body + 1dp luminous rim.
+   * diagonal specular highlight + translucent dark body + 1dp luminous rim.
    */
   private fun glassSurfaceDrawable(
     radiusDp: Int,
@@ -406,6 +407,25 @@ class PlayerActivity : AppCompatActivity() {
       setPadding(dp(13), dp(7), dp(13), dp(7))
       background = glassSurfaceDrawable(999)
       setShadowLayer(4f, 0f, 1f, 0x66000000)
+      setOnClickListener { onClick() }
+    }
+  }
+
+  // Back button: a BARE icon, no plate behind it (user 2026-12-14:
+  // the icon is already big enough — the circle plate under it was
+  // the problem). 48dp touch target, glyph size unchanged (16sp),
+  // white with a soft shadow so it stays readable over bright
+  // video. Only the back button is bare; the other top-bar buttons
+  // keep their glass plates.
+  private fun makeBareBackButton(onClick: () -> Unit): TextView {
+    return TextView(this).apply {
+      text = "←"
+      textSize = 16f
+      setTextColor(Color.WHITE)
+      setTypeface(null, Typeface.BOLD)
+      gravity = Gravity.CENTER
+      setShadowLayer(6f, 0f, 1f, 0x88000000.toInt())
+      layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
       setOnClickListener { onClick() }
     }
   }
@@ -514,14 +534,28 @@ class PlayerActivity : AppCompatActivity() {
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_settings)?.visibility = View.GONE
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_fullscreen)?.visibility = View.GONE
 
-    // Shift ExoPlayer's progress bar (exo_progress) AND bottom bar (exo_bottom_bar) up
-    // cleanly so there is zero overlap between the scrubber, timestamps, and episodeBar.
+    // Restyle ExoPlayer's controller to the new glass look (dark
+    // translucent surfaces, white icons/text). The progress bar
+    // (exo_progress) AND bottom bar (exo_bottom_bar) are shifted up
+    // so there is zero overlap between the scrubber, timestamps, and episodeBar.
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_progress)?.let { progress ->
       (progress.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
         lp.bottomMargin = dp(112)
         lp.leftMargin = dp(20)
         lp.rightMargin = dp(20)
         progress.layoutParams = lp
+      }
+      // DefaultTimeBar is already white by default (played /
+      // scrubber 0xFFFFFFFF in Media3 1.5.1); set it explicitly so
+      // a library default change can never bring a tint back, and
+      // keep the ad markers white too.
+      (progress as? DefaultTimeBar)?.let { bar ->
+        bar.setPlayedColor(Color.WHITE)
+        bar.setBufferedColor(0xCCFFFFFF.toInt())
+        bar.setUnplayedColor(0x33FFFFFF)
+        bar.setScrubberColor(Color.WHITE)
+        bar.setAdMarkerColor(Color.WHITE)
+        bar.setPlayedAdMarkerColor(0xB3FFFFFF.toInt())
       }
     }
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_bottom_bar)?.let { bar ->
@@ -531,8 +565,27 @@ class PlayerActivity : AppCompatActivity() {
         lp.rightMargin = dp(18)
         bar.layoutParams = lp
       }
-      bar.background = null
-      bar.setPadding(dp(4), 0, dp(4), 0)
+      // Dark glass strip behind the timestamps instead of the
+      // stock black bar (was: background = null).
+      bar.background = glassSurfaceDrawable(18)
+      bar.setPadding(dp(10), 0, dp(10), 0)
+    }
+    // Timestamps in white on the glass strip.
+    playerView.findViewById<TextView>(androidx.media3.ui.R.id.exo_position)
+      ?.setTextColor(Color.WHITE)
+    playerView.findViewById<TextView>(androidx.media3.ui.R.id.exo_duration)
+      ?.setTextColor(Color.WHITE)
+    // Centre controls (play/pause, ±10s) float on one dark glass
+    // pill so the white icons stay readable over bright video.
+    playerView.findViewById<View>(androidx.media3.ui.R.id.exo_center_controls)?.let { center ->
+      center.background = glassSurfaceDrawable(999, elevated = true)
+      listOf(
+        androidx.media3.ui.R.id.exo_play_pause,
+        androidx.media3.ui.R.id.exo_rew,
+        androidx.media3.ui.R.id.exo_ffwd,
+      ).forEach { id ->
+        center.findViewById<ImageView>(id)?.setColorFilter(Color.WHITE)
+      }
     }
 
     // --- Top Bar (Back + Title + Settings ⚙) ---
@@ -551,7 +604,7 @@ class PlayerActivity : AppCompatActivity() {
       )
     }
 
-    val backBtn = makeIconGlassButton("←") { finish() }
+    val backBtn = makeBareBackButton { finish() }
 
     titleView = TextView(this).apply {
       text = videoTitle
@@ -871,7 +924,7 @@ class PlayerActivity : AppCompatActivity() {
     val closeBtn = TextView(this).apply {
       text = "✕"
       textSize = 13f
-      setTextColor(Color.parseColor("#CBD5E1"))
+      setTextColor(Color.WHITE)
       setPadding(dp(8), dp(2), dp(4), dp(2))
       setOnClickListener { toggleSettingsSheet(forceClose = true) }
     }
@@ -885,7 +938,7 @@ class PlayerActivity : AppCompatActivity() {
         textSize = 10f
         letterSpacing = 0.08f
         setTypeface(null, Typeface.BOLD)
-        setTextColor(Color.parseColor("#94A3B8"))
+        setTextColor(Color.parseColor("#E6ECF8"))
         setPadding(0, dp(6), 0, dp(4))
       })
     }
