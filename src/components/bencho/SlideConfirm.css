@@ -5,9 +5,10 @@
    Colours come from the --bencho-* tokens in src/index.css. */
 
 /* ══ Slide to confirm ══════════════════════════════════════
-   A handle crossing a track, and on commit the handle IS the
-   confirmation — it unfurls leftward and fills what it crossed.
-   See SlideConfirm.tsx for why the right edge stays put. */
+   A handle crossing a track, and on commit the track collapses
+   to a circle and a tick draws in — the confirmation. See
+   SlideConfirm.tsx for why the handle is clipped away and the
+   wash is what paints the circle. */
 .sld {
   box-sizing: border-box;
   font-family: var(--bencho-font-ui);
@@ -18,12 +19,21 @@
   width: 100%;
   height: 100%;
   box-sizing: border-box;
+  /* ── the done morph clips ────────────────────────────────
+     On commit the track narrows to a circle; without clipping
+     the handle (parked at the far end) and the label would
+     stick out past the circle's edges. Everything the morph
+     needs to hide — handle, wash ends, label — lives inside
+     the track's own bounds during the drag, so clipping costs
+     nothing there: the 1.03 swell overflows ~0.7px and stays
+     inside the 4px inset. */
+  overflow: hidden;
   /* ── the track is the SLAB, the handle is the INK ─────────
      Slab and ink is the pair the liquid toggle uses and it
      inverts from one rule: white track with a near-black
      handle in light, near-black track with a light handle in
-     dark. And on commit the handle fills the track, so the
-     confirmed state is a solid ink pill in both. */
+     dark. And on commit the wash fills the collapsed track, so
+     the confirmed state is a solid ink circle in both. */
   background: var(--bencho-fill-slab, var(--bencho-card));
   /* the drag is the component; the browser may not take the
      gesture for panning */
@@ -122,22 +132,29 @@
 
 .sld-track[data-held] .sld-grip { cursor: grabbing; }
 
-/* ── two contents, both ABSOLUTE ────────────────────────────
-   Stacked so neither has to make room for the other and the
-   handle's width is free to be whatever the morph says it is.
+/* ── the done tick, ABSOLUTE ───────────────────────────────
+   It fills the track and centres its own content, so it is
+   centred in the circle at every width the morph passes
+   through. Slab-coloured: it sits on the ink circle the wash
+   leaves behind when the track has collapsed. Above the grip,
+   which is clipped away underneath it. */
+.sld-tick {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--bencho-fill-slab, var(--bencho-card));
+  z-index: 3;
+  pointer-events: none;}
 
-   They were one grid cell, and that put the arrow 21.3px right
-   of the handle's centre. "Confirmed" is 59px wide and the
-   resting handle is 42, so the shared track was wider than the
-   box holding it — and an overflowing grid item resolves
-   `center` to `start`, which shoved both to one side. The same
-   rule caught the carousel inside the Pro sheet.
-
-   Absolute with `inset: 0` has no such rule: each fills the
-   handle and centres its own content, at every width the morph
-   passes through, and neither can size the handle. */
-.sld-arrow,
-.sld-done {
+/* ── the arrow, ABSOLUTE ───────────────────────────────────
+   It fills the handle and centres its own content, at every
+   width the morph passes through, and it cannot size the
+   handle. (It was one grid cell with the done word, and that
+   put the arrow 21.3px right of the handle's centre — the
+   done word is gone now, replaced by the tick above.) */
+.sld-arrow {
   position: absolute;
   inset: 0;
   display: flex;
@@ -151,5 +168,5 @@
   pointer-events: none;}
 
 @media (prefers-reduced-motion: reduce) {
-  .sld-done { transition-duration: 160ms; }
+  .sld-tick { transition-duration: 160ms; }
 }
