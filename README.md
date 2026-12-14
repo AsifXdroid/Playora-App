@@ -5,9 +5,9 @@
     <strong>Cross-platform streaming, torrent playback, Live TV, and offline media app built with Tauri 2, React, Rust, and Android Media3.</strong>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/version-1.0.4-white?style=flat-square" alt="Version 1.0.4" />
+    <img src="https://img.shields.io/badge/version-1.1.0-white?style=flat-square" alt="Version 1.1.0" />
     <img src="https://img.shields.io/badge/Tauri-2.x-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri 2" />
-    <img src="https://img.shields.io/badge/React-18-61DAFB?style=flat-square&logo=react&logoColor=black" alt="React 18" />
+    <img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black" alt="React 19" />
     <img src="https://img.shields.io/badge/Rust-1.92%2B-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
     <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20Android-34D399?style=flat-square" alt="Platforms" />
   </p>
