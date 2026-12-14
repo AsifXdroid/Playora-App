@@ -128,7 +128,7 @@ import {
   GlassDropdownMenuItem,
   GlassDropdownMenuTrigger,
 } from './components/liquid-glass/glass-dropdown-menu'
-import { GlassToaster, toast } from './components/liquid-glass/glass-toast'
+import { SileoToaster, toast } from './components/sileo-toast'
 import { MagneticButton } from './components/beui/magnetic-button'
 import { SlideConfirm } from './components/bencho/SlideConfirm'
 import { PopInNumber } from './components/PopInNumber'
@@ -1575,6 +1575,9 @@ export default function App() {
   const previewOnly = releases.length > 0 && releases.every(isPreviewRelease)
   const [selectedSubtitle, setSelectedSubtitle] = useState<SubtitleOption | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
+  // Episodes popup: the episode list lives in a sheet like the
+  // source picker, not as a long inline grid on the detail page.
+  const [episodesOpen, setEpisodesOpen] = useState(false)
   const [launchingPlayer, setLaunchingPlayer] = useState(false)
 
   // User data & Settings
@@ -1861,9 +1864,10 @@ export default function App() {
   const programmaticBackRef = useRef(false)
   const prevKeyboardOpenRef = useRef(false)
 
-  // Toasts are the kit's GlassToaster (one host near the root, below);
-  // showToast keeps its old call signature so every call site is
-  // unchanged — it just hands the message to the kit's queue.
+  // Toasts are Sileo now (one host near the root, below), re-themed
+  // to the app's liquid glass; showToast keeps its old call
+  // signature so every call site is unchanged — it just hands the
+  // message to Sileo's queue.
   const showToast = (msg: string) => {
     toast(msg)
   }
@@ -4479,6 +4483,7 @@ export default function App() {
       else if (confirmAction) { confirmAction.onCancel?.(); setConfirmAction(null) }
         else if (magnetNoApp) setMagnetNoApp(false)
         else if (drawerOpen) setDrawerOpen(false)
+        else if (episodesOpen) setEpisodesOpen(false)
         else if (selectedCatalog && !detailParked) closeDetail()
         else if (detailParked) {
           // Back from another tab returns to the parked movie, not
@@ -4507,7 +4512,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [cmdOpen, cmdResults, cmdIndex, drawerOpen, selectedCatalog, detailParked, detailOrigin, page, settingsView, isMobileViewport, homeFocused, keyboardOpen, homeQuery, browseSearchOpen, browseFilter, magnetNoApp, confirmAction])
+  }, [cmdOpen, cmdResults, cmdIndex, drawerOpen, episodesOpen, selectedCatalog, detailParked, detailOrigin, page, settingsView, isMobileViewport, homeFocused, keyboardOpen, homeQuery, browseSearchOpen, browseFilter, magnetNoApp, confirmAction])
 
   const filteredBrowseItems = useMemo(() => {
     // A Browse query shows the unified all-sources search results (the
@@ -4643,7 +4648,7 @@ export default function App() {
       programmaticBackRef.current = true
       window.history.back()
     }
-  }, [downloadSheetOpen, magnetNoApp, confirmAction, drawerOpen, selectedCatalog, detailParked, detailOrigin, mobileSearchActive, browseSearchOpen, page, settingsView, browseFilter])
+  }, [downloadSheetOpen, magnetNoApp, confirmAction, drawerOpen, episodesOpen, selectedCatalog, detailParked, detailOrigin, mobileSearchActive, browseSearchOpen, page, settingsView, browseFilter])
 
   useEffect(() => {
     const onPopState = () => {
@@ -4659,6 +4664,7 @@ export default function App() {
       if (confirmAction) { confirmAction.onCancel?.(); setConfirmAction(null) }
       else if (magnetNoApp) setMagnetNoApp(false)
       else if (drawerOpen) setDrawerOpen(false)
+      else if (episodesOpen) setEpisodesOpen(false)
       else if (selectedCatalog && !detailParked) closeDetail()
       else if (detailParked) {
         // Back to the parked movie: reverse slide (item 8).
@@ -4680,7 +4686,7 @@ export default function App() {
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
-  }, [downloadSheetOpen, magnetNoApp, confirmAction, drawerOpen, selectedCatalog, detailParked, detailOrigin, mobileSearchActive, browseSearchOpen, page, settingsView, browseFilter])
+  }, [downloadSheetOpen, magnetNoApp, confirmAction, drawerOpen, episodesOpen, selectedCatalog, detailParked, detailOrigin, mobileSearchActive, browseSearchOpen, page, settingsView, browseFilter])
 
   const activeSeasons = details?.seasons ?? []
   const currentSeasonObj = activeSeasons.find((s) => s.number === selectedSeason) ?? activeSeasons[0]
@@ -4961,10 +4967,28 @@ export default function App() {
         <AnimatePresence mode="wait" custom={navDir} initial={false}>
           {selectedCatalog && !detailParked ? (
             /* Detail View */
-            <motion.div key={viewKey} variants={PAGE_VARIANTS} custom={navDir} initial="enter" animate="center" exit="exit" transition={PAGE_VARIANT_TRANSITION} className="max-w-4xl w-full min-w-0 mx-auto pt-8 pb-10 sm:pb-0">
+            <motion.div key={viewKey} variants={PAGE_VARIANTS} custom={navDir} initial="enter" animate="center" exit="exit" transition={PAGE_VARIANT_TRANSITION} className="relative max-w-4xl w-full min-w-0 mx-auto pt-8 pb-10 sm:pb-0">
+              {/* Poster as the top-half background: the cover fills
+                  the top of the page down to the title, then grades
+                  into the solid page colour below — the
+                  music-player look (cover on top, solid colour
+                  below). The poster card below stays as it is. */}
+              {(details?.poster_url ?? selectedCatalog.poster_url) && (
+                <div
+                  aria-hidden
+                  className="pointer-events-none absolute inset-x-0 top-0 -mx-4 sm:-mx-6 h-[360px] sm:h-[420px] overflow-hidden"
+                >
+                  <img
+                    src={details?.poster_url ?? selectedCatalog.poster_url ?? undefined}
+                    alt=""
+                    className="w-full h-full object-cover object-top"
+                  />
+                  <div className="absolute inset-0 bg-gradient-to-b from-black/25 via-black/10 to-[#08090A]" />
+                </div>
+              )}
               {/* Prominent icon-only back button (global rule) — no
                   "Back" / parent-page text next to it. */}
-              <div className="mb-6">
+              <div className="relative z-10 mb-6">
                 <ProminentBackButton onBack={closeDetail} />
               </div>
 
@@ -4972,7 +4996,7 @@ export default function App() {
                   (item 8). Poster + info sit directly on the page; the
                   small surfaces that remain (picker rows, Play, menu)
                   carry the glass style. */}
-              <div className="min-w-0">
+              <div className="relative z-10 min-w-0">
                 {/* items-stretch (not items-center) on mobile: with a
                     column flex, items-center sizes the text column to
                     its max-content — the unwrapped single-line width of
@@ -5062,48 +5086,63 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* Season & Episode Picker for Series */}
+                    {/* Episodes trigger: a compact pill showing the
+                        current episode — the list itself lives in a
+                        popup (same sheet style as the source picker),
+                        so a long series no longer eats the page. */}
                     {activeSeasons.length > 0 && (
-                      <div className="mt-5 space-y-2.5 min-w-0 max-w-full">
-                        <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">
-                          {activeSeasons.map((s) => (
-                            <button
-                              key={s.number}
-                              onClick={() =>
-                                handleEpisodeSelect(s.number, s.episodes[0]?.number ?? 1)
-                              }
-                              className={`px-3 py-1 rounded-full text-xs font-mono transition-colors ${
-                                selectedSeason === s.number
-                                  ? 'bg-white text-[#08090A] font-medium'
-                                  : 'bg-white/6 text-[#8A8F98] hover:text-white'
-                              }`}
-                            >
-                              S{String(s.number).padStart(2, '0')}
-                            </button>
-                          ))}
-                        </div>
-                        {currentSeasonObj && (
-                          <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto overflow-x-hidden pr-1 min-w-0 max-w-full">
-                            {currentSeasonObj.episodes.map((ep) => (
-                              <button
-                                key={ep.number}
-                                onClick={() =>
-                                  handleEpisodeSelect(currentSeasonObj.number, ep.number)
-                                }
-                                title={ep.title ?? `Episode ${ep.number}`}
-                                className={`px-2.5 py-1 rounded-[10px] text-[11px] font-mono transition-colors ${
-                                  selectedEpisode === ep.number
-                                    ? 'bg-white/20 text-white border border-white/[0.28]'
-                                    : 'bg-white/4 text-[#8A8F98] hover:text-white'
-                                }`}
-                              >
-                                E{String(ep.number).padStart(2, '0')}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
+                      <button
+                        onClick={() => setEpisodesOpen(true)}
+                        className="mt-5 w-full min-w-0 bg-neutral-900 text-white rounded-[14px] border border-white/12 px-4 py-3 flex items-center justify-between gap-3 hover:bg-white/8 transition-colors"
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <span className="text-xs font-medium shrink-0">Episodes</span>
+                          <span className="text-xs text-[#8A8F98] truncate">
+                            · S{String(selectedSeason).padStart(2, '0')} · E
+                            {String(selectedEpisode).padStart(2, '0')}
+                            {currentSeasonObj
+                              ? ` · ${currentSeasonObj.episodes.length} episodes`
+                              : ''}
+                          </span>
+                        </span>
+                        <ChevronDown className="w-4 h-4 shrink-0 text-[#8A8F98]" />
+                      </button>
                     )}
+
+                    {/* Best suggestion, ABOVE Play: which provider and
+                        quality to watch, seen first — it used to sit
+                        beneath everything and was never noticed. Same
+                        row, same behaviour, only the position moved. */}
+                    {(() => {
+                      const best = bestOverallRelease([
+                        releases,
+                        ...providerOptions.map((c) => c.releases),
+                      ])
+                      if (!best || best === selectedRelease) return null
+                      const owner = providerOptions.find((c) =>
+                        c.releases.includes(best),
+                      )
+                      return (
+                        <button
+                          onClick={() => {
+                            if (owner) handlePickCandidateRelease(owner, best)
+                            else setSelectedRelease(best)
+                          }}
+                          className="mt-4 w-full text-left rounded-[14px] border border-white/25 bg-white/[0.07] px-4 py-3 flex items-center gap-3 hover:bg-white/12 transition-colors"
+                        >
+                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/15 text-white shrink-0">
+                            Best
+                          </span>
+                          <span className="flex-1 min-w-0 text-xs text-white/90 truncate">
+                            {providerLabel(owner?.provider ?? servedBy)} ·{' '}
+                            {best.quality ?? 'Auto'} · {formatBytes(best.size_bytes)}
+                            {best.language ? ` · ${best.language}` : ''}
+                            {isTorrentRelease(best) ? ' · Torrent' : ''}
+                          </span>
+                          <span className="text-[11px] text-white shrink-0">Use</span>
+                        </button>
+                      )
+                    })()}
 
                     {/* Play row: Play directly below the description
                         (refined item 8) — just "Play", nothing about
@@ -5229,37 +5268,6 @@ export default function App() {
                         </motion.span>
                       </GlassButton>
                     </div>
-
-                    {(() => {
-                      const best = bestOverallRelease([
-                        releases,
-                        ...providerOptions.map((c) => c.releases),
-                      ])
-                      if (!best || best === selectedRelease) return null
-                      const owner = providerOptions.find((c) =>
-                        c.releases.includes(best),
-                      )
-                      return (
-                        <button
-                          onClick={() => {
-                            if (owner) handlePickCandidateRelease(owner, best)
-                            else setSelectedRelease(best)
-                          }}
-                          className="mt-4 w-full text-left rounded-[14px] border border-white/25 bg-white/[0.07] px-4 py-3 flex items-center gap-3 hover:bg-white/12 transition-colors"
-                        >
-                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/15 text-white shrink-0">
-                            Best
-                          </span>
-                          <span className="flex-1 min-w-0 text-xs text-white/90 truncate">
-                            {providerLabel(owner?.provider ?? servedBy)} ·{' '}
-                            {best.quality ?? 'Auto'} · {formatBytes(best.size_bytes)}
-                            {best.language ? ` · ${best.language}` : ''}
-                            {isTorrentRelease(best) ? ' · Torrent' : ''}
-                          </span>
-                          <span className="text-[11px] text-white shrink-0">Use</span>
-                        </button>
-                      )
-                    })()}
 
                     {/* Landed switch, in plain words (§4 visibility): the
                         transient "Checking Dramachi…" line is gone by now,
@@ -6080,14 +6088,16 @@ export default function App() {
               <AnimatePresence>
                 {browseSearchOpen && (
                   <motion.div
-                    // Pops out of the magnifier icon (item 6): the bar
-                    // grows rightward from its left edge — under the
-                    // icon in the corner — like the glass menus grow
-                    // out of their trigger. Not the old fade-slide down.
-                    style={{ transformOrigin: 'left center' }}
-                    initial={{ opacity: 0, scaleX: 0.12 }}
-                    animate={{ opacity: 1, scaleX: 1 }}
-                    exit={{ opacity: 0, scaleX: 0.12 }}
+                    // Zooms out of the magnifier icon: the bar scales
+                    // up from a dot at its top-left corner — directly
+                    // under the icon in the corner — like the glass
+                    // menus grow out of their trigger. Uniform scale,
+                    // NOT scaleX: a one-axis stretch reads as a side
+                    // slide, which is what the user corrected.
+                    style={{ transformOrigin: 'left top' }}
+                    initial={{ opacity: 0, scale: 0.2 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    exit={{ opacity: 0, scale: 0.2 }}
                     transition={SPRING_SOFT}
                   >
                     <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} refract={false} className="shrink-0">
@@ -7752,6 +7762,97 @@ export default function App() {
             </motion.div>
           </>
         )}
+
+        {/* Episodes popup: same sheet style as the source picker
+            (backdrop + glass card, h-[70vh] on mobile). Seasons on
+            top, episodes of the current season below; the current
+            episode is marked, and picking one selects it exactly
+            as the old inline grid did — then the sheet closes. */}
+        {episodesOpen && selectedCatalog && (
+          <>
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setEpisodesOpen(false)}
+              className="fixed inset-0 z-30 bg-black/40 backdrop-blur-[2px]"
+            />
+            <motion.div
+              initial={{ opacity: 0, y: 24, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 24, scale: 0.96 }}
+              transition={SPRING_SOFT}
+              className="fixed inset-x-3 bottom-20 top-auto h-[70vh] sm:inset-y-4 sm:right-4 sm:left-auto sm:w-80 sm:h-auto z-40"
+            >
+              <GlassCard className="h-full p-5 flex flex-col rounded-[30px]">
+                <div className="flex flex-col h-full min-h-0">
+                  <div className="flex items-center justify-between pb-3 border-b border-white/8">
+                    <span className="text-xs font-medium text-white">Episodes</span>
+                    <button
+                      onClick={() => setEpisodesOpen(false)}
+                      className="text-[#8A8F98] hover:text-white transition-colors"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex-1 min-h-0 overflow-y-auto py-4 space-y-5">
+                    <div>
+                      <p className="font-mono text-[10px] uppercase tracking-wider text-[#8A8F98] mb-2">
+                        Season
+                      </p>
+                      <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">
+                        {activeSeasons.map((s) => (
+                          <button
+                            key={s.number}
+                            onClick={() =>
+                              handleEpisodeSelect(s.number, s.episodes[0]?.number ?? 1)
+                            }
+                            className={`px-3 py-1 rounded-full text-xs font-mono transition-colors ${
+                              selectedSeason === s.number
+                                ? 'bg-white text-[#08090A] font-medium'
+                                : 'bg-white/6 text-[#8A8F98] hover:text-white'
+                            }`}
+                          >
+                            S{String(s.number).padStart(2, '0')}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {currentSeasonObj && (
+                      <div>
+                        <p className="font-mono text-[10px] uppercase tracking-wider text-[#8A8F98] mb-2">
+                          S{String(currentSeasonObj.number).padStart(2, '0')} ·{' '}
+                          {currentSeasonObj.episodes.length} episodes
+                        </p>
+                        <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">
+                          {currentSeasonObj.episodes.map((ep) => (
+                            <button
+                              key={ep.number}
+                              onClick={() => {
+                                handleEpisodeSelect(currentSeasonObj.number, ep.number)
+                                setEpisodesOpen(false)
+                              }}
+                              title={ep.title ?? `Episode ${ep.number}`}
+                              className={`px-2.5 py-1 rounded-[10px] text-[11px] font-mono transition-colors ${
+                                selectedEpisode === ep.number
+                                  ? 'bg-white/20 text-white border border-white/[0.28]'
+                                  : 'bg-white/4 text-[#8A8F98] hover:text-white'
+                              }`}
+                            >
+                              E{String(ep.number).padStart(2, '0')}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </GlassCard>
+            </motion.div>
+          </>
+        )}
       </AnimatePresence>
 
       {/* Global Cmd+K Command Palette */}
@@ -7852,7 +7953,7 @@ export default function App() {
           banner that slides down from the top, clear of the status
           bar and the page header, and never covers the bottom of
           the screen. showToast() feeds it. */}
-      <GlassToaster side="top" align="center" offset={72} />
+      <SileoToaster />
 
       {/* Slide-to-download flight (item 2): the download icon rises
           from the slide's end, flies to the Downloads nav icon and lands
