@@ -48,6 +48,12 @@ leaky-bucket = "=1.1.0"
 x11-dl = "2"
 raw-window-handle = "0.6"
 
+[target.'cfg(target_os = "android")'.dependencies]
+# Download notification action button → Rust, via JNI (the path
+# Tauri's mobile-plugin docs bless for Kotlin→Rust calls — see the
+# DownloadActionBridge export in src/lib.rs).
+jni = "0.21"
+
 # Size: LTO + one codegen unit + stripped symbols shrink the native
 # library a lot. (panic stays unwind — abort would take the whole app
 # down on any Rust panic.)
