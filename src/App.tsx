@@ -6558,8 +6558,7 @@ export default function App() {
                       Active Queue ({downloads.length})
                     </h2>
                   </div>
-                  <LiquidGlass radius={26} bezelWidth={18} refract>
-                    <div className="divide-y divide-white/[0.06]">
+                  <div className="divide-y divide-white/[0.06]">
                       {downloads.map((dl) => {
                         const isDownloading = dl.status === 'Downloading'
                         const isPausedOrFailed =
@@ -6734,7 +6733,6 @@ export default function App() {
                         )
                       })}
                     </div>
-                  </LiquidGlass>
                 </section>
               )}
 
@@ -6778,12 +6776,9 @@ export default function App() {
                     {localLibrary
                       .filter((f) => libFilter === 'all' || f.category === libFilter)
                       .map((file) => (
-                        <LiquidGlass
+                        <div
                           key={file.path}
-                          radius={22}
-                          bezelWidth={16}
-                          className="p-4 flex flex-col justify-between gap-4"
-                          refract
+                          className="rounded-[22px] bg-white/[0.03] p-4 flex flex-col justify-between gap-4"
                         >
                           <div className="flex items-start gap-3.5">
                             <DownloadTile title={file.group || file.title} />
@@ -6869,15 +6864,15 @@ export default function App() {
                               </button>
                             </div>
                           </div>
-                        </LiquidGlass>
+                        </div>
                       ))}
                   </div>
                 ) : (
-                  <LiquidGlass radius={26} bezelWidth={18} className="p-10 text-center" refract>
+                  <div className="p-10 text-center">
                     <p className="text-xs text-[#8A8F98]">
                       No downloaded movies or series yet.
                     </p>
-                  </LiquidGlass>
+                  </div>
                 )}
               </section>
             </motion.div>
