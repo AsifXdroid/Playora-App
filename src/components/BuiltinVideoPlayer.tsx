@@ -22,6 +22,8 @@ import {
 } from 'lucide-react'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
+  builtinMpvCommand,
+  builtinMpvState,
   type BuiltinPlayPayload,
   type BuiltinQualityOption,
   type PlayerPrefs,
@@ -240,11 +242,12 @@ function formatTrackLabel(lang: string | null, title: string | null, fallback: s
 // bar would remount on every timeupdate.
 const PlayerBar: React.FC<{
   surface: BuiltinPlayerCustomConfig['surface']
+  nativeVideo?: boolean
   radius?: number
   className?: string
   children: React.ReactNode
-}> = ({ surface, radius = 999, className = '', children }) => {
-  if (surface === 'glass') {
+}> = ({ surface, nativeVideo = false, radius = 999, className = '', children }) => {
+  if (surface === 'glass' && !nativeVideo) {
     return (
       <GlassCard
         className={`${radius >= 100 ? 'rounded-full' : 'rounded-[18px]'} ${className}`}
@@ -254,10 +257,16 @@ const PlayerBar: React.FC<{
     )
   }
   const fallback =
-    surface === 'solid'
-      ? 'bg-[#0C0E12]/95 border border-white/15'
-      : 'bg-black/45 border border-white/10'
-  return <div className={`${fallback} ${className}`}>{children}</div>
+    surface === 'glass'
+      ? 'bg-[#0B0D12]/72 backdrop-blur-lg border border-white/15 shadow-[0_18px_48px_rgba(0,0,0,0.65)]'
+      : surface === 'solid'
+        ? 'bg-[#0C0E12]/95 border border-white/15'
+        : 'bg-black/45 backdrop-blur-md border border-white/10'
+  return (
+    <div className={`${radius >= 100 ? 'rounded-full' : 'rounded-[18px]'} ${fallback} ${className}`}>
+      {children}
+    </div>
+  )
 }
 
 interface BuiltinVideoPlayerProps {
@@ -283,6 +292,8 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
   onUpdatePrefs,
   onProgressSaved,
 }) => {
+  const isLibmpv = session.backend === 'libmpv'
+  const eofHandledRef = useRef(false)
   const containerRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const hlsRef = useRef<Hls | null>(null)
@@ -467,7 +478,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
 
   // Probe stream metadata (duration, MKV audio/sub tracks) via ffprobe endpoint
   useEffect(() => {
-    if (!activeProbeUrl || session.is_live) return
+    if (isLibmpv || !activeProbeUrl || session.is_live) return
     let cancelled = false
     fetch(activeProbeUrl)
       .then((r) => (r.ok ? r.json() : null))
@@ -612,6 +623,12 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
   // routes straight to the speakers, so no WebAudio work runs for
   // normal listening at all.
   useEffect(() => {
+    if (isLibmpv) {
+      const clampedPct = Math.max(0, Math.min(200, volumePct))
+      void builtinMpvCommand('set_volume', clampedPct).catch(() => {})
+      void builtinMpvCommand('set_mute', muted).catch(() => {})
+      return
+    }
     const video = videoRef.current
     if (!video) return
     const clampedPct = Math.max(0, Math.min(200, volumePct))
@@ -663,14 +680,49 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
         // Fallback if WebAudio blocked on this stream
       }
     }
-  }, [volumePct, muted])
+  }, [isLibmpv, volumePct, muted])
 
   // Apply playback speed
   useEffect(() => {
+    if (isLibmpv) {
+      void builtinMpvCommand('set_speed', speed).catch(() => {})
+      return
+    }
     if (videoRef.current) {
       videoRef.current.playbackRate = speed
     }
-  }, [speed])
+  }, [isLibmpv, speed])
+
+  // Sync subtitle selection & visibility to libmpv
+  useEffect(() => {
+    if (!isLibmpv) return
+    if (!captionsEnabled || selectedSubId === 'off') {
+      void builtinMpvCommand('set_sub_visible', false).catch(() => {})
+      return
+    }
+    void builtinMpvCommand('set_sub_visible', true).catch(() => {})
+    if (selectedSubId.startsWith('mpv-')) {
+      const sid = Number.parseInt(selectedSubId.slice(4), 10)
+      if (Number.isFinite(sid)) {
+        void builtinMpvCommand('set_subtitle', sid).catch(() => {})
+      }
+    }
+  }, [isLibmpv, captionsEnabled, selectedSubId])
+
+  // Sync Fit/Zoom/Fill and video color sliders to libmpv
+  useEffect(() => {
+    if (!isLibmpv) return
+    void builtinMpvCommand('set_aspect', custom.aspectMode).catch(() => {})
+  }, [isLibmpv, custom.aspectMode])
+
+  useEffect(() => {
+    if (!isLibmpv) return
+    void builtinMpvCommand('set_color', {
+      brightness: custom.brightness,
+      contrast: custom.contrast,
+      saturation: custom.saturation,
+    }).catch(() => {})
+  }, [isLibmpv, custom.brightness, custom.contrast, custom.saturation])
 
   // Track OS / DOM fullscreen changes
   useEffect(() => {
@@ -683,8 +735,85 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
     return () => document.removeEventListener('fullscreenchange', onFs)
   }, [])
 
-  // Attach playback engine (hls.js / dash.js / native <video> / ffmpeg remux)
+  // Attach playback engine (libmpv GLArea OR hls.js / dash.js / native <video> / ffmpeg remux)
   useEffect(() => {
+    if (isLibmpv) {
+      eofHandledRef.current = false
+      setErrorMsg(null)
+      setBuffering(true)
+      setStartFailed(false)
+      hasDataRef.current = false
+      setHasData(false)
+
+      let cancelled = false
+      let lastAudioSig = ''
+      let lastSubSig = ''
+      const poll = async () => {
+        try {
+          const st = await builtinMpvState()
+          if (cancelled) return
+          setPlaying(!st.paused)
+          setBuffering(st.buffering)
+          setCurrentTime(st.position)
+          if (st.duration > 0) setDuration(st.duration)
+          if (st.position > 0) markDataReceived()
+          if (st.error) {
+            setErrorMsg(st.error)
+            setBuffering(false)
+          }
+          if (st.audio_tracks.length > 0) {
+            const audioSig = st.audio_tracks.map((t) => `${t.id}:${t.title}:${t.lang}`).join('|')
+            if (audioSig !== lastAudioSig) {
+              lastAudioSig = audioSig
+              setAudioChoices(
+                st.audio_tracks.map((t) => ({
+                  id: t.id,
+                  label: t.title,
+                  meta: t.lang ? t.lang.toUpperCase() : undefined,
+                  isHindi: ['hin', 'hi'].includes(t.lang.toLowerCase()),
+                })),
+              )
+            }
+            if (st.current_aid !== null) setSelectedAudioId(st.current_aid)
+          }
+          if (st.subtitle_tracks.length > 0) {
+            const subSig = st.subtitle_tracks.map((t) => `${t.id}:${t.title}:${t.lang}`).join('|')
+            if (subSig !== lastSubSig) {
+              lastSubSig = subSig
+              setSubtitleChoices(
+                st.subtitle_tracks.map((t) => ({
+                  id: `mpv-${t.id}`,
+                  label: t.title,
+                  url: null,
+                })),
+              )
+            }
+            if (st.current_sid !== null && st.sub_visible) {
+              setSelectedSubId(`mpv-${st.current_sid}`)
+            }
+          }
+          if (st.eof && !eofHandledRef.current) {
+            eofHandledRef.current = true
+            setPlaying(false)
+            persistProgress(true)
+            if (session.auto_next && session.next_season && session.next_episode && onNextEpisode) {
+              setAutoNextCountdown(10)
+            }
+          } else if (!st.paused && st.position > 0) {
+            persistProgress(false)
+          }
+        } catch {
+          // Ignore transient poll failures
+        }
+      }
+      void poll()
+      const timer = window.setInterval(() => void poll(), 250)
+      return () => {
+        cancelled = true
+        window.clearInterval(timer)
+      }
+    }
+
     const video = videoRef.current
     if (!video) return
 
@@ -1013,6 +1142,12 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
 
   // Playback actions
   const togglePlay = useCallback(() => {
+    if (isLibmpv) {
+      void builtinMpvCommand('toggle_pause').catch(() => {})
+      if (playing) persistProgress(true)
+      bumpControls()
+      return
+    }
     const video = videoRef.current
     if (!video) return
     if (video.paused) {
@@ -1022,13 +1157,20 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
       persistProgress(true)
     }
     bumpControls()
-  }, [bumpControls, persistProgress])
+  }, [bumpControls, isLibmpv, persistProgress, playing])
 
   const seekTo = useCallback(
     (targetSecs: number) => {
-      const video = videoRef.current
-      if (!video || session.is_live) return
+      if (session.is_live) return
       const clamped = Math.max(0, totalDuration > 0 ? Math.min(totalDuration, targetSecs) : targetSecs)
+      if (isLibmpv) {
+        setCurrentTime(clamped)
+        void builtinMpvCommand('seek', clamped).catch(() => {})
+        bumpControls()
+        return
+      }
+      const video = videoRef.current
+      if (!video) return
       if (activeKind === 'remux') {
         setBuffering(true)
         setRemuxOffset(Math.floor(clamped))
@@ -1040,7 +1182,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
       }
       bumpControls()
     },
-    [activeKind, bumpControls, session.is_live, totalDuration],
+    [activeKind, bumpControls, isLibmpv, session.is_live, totalDuration],
   )
 
   const seekRelative = useCallback(
@@ -1209,6 +1351,11 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
       return
     }
     if (q.release) {
+      if (isLibmpv) {
+        void builtinMpvCommand('load_url', q.release.streamUrl).catch(() => {})
+        setModeNote(`Switched quality to ${q.label}`)
+        return
+      }
       const pos = Math.floor(displayTime)
       resumeAppliedRef.current = false
       setActiveStreamUrl(q.release.streamUrl)
@@ -1226,6 +1373,10 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
 
   const handleSelectAudio = (id: number) => {
     setSelectedAudioId(id)
+    if (isLibmpv) {
+      void builtinMpvCommand('set_audio', id).catch(() => {})
+      return
+    }
     // Remember a hand-picked language for the next title (Hindi is
     // the default when nothing was picked).
     const pickedLang = probed?.audio_tracks[id]?.lang ?? null
@@ -1322,46 +1473,54 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
   return (
     <div
       ref={containerRef}
+      data-builtin-player="true"
       tabIndex={0}
       onKeyDown={handleKeyDown}
       onMouseMove={bumpControls}
       onMouseLeave={() => {
         if (playing && !settingsOpen) setControlsVisible(false)
       }}
-      className={`fixed inset-0 z-100 bg-black select-none outline-hidden ${
+      className={`fixed inset-0 z-100 ${isLibmpv ? 'bg-transparent' : 'bg-black'} select-none outline-hidden ${
         hideCursor ? 'cursor-none' : ''
       }`}
     >
-      {/* Video Element */}
-      <video
-        ref={videoRef}
-        playsInline
-        crossOrigin="anonymous"
-        onClick={handleVideoSurfaceClick}
-        onLoadedMetadata={handleLoadedMetadata}
-        onTimeUpdate={handleTimeUpdate}
-        onPlay={() => setPlaying(true)}
-        onPause={() => {
-          setPlaying(false)
-          persistProgress(true)
-        }}
-        onWaiting={() => setBuffering(true)}
-        onPlaying={() => {
-          setBuffering(false)
-          markDataReceived()
-        }}
-        onCanPlay={() => {
-          setBuffering(false)
-          markDataReceived()
-        }}
-        onEnded={handleEnded}
-        onError={handleVideoError}
-        style={{
-          objectFit: custom.aspectMode,
-          filter: `brightness(${custom.brightness}%) contrast(${custom.contrast}%) saturate(${custom.saturation}%)`,
-        }}
-        className={`w-full h-full bg-black ${hideCursor ? 'cursor-none' : 'cursor-pointer'}`}
-      />
+      {/* Video Element (or transparent click surface over native libmpv GLArea) */}
+      {isLibmpv ? (
+        <div
+          onClick={(e) => handleVideoSurfaceClick(e as unknown as React.MouseEvent<HTMLVideoElement>)}
+          className={`w-full h-full bg-transparent ${hideCursor ? 'cursor-none' : 'cursor-pointer'}`}
+        />
+      ) : (
+        <video
+          ref={videoRef}
+          playsInline
+          crossOrigin="anonymous"
+          onClick={handleVideoSurfaceClick}
+          onLoadedMetadata={handleLoadedMetadata}
+          onTimeUpdate={handleTimeUpdate}
+          onPlay={() => setPlaying(true)}
+          onPause={() => {
+            setPlaying(false)
+            persistProgress(true)
+          }}
+          onWaiting={() => setBuffering(true)}
+          onPlaying={() => {
+            setBuffering(false)
+            markDataReceived()
+          }}
+          onCanPlay={() => {
+            setBuffering(false)
+            markDataReceived()
+          }}
+          onEnded={handleEnded}
+          onError={handleVideoError}
+          style={{
+            objectFit: custom.aspectMode,
+            filter: `brightness(${custom.brightness}%) contrast(${custom.contrast}%) saturate(${custom.saturation}%)`,
+          }}
+          className={`w-full h-full bg-black ${hideCursor ? 'cursor-none' : 'cursor-pointer'}`}
+        />
+      )}
 
       {/* Top & Bottom scrim gradients when controls are visible */}
       <div
@@ -1405,7 +1564,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
       {/* Double-click / Skip Seek HUD */}
       {seekHud && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-20">
-          <PlayerBar surface={custom.surface} className="px-4 py-2 text-sm font-semibold text-white">{seekHud}</PlayerBar>
+          <PlayerBar surface={custom.surface} nativeVideo={isLibmpv} className="px-4 py-2 text-sm font-semibold text-white">{seekHud}</PlayerBar>
         </div>
       )}
 
@@ -1420,7 +1579,12 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
                 onClick={() => {
                   setErrorMsg(null)
                   setStartFailed(false)
-                  setRemuxReloadNonce((n) => n + 1)
+                  if (isLibmpv) {
+                    setBuffering(true)
+                    void builtinMpvCommand('load_url', activeStreamUrl).catch(() => {})
+                  } else {
+                    setRemuxReloadNonce((n) => n + 1)
+                  }
                 }}
                 className="h-8 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium"
               >
@@ -1461,7 +1625,7 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
       {/* Auto-Next Countdown Overlay */}
       {autoNextCountdown !== null && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/75 p-6">
-          <PlayerBar radius={18} surface={custom.surface} className="px-6 py-5 text-center space-y-3 max-w-sm">
+          <PlayerBar radius={18} surface={custom.surface} nativeVideo={isLibmpv} className="px-6 py-5 text-center space-y-3 max-w-sm">
             <p className="text-xs uppercase tracking-wider text-[#8A8F98]">Up Next</p>
             <p className="text-sm font-medium text-white">
               S{String(session.next_season).padStart(2, '0')}E{String(session.next_episode).padStart(2, '0')} in{' '}
@@ -1636,16 +1800,17 @@ export const BuiltinVideoPlayer: React.FC<BuiltinVideoPlayerProps> = ({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 8, scale: 0.97 }}
             transition={POP_SPRING}
-            className="absolute right-3 top-14 bottom-20 z-30 w-80 max-w-[calc(100%-24px)]"
+            className="absolute right-3 top-14 z-30 w-80 max-w-[calc(100%-24px)] max-h-[calc(100%-8.5rem)] flex flex-col"
           >
             <PlayerBar
               radius={18}
-              className="h-full p-3.5 flex flex-col overflow-hidden"
+              nativeVideo={isLibmpv}
+              className="max-h-full p-3.5 flex flex-col overflow-hidden"
               surface={custom.surface}
             >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex flex-col overflow-hidden h-full"
+            className="flex flex-col overflow-hidden max-h-full"
           >
             <div className="flex items-center gap-1 pb-2.5 border-b border-white/8">
               {(

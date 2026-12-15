@@ -124,6 +124,16 @@ class PlayerActivity : AppCompatActivity() {
     // polling before the countdown fired nextRequested, so auto-next
     // never started the next episode.
     @Volatile var autoNextPending: Boolean = false
+    // In-player prefs, reported to the frontend via getPlayerState so
+    // a change he makes inside the player carries forward to the next
+    // video (the frontend saves them into the shared prefs). Volume
+    // is the Android system volume — nothing app-side to report.
+    // Audio language already persists in SharedPreferences.
+    @Volatile var currentSpeed: Float = 1f
+    @Volatile var currentCaptionsEnabled: Boolean = true
+    @Volatile var currentCaptionTheme: String = "default"
+    @Volatile var currentQuality: String = "auto"
+    @Volatile var currentBrightness: Float = -1f
 
     fun resetState() {
       lastPositionSeconds = 0
@@ -133,6 +143,11 @@ class PlayerActivity : AppCompatActivity() {
       ended = false
       closed = false
       autoNextPending = false
+      currentSpeed = 1f
+      currentCaptionsEnabled = true
+      currentCaptionTheme = "default"
+      currentQuality = "auto"
+      currentBrightness = -1f
     }
 
     // Normal controls auto-hide delay. While the settings sheet is
@@ -422,16 +437,17 @@ class PlayerActivity : AppCompatActivity() {
    * stay visible while the sheet is open.
    */
   private fun liquidGlassSettingsDrawable(): LayerDrawable {
-    val radius = dp(22).toFloat()
+    val radius = dp(18).toFloat()
+    val borderPx = (dp(1) / 2).coerceAtLeast(1)
     val baseFill = GradientDrawable().apply {
       cornerRadius = radius
-      setColor(0xC7161618.toInt())
-      setStroke(dp(1), 0x99FFFFFF.toInt())
+      setColor(0xB80B0D12.toInt())
+      setStroke(borderPx, 0x2EFFFFFF)
     }
 
     val specularSheen = GradientDrawable(
       GradientDrawable.Orientation.TOP_BOTTOM,
-      intArrayOf(0x1AFFFFFF, 0x03FFFFFF, 0x00000000)
+      intArrayOf(0x18FFFFFF, 0x05FFFFFF, 0x00000000)
     ).apply {
       cornerRadius = radius
     }
@@ -962,20 +978,20 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   private fun buildSettingsSheet(): ScrollView {
-    val scroll = ScrollView(this).apply {
+    val scroll = object : ScrollView(this) {
+      override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val maxH = (resources.displayMetrics.heightPixels - dp(184)).coerceAtLeast(dp(180))
+        val clampedH = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
+        super.onMeasure(widthMeasureSpec, clampedH)
+      }
+    }.apply {
       visibility = View.GONE
       isVerticalScrollBarEnabled = false
       background = liquidGlassSettingsDrawable()
-      // MATCH_PARENT height (not WRAP_CONTENT): a ScrollView
-      // sized to its content grows past the bottom margin on a
-      // short landscape screen, so the last rows (Playback Speed,
-      // Aspect Ratio) were clipped behind the time bar. Bounded
-      // by the top/bottom margins, the panel fills the space
-      // between them and scrolls inside it instead — every row
-      // stays fully visible and tappable.
+      elevation = dp(12).toFloat()
       layoutParams = FrameLayout.LayoutParams(
         dp(320),
-        FrameLayout.LayoutParams.MATCH_PARENT,
+        FrameLayout.LayoutParams.WRAP_CONTENT,
         Gravity.TOP or Gravity.END,
       ).apply {
         setMargins(dp(16), dp(60), dp(16), dp(124))
@@ -1071,6 +1087,8 @@ class PlayerActivity : AppCompatActivity() {
             toggleCaptions()
           }
           captionTheme = key
+          // Report it so the next video opens with this caption style.
+          currentCaptionTheme = key
           applyCaptionStyle()
           refreshSettingsSelections()
         }
@@ -1088,6 +1106,8 @@ class PlayerActivity : AppCompatActivity() {
         val pill = makeSettingsPill(label, idx == speedIndex) {
           speedIndex = idx
           exoPlayer?.setPlaybackSpeed(speeds[speedIndex])
+          // Report it so the next video opens at this speed.
+          currentSpeed = speeds[speedIndex]
           refreshSettingsSelections()
         }
         speedPills.add(idx to pill)
@@ -1282,6 +1302,7 @@ class PlayerActivity : AppCompatActivity() {
     } else if (detectedTrackHeights.size > 1) {
       val autoPill = makeSettingsPill("Auto", qualityPref == "auto") {
         qualityPref = "auto"
+        currentQuality = qualityPref
         applyQuality()
         refreshSettingsSelections()
       }
@@ -1291,6 +1312,7 @@ class PlayerActivity : AppCompatActivity() {
         val key = "${h}p"
         val pill = makeSettingsPill(key, qualityPref.equals(key, ignoreCase = true)) {
           qualityPref = key
+          currentQuality = qualityPref
           applyQuality()
           refreshSettingsSelections()
         }
@@ -1306,6 +1328,7 @@ class PlayerActivity : AppCompatActivity() {
       qualities.forEachIndexed { idx, q ->
         val pill = makeSettingsPill(qualityLabels[idx], q.equals(qualityPref, ignoreCase = true)) {
           qualityPref = q
+          currentQuality = qualityPref
           applyQuality()
           refreshSettingsSelections()
         }
@@ -1325,6 +1348,8 @@ class PlayerActivity : AppCompatActivity() {
     // Keep the bare quality ("1080p") so maxHeight parsing and saved prefs
     // keep working; the "(Preview)" tag lives on the pill label only.
     qualityPref = opt.label.removeSuffix(" (Preview)")
+    // Report it so the next video opens at this quality cap.
+    currentQuality = qualityPref
     savedPosition = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: savedPosition
     savedPlayWhenReady = exoPlayer?.playWhenReady ?: true
     streamUrl = opt.url
@@ -1856,6 +1881,8 @@ class PlayerActivity : AppCompatActivity() {
               if (gestureMode == 1) {
                 val nextB = (startBrightness + deltaRatio).coerceIn(0.02f, 1f)
                 brightnessPref = nextB
+                // Report it so the next video opens at this brightness.
+                currentBrightness = nextB
                 applyBrightness()
                 showGestureHud(isBrightness = true, nextB, isLeft = true)
               } else {
@@ -2073,6 +2100,13 @@ class PlayerActivity : AppCompatActivity() {
     if (v in 0f..1f) volumePref = v
     val q = intent.getStringExtra(EXTRA_QUALITY) ?: "auto"
     qualityPref = q
+    // Report the launch values until he changes something in-player,
+    // so the frontend can tell a real change apart from these.
+    currentSpeed = speeds[speedIndex]
+    currentCaptionsEnabled = captionsEnabled
+    currentCaptionTheme = captionTheme
+    currentQuality = qualityPref
+    currentBrightness = brightnessPref
 
     releaseQualities.clear()
     detectedTrackHeights = emptyList()
@@ -2154,6 +2188,8 @@ class PlayerActivity : AppCompatActivity() {
   private fun toggleCaptions() {
     val selector = trackSelector ?: return
     captionsEnabled = !captionsEnabled
+    // Report it so the next video opens with captions the same way.
+    currentCaptionsEnabled = captionsEnabled
     selector.parameters = selector.buildUponParameters()
       .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !captionsEnabled)
       .build()

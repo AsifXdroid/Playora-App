@@ -1,6 +1,6 @@
 [package]
 name = "moviebox-ui"
-version = "1.1.0"
+version = "1.1.1"
 description = "Dark minimal Rust-based UI for Playora"
 authors = ["Playora"]
 edition = "2021"
@@ -47,6 +47,13 @@ leaky-bucket = "=1.1.0"
 # XID (Tauri 2.13 re-exports the same 0.6.2 already in the lock).
 x11-dl = "2"
 raw-window-handle = "0.6"
+# In-window libmpv (mpv_embed.rs): GTK3 GLArea + transparent WebKitGTK
+# overlay on both Wayland and X11, loading libmpv.so.2 at runtime.
+gtk = "0.19"
+gdk = "0.19"
+glib = "0.22"
+webkit2gtk = "3.1"
+libloading = "0.9"
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Download notification action button → Rust, via JNI (the path

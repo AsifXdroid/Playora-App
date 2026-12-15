@@ -268,6 +268,12 @@ export function SlideConfirm({
     }, HOLD);
   };
 
+  useEffect(() => {
+    return () => {
+      if (beat.current) window.clearTimeout(beat.current);
+    };
+  }, []);
+
   const down = (e: React.PointerEvent) => {
     if (done) return;
     e.stopPropagation();

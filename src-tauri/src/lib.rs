@@ -5,6 +5,8 @@ mod preview_channel;
 mod stream_proxy;
 mod torrent_stream;
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
+mod mpv_embed;
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
 mod xembed;
 
 use std::collections::HashMap;
@@ -1202,7 +1204,18 @@ async fn play_media(
 
     #[cfg(not(target_os = "android"))]
     {
-        // Desktop built-in WebView player: no mpv/VLC process. The
+        // Point FFmpeg/FFprobe env vars at the bundled copies early so both
+        // the built-in HTML5 fallback and external players find them.
+        if let Some((ffmpeg, ffprobe)) =
+            mpv_ipc::bundled_ffmpeg_paths(app.path().resource_dir().ok())
+        {
+            unsafe {
+                std::env::set_var("MOVIEBOX_FFMPEG_PATH", &ffmpeg);
+                std::env::set_var("MOVIEBOX_FFPROBE_PATH", &ffprobe);
+            }
+        }
+
+        // Desktop built-in player: libmpv GLArea (with HTML5 fallback).
         // stream is registered with the local proxy (which also serves
         // the ffmpeg remux/probe/subtitle endpoints) and the frontend
         // opens the in-window player via the builtin-play event.
@@ -1343,8 +1356,45 @@ async fn play_media(
                 hist.save();
             }
 
+            #[cfg(all(target_os = "linux", not(target_os = "android")))]
+            let backend = if mpv_embed::is_available() {
+                let subs = proxied_sub
+                    .as_ref()
+                    .map(|u| {
+                        vec![mpv_embed::MpvEmbedSubtitle {
+                            url: u.clone(),
+                            label: Some("Subtitles".to_string()),
+                            lang: None,
+                        }]
+                    });
+                let embed_req = mpv_embed::MpvEmbedPlayRequest {
+                    url: proxied_url.clone(),
+                    title: Some(display_title.clone()),
+                    start_position: if initial_pos > 1 {
+                        Some(initial_pos as f64)
+                    } else {
+                        None
+                    },
+                    subtitles: subs,
+                    volume: None,
+                    speed: None,
+                };
+                match mpv_embed::play(&app, embed_req) {
+                    Ok(()) => "libmpv",
+                    Err(e) => {
+                        eprintln!("[mpv_embed] falling back to html5 builtin player: {e}");
+                        "html5"
+                    }
+                }
+            } else {
+                "html5"
+            };
+            #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+            let backend = "html5";
+
             let payload = serde_json::json!({
                 "session_id": session_id,
+                "backend": backend,
                 "provider": kind.cache_key(),
                 "subject_id": req.subject_id,
                 "title": req.title,
@@ -1403,20 +1453,6 @@ async fn play_media(
             player::clear_cached_player_executables();
         }
         let using_bundled_mpv = bundled_mpv.is_some();
-
-        // Same bundle also ships ffmpeg/ffprobe for the built-in
-        // WebView player (staged by desktop-release.yml next to mpv).
-        // Pointing the env vars at them makes stream_proxy use the
-        // bundled copies instead of failing when the system has none.
-        // (stream_proxy::ffmpeg_binary reads these vars first.)
-        if let Some((ffmpeg, ffprobe)) =
-            mpv_ipc::bundled_ffmpeg_paths(app.path().resource_dir().ok())
-        {
-            unsafe {
-                std::env::set_var("MOVIEBOX_FFMPEG_PATH", &ffmpeg);
-                std::env::set_var("MOVIEBOX_FFPROBE_PATH", &ffprobe);
-            }
-        }
 
         // Desktop supports MPV and VLC natively. Pick the requested one (if installed),
         // route DASH (.mpd) streams to MPV, or fall back when unparseable.
@@ -3178,6 +3214,19 @@ fn normalize_default_player(value: &str) -> String {
 
 #[tauri::command]
 fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
+    #[cfg(not(target_os = "android"))]
+    let cfg = {
+        let current = config::load();
+        if !current.builtin_default_migrated {
+            config::update(|c| {
+                c.default_player = Some(builtin_player_name());
+                c.builtin_default_migrated = true;
+            })
+        } else {
+            current
+        }
+    };
+    #[cfg(target_os = "android")]
     let cfg = config::load();
 
     #[cfg(target_os = "android")]
@@ -3229,20 +3278,9 @@ fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
     let dl_dir = moviebox_tui::service::resolve_download_dir(
         cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
     );
-    // Fresh-install default player: on desktop the inbuilt WebView player
-    // is crash-prone, so prefer a detected external player (mpv first,
-    // then vlc) and only fall back to "builtin" when neither is installed.
-    // Android always uses "builtin" (its detected list holds only that).
-    #[cfg(target_os = "android")]
+    // Default to Playora's built-in player across all platforms; external
+    // players (mpv, vlc) remain selectable in Settings via detected_players.
     let fallback_player = builtin_player_name();
-    #[cfg(not(target_os = "android"))]
-    let fallback_player = if detected.iter().any(|p| p == "mpv") {
-        "mpv".to_string()
-    } else if detected.iter().any(|p| p == "vlc") {
-        "vlc".to_string()
-    } else {
-        builtin_player_name()
-    };
 
     Ok(UiSettings {
         default_player: cfg
@@ -3359,6 +3397,11 @@ pub struct PlayerPrefs {
     pub captions_enabled: bool,
     pub caption_theme: String,
     pub caption_size: u32,
+    /// Preferred subtitle language ("hi", "en", …). Empty = no
+    /// preference yet. New field — `default` so old saved prefs
+    /// (which lack it) still parse.
+    #[serde(default)]
+    pub caption_language: String,
     #[serde(rename = "brightness", alias = "player_brightness")]
     pub player_brightness: f32,
     #[serde(rename = "volume", alias = "player_volume")]
@@ -3383,6 +3426,7 @@ impl Default for PlayerPrefs {
             captions_enabled: true,
             caption_theme: "default".to_string(),
             caption_size: 100,
+            caption_language: String::new(),
             player_brightness: -1.0,
             player_volume: 1.0,
             playback_speed: 1.0,
@@ -3401,6 +3445,7 @@ fn get_player_prefs() -> Result<PlayerPrefs, String> {
         captions_enabled: cfg.captions_enabled,
         caption_theme: cfg.caption_theme,
         caption_size: cfg.caption_size,
+        caption_language: cfg.caption_language,
         // 1.0 was the old default and there is no brightness setting in
         // the UI, so a saved 1.0 was never user-chosen — it forced every
         // playback to full brightness. Treat it as system default.
@@ -3424,6 +3469,7 @@ fn save_player_prefs(prefs: PlayerPrefs) -> Result<(), String> {
         cfg.captions_enabled = prefs.captions_enabled;
         cfg.caption_theme = prefs.caption_theme;
         cfg.caption_size = prefs.caption_size.clamp(50, 200);
+        cfg.caption_language = prefs.caption_language;
         cfg.player_brightness = if prefs.player_brightness < 0.0 {
             -1.0
         } else {
@@ -3502,6 +3548,16 @@ pub struct PlayerState {
     pub closed: bool,
     /// "Up next" countdown running — keep polling for next_requested.
     pub auto_next_pending: bool,
+    /// In-player prefs as the native Android player last reported
+    /// them. Desktop returns the defaults below — the desktop player
+    /// persists its own changes straight into the shared prefs via
+    /// onUpdatePrefs, so the frontend must only apply these on
+    /// Android, never let them overwrite desktop values.
+    pub speed: f32,
+    pub captions_enabled: bool,
+    pub caption_theme: String,
+    pub quality: String,
+    pub brightness: f32,
 }
 
 #[tauri::command]
@@ -3541,6 +3597,34 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
                     .get("autoNextPending")
                     .and_then(|x: &serde_json::Value| x.as_bool())
                     .unwrap_or(false),
+                // In-player prefs reported by the native player (see
+                // PlayerActivity.currentSpeed etc.). Defaults = the
+                // launch values, so an old build that doesn't report
+                // them reads back exactly what was sent in.
+                speed: v
+                    .get("speed")
+                    .and_then(|x: &serde_json::Value| x.as_f64())
+                    .map(|x| x as f32)
+                    .unwrap_or(1.0),
+                captions_enabled: v
+                    .get("captionsEnabled")
+                    .and_then(|x: &serde_json::Value| x.as_bool())
+                    .unwrap_or(true),
+                caption_theme: v
+                    .get("captionTheme")
+                    .and_then(|x: &serde_json::Value| x.as_str())
+                    .unwrap_or("default")
+                    .to_string(),
+                quality: v
+                    .get("quality")
+                    .and_then(|x: &serde_json::Value| x.as_str())
+                    .unwrap_or("auto")
+                    .to_string(),
+                brightness: v
+                    .get("brightness")
+                    .and_then(|x: &serde_json::Value| x.as_f64())
+                    .map(|x| x as f32)
+                    .unwrap_or(-1.0),
             },
             Err(_) => PlayerState {
                 position_seconds: 0,
@@ -3550,6 +3634,11 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
                 ended: false,
                 closed: false,
                 auto_next_pending: false,
+                speed: 1.0,
+                captions_enabled: true,
+                caption_theme: "default".to_string(),
+                quality: "auto".to_string(),
+                brightness: -1.0,
             },
         }
     }
@@ -3565,6 +3654,11 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
                 ended: false,
                 closed: false,
                 auto_next_pending: false,
+                speed: 1.0,
+                captions_enabled: true,
+                caption_theme: "default".to_string(),
+                quality: "auto".to_string(),
+                brightness: -1.0,
             };
         };
         let Some(sess) = guard.as_mut() else {
@@ -3576,6 +3670,11 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
                 ended: false,
                 closed: false,
                 auto_next_pending: false,
+                speed: 1.0,
+                captions_enabled: true,
+                caption_theme: "default".to_string(),
+                quality: "auto".to_string(),
+                brightness: -1.0,
             };
         };
         if sess.running {
@@ -3612,6 +3711,14 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
             ended: sess.ended,
             closed: false,
             auto_next_pending: false,
+            // Desktop reports defaults: the desktop player persists
+            // its own changes via onUpdatePrefs, and the frontend
+            // only applies these fields on Android.
+            speed: 1.0,
+            captions_enabled: true,
+            caption_theme: "default".to_string(),
+            quality: "auto".to_string(),
+            brightness: -1.0,
         }
     }
 }
@@ -3776,6 +3883,43 @@ fn set_video_viewport(rect: serde_json::Value, visible: bool) -> Result<(), Stri
 #[tauri::command]
 fn destroy_video_embed() {}
 
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[tauri::command]
+fn builtin_mpv_state() -> mpv_embed::BuiltinMpvState {
+    mpv_embed::get_state()
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[tauri::command]
+fn builtin_mpv_command(action: String, value: Option<serde_json::Value>) -> Result<(), String> {
+    mpv_embed::command(&action, value)
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[tauri::command]
+fn builtin_mpv_stop(app: tauri::AppHandle) -> Result<(), String> {
+    mpv_embed::stop(&app)
+}
+
+#[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+#[tauri::command]
+fn builtin_mpv_state() -> serde_json::Value {
+    serde_json::json!({ "available": false, "active": false })
+}
+
+#[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+#[tauri::command]
+fn builtin_mpv_command(action: String, value: Option<serde_json::Value>) -> Result<(), String> {
+    let _ = (action, value);
+    Err("libmpv embed is only available on Linux".to_string())
+}
+
+#[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+#[tauri::command]
+fn builtin_mpv_stop() -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(target_os = "android")]
 fn init_android_player_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("android-player")
@@ -3883,6 +4027,9 @@ pub fn run() {
             prepare_video_embed,
             set_video_viewport,
             destroy_video_embed,
+            builtin_mpv_state,
+            builtin_mpv_command,
+            builtin_mpv_stop,
             app_update::check_app_update,
             app_update::download_app_update,
             app_update::install_app_update,

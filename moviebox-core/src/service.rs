@@ -1689,18 +1689,25 @@ pub fn subtitle_extension_from_url(url: &str) -> &'static str {
 }
 
 pub fn ensure_moviebox_subdir(path: &Path) -> PathBuf {
-    let is_already_mb = path
+    let is_already_named = path
         .file_name()
         .map(|name| {
             let s = name.to_string_lossy();
-            s.eq_ignore_ascii_case("MovieBox-TUI") || s.eq_ignore_ascii_case("MovieBox")
+            s.eq_ignore_ascii_case("Playora")
+                || s.eq_ignore_ascii_case("MovieBox-TUI")
+                || s.eq_ignore_ascii_case("MovieBox")
         })
         .unwrap_or(false);
 
-    if is_already_mb {
+    if is_already_named {
         path.to_path_buf()
     } else {
-        path.join("MovieBox-TUI")
+        let playora_dir = path.join("Playora");
+        let legacy_dir = path.join("MovieBox-TUI");
+        if legacy_dir.exists() && !playora_dir.exists() {
+            let _ = std::fs::rename(&legacy_dir, &playora_dir);
+        }
+        playora_dir
     }
 }
 

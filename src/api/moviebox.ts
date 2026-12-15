@@ -184,7 +184,7 @@ export interface UiSettings {
 }
 
 // --- In-app updates (Android first) -------------------------------------
-// Source of truth is the GitHub Release of AsifXdroid/MovieBox-Gui-.
+// Source of truth is the GitHub Release of AsifXdroid/Playora-App.
 // Android cannot install silently: download only fetches the APK, the
 // system installer does the install, and the APK must be signed with the
 // same key as the installed app.
@@ -337,6 +337,9 @@ export interface PlayerPrefs {
   captions_enabled: boolean
   caption_theme: string
   caption_size: number
+  /** Preferred subtitle language as a normalised code ("hi", "en", …).
+   * Empty = no preference yet, first subtitle wins. */
+  caption_language: string
   brightness: number
   volume: number
   speed: number
@@ -367,6 +370,14 @@ export interface PlayerState {
   closed: boolean
   /** "Up next" countdown running — keep polling for next_requested. */
   auto_next_pending: boolean
+  /** In-player prefs as the native Android player last reported them
+   * (speed, captions, quality, brightness). Desktop returns the
+   * defaults — only apply these on Android. */
+  speed: number
+  captions_enabled: boolean
+  caption_theme: string
+  quality: string
+  brightness: number
 }
 
 export async function getPlayerState(): Promise<PlayerState> {
@@ -797,6 +808,7 @@ export interface BuiltinQualityOption {
 
 export interface BuiltinPlayPayload {
   session_id: number
+  backend?: 'libmpv' | 'html5'
   provider: string
   subject_id: string
   title: string
@@ -821,4 +833,43 @@ export interface BuiltinPlayPayload {
   prev_episode: number | null
   auto_next: boolean
   quality_options: BuiltinQualityOption[]
+}
+
+export interface MpvTrackItem {
+  id: number
+  kind: string
+  title: string
+  lang: string
+  selected: boolean
+}
+
+export interface BuiltinMpvState {
+  available: boolean
+  active: boolean
+  paused: boolean
+  buffering: boolean
+  eof: boolean
+  position: number
+  duration: number
+  volume: number
+  muted: boolean
+  speed: number
+  sub_visible: boolean
+  current_aid: number | null
+  current_sid: number | null
+  audio_tracks: MpvTrackItem[]
+  subtitle_tracks: MpvTrackItem[]
+  error: string | null
+}
+
+export async function builtinMpvState(): Promise<BuiltinMpvState> {
+  return invoke<BuiltinMpvState>('builtin_mpv_state')
+}
+
+export async function builtinMpvCommand(action: string, value?: unknown): Promise<void> {
+  await invoke('builtin_mpv_command', { action, value: value ?? null })
+}
+
+export async function builtinMpvStop(): Promise<void> {
+  await invoke('builtin_mpv_stop')
 }
