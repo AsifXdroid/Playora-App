@@ -24,37 +24,66 @@ impl AddonResource {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogExtra {
+    #[serde(deserialize_with = "crate::providers::serde_helpers::string_or_number")]
     pub name: String,
     #[serde(rename = "isRequired", default)]
     pub is_required: bool,
+    #[serde(default, deserialize_with = "crate::providers::serde_helpers::opt_vec_items_tolerant")]
     pub options: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogDefinition {
-    #[serde(rename = "type")]
+    #[serde(
+        rename = "type",
+        deserialize_with = "crate::providers::serde_helpers::string_or_number"
+    )]
     pub r#type: String,
+    #[serde(deserialize_with = "crate::providers::serde_helpers::string_or_number")]
     pub id: String,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::providers::serde_helpers::vec_items_tolerant"
+    )]
     pub extra: Vec<CatalogExtra>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AddonManifest {
+    #[serde(deserialize_with = "crate::providers::serde_helpers::string_or_number")]
     pub id: String,
+    #[serde(deserialize_with = "crate::providers::serde_helpers::string_or_number")]
     pub name: String,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub version: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::providers::serde_helpers::vec_items_tolerant"
+    )]
     pub resources: Vec<AddonResource>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::providers::serde_helpers::vec_items_tolerant"
+    )]
     pub types: Vec<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::providers::serde_helpers::vec_items_tolerant"
+    )]
     pub catalogs: Vec<CatalogDefinition>,
-    #[serde(rename = "idPrefixes", default)]
+    #[serde(
+        rename = "idPrefixes",
+        default,
+        deserialize_with = "crate::providers::serde_helpers::vec_items_tolerant"
+    )]
     pub id_prefixes: Vec<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub logo: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub background: Option<String>,
 }
 
@@ -95,6 +124,12 @@ where
         }
 
         fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        // A boolean is not a string: `false` (the PHP-style empty)
+        // degrades to absent instead of killing the whole response.
+        fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
             Ok(None)
         }
 
@@ -147,6 +182,12 @@ where
         }
 
         fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        // `false` (the PHP-style empty) degrades to absent instead of
+        // killing the whole response.
+        fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
             Ok(None)
         }
 
@@ -277,6 +318,15 @@ where
         {
             Ok(Vec::new())
         }
+
+        // `false` (the PHP-style empty list) degrades to empty instead
+        // of killing the whole response.
+        fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Vec::new())
+        }
     }
 
     deserializer.deserialize_any(StringOrVecVisitor)
@@ -284,17 +334,30 @@ where
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetaItem {
+    #[serde(deserialize_with = "crate::providers::serde_helpers::string_or_number")]
     pub id: String,
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "crate::providers::serde_helpers::string_or_number"
+    )]
     pub r#type: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::providers::serde_helpers::string_or_number"
+    )]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub title: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub poster: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub cover: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub description: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub overview: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub synopsis: Option<String>,
     #[serde(
         rename = "releaseInfo",
@@ -328,9 +391,11 @@ pub struct CatalogResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetaVideo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub title: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub name: Option<String>,
     #[serde(default, deserialize_with = "de_opt_usize_or_string")]
     pub season: Option<usize>,
@@ -338,27 +403,46 @@ pub struct MetaVideo {
     pub episode: Option<usize>,
     #[serde(default, deserialize_with = "de_opt_usize_or_string")]
     pub number: Option<usize>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub released: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub thumbnail: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub overview: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetaDetail {
+    #[serde(deserialize_with = "crate::providers::serde_helpers::string_or_number")]
     pub id: String,
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "crate::providers::serde_helpers::string_or_number"
+    )]
     pub r#type: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::providers::serde_helpers::string_or_number"
+    )]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub title: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub poster: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub cover: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub background: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub logo: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub description: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub overview: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub synopsis: Option<String>,
     #[serde(
         rename = "releaseInfo",
@@ -396,7 +480,10 @@ pub struct MetaDetail {
     pub writer: Vec<String>,
     #[serde(default, deserialize_with = "de_string_or_vec")]
     pub writers: Vec<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::providers::serde_helpers::vec_items_tolerant"
+    )]
     pub videos: Vec<MetaVideo>,
 }
 
@@ -404,26 +491,42 @@ pub struct MetaDetail {
 pub struct StreamBehaviorHints {
     #[serde(rename = "notWebReady", default)]
     pub not_web_ready: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::providers::serde_helpers::opt_false_as_none"
+    )]
     pub headers: Option<HashMap<String, String>>,
     #[serde(rename = "proxyHeaders", default)]
     pub proxy_headers: Option<serde_json::Value>,
-    #[serde(rename = "videoSize")]
+    #[serde(
+        rename = "videoSize",
+        default,
+        deserialize_with = "crate::providers::serde_helpers::opt_u64_or_string"
+    )]
     pub video_size: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub filename: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamItem {
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub title: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub description: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_number")]
     pub url: Option<String>,
     /// Torrent info hash (`infoHash` in Stremio streams). Torrentio and
     /// other torrent addons return streams with NO `url` — only this hash
     /// (plus `fileIdx`). Without this field serde discards it and the
     /// stream is dropped before it can become a magnet link.
-    #[serde(rename = "infoHash", default)]
+    #[serde(
+        rename = "infoHash",
+        default,
+        deserialize_with = "de_opt_string_or_number"
+    )]
     pub info_hash: Option<String>,
     /// File index inside a multi-file torrent (`fileIdx`). Magnet URIs
     /// cannot carry it, so it is kept for display/diagnostics only;
@@ -434,7 +537,11 @@ pub struct StreamItem {
         deserialize_with = "de_opt_usize_or_string"
     )]
     pub file_idx: Option<usize>,
-    #[serde(rename = "behaviorHints")]
+    #[serde(
+        rename = "behaviorHints",
+        default,
+        deserialize_with = "crate::providers::serde_helpers::opt_false_as_none"
+    )]
     pub behavior_hints: Option<StreamBehaviorHints>,
 }
 
@@ -731,5 +838,60 @@ pub fn strip_legacy_debrid_segment(manifest_url: &str) -> String {
     match scheme {
         Some(scheme) => format!("{scheme}://{cleaned}"),
         None => cleaned,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Same class as the Dramachi `"cast":false` bug (2026-12-15): a
+    // Stremio addon sending a wrong-typed field must degrade, not fail
+    // the whole meta / manifest.
+    #[test]
+    fn test_meta_detail_false_fields_parse_as_absent() {
+        let raw = r#"{
+            "id": "tt1234567",
+            "type": "movie",
+            "name": "Test",
+            "year": false,
+            "genres": false,
+            "cast": false,
+            "videos": false,
+            "poster": false
+        }"#;
+        let detail: MetaDetail = serde_json::from_str(raw).expect("false fields parse");
+        assert_eq!(detail.id, "tt1234567");
+        assert_eq!(detail.year, None);
+        assert!(detail.genres.is_empty());
+        assert!(detail.cast.is_empty());
+        assert!(detail.videos.is_empty());
+        assert_eq!(detail.poster, None);
+    }
+
+    #[test]
+    fn test_stream_item_false_url_and_hints_parse_as_absent() {
+        let raw = r#"{"name": "X", "url": false, "behaviorHints": false}"#;
+        let item: StreamItem = serde_json::from_str(raw).expect("false url/hints parse");
+        assert_eq!(item.url, None);
+        assert_eq!(item.behavior_hints, None);
+    }
+
+    #[test]
+    fn test_manifest_false_lists_parse_as_empty() {
+        let raw = r#"{
+            "id": "com.example",
+            "name": "Example",
+            "resources": false,
+            "types": false,
+            "catalogs": false,
+            "idPrefixes": false
+        }"#;
+        let manifest: AddonManifest =
+            serde_json::from_str(raw).expect("false manifest lists parse");
+        assert!(manifest.resources.is_empty());
+        assert!(manifest.types.is_empty());
+        assert!(manifest.catalogs.is_empty());
+        assert!(manifest.id_prefixes.is_empty());
     }
 }

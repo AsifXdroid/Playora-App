@@ -215,26 +215,97 @@ impl AddonClient {
             .map_err(|e| format!("Invalid streams response JSON: {e}"))?;
 
         if let Some(val) = raw.get_mut("streams").map(serde_json::Value::take) {
-            serde_json::from_value(val).map_err(|e| format!("Failed to parse streams: {e}"))
+            parse_stream_items(val)
         } else if raw.is_array() {
-            serde_json::from_value(raw)
-                .map_err(|e| format!("Failed to parse raw stream array: {e}"))
+            parse_stream_items(raw)
         } else {
             Ok(Vec::new())
         }
     }
 }
 
+/// One bad stream must not kill all streams: stream items parse one
+/// at a time, failures are skipped (see serde_helpers).
+fn parse_stream_items(val: serde_json::Value) -> Result<Vec<StreamItem>, String> {
+    let serde_json::Value::Array(items) = val else {
+        return Err("Failed to parse streams: expected an array".to_string());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match serde_json::from_value::<StreamItem>(item) {
+            Ok(s) => out.push(s),
+            Err(e) => log::warn!("skipping unparseable stream item: {e}"),
+        }
+    }
+    Ok(out)
+}
+
 fn parse_catalog_metas(mut raw: serde_json::Value) -> Result<Vec<MetaItem>, String> {
-    if let Some(val) = raw.get_mut("metas").map(serde_json::Value::take) {
-        serde_json::from_value(val).map_err(|e| format!("Failed to parse metas: {e}"))
+    // One bad item must not kill the whole page: metas parse one at a
+    // time, failures are skipped (see serde_helpers). Items without an
+    // id are dropped too — they can never be opened.
+    let arr = if let Some(val) = raw.get_mut("metas").map(serde_json::Value::take) {
+        val
     } else if let Some(val) = raw.get_mut("items").map(serde_json::Value::take) {
-        serde_json::from_value(val).map_err(|e| format!("Failed to parse items: {e}"))
+        val
     } else if let Some(val) = raw.get_mut("results").map(serde_json::Value::take) {
-        serde_json::from_value(val).map_err(|e| format!("Failed to parse items: {e}"))
+        val
     } else if raw.is_array() {
-        serde_json::from_value(raw).map_err(|e| format!("Failed to parse raw array metas: {e}"))
+        raw
     } else {
-        Ok(Vec::new())
+        return Ok(Vec::new());
+    };
+    let serde_json::Value::Array(items) = arr else {
+        return Err("Failed to parse metas: expected an array".to_string());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match serde_json::from_value::<MetaItem>(item) {
+            Ok(m) => {
+                if !m.id.trim().is_empty() {
+                    out.push(m);
+                }
+            }
+            Err(e) => log::warn!("skipping unparseable catalog meta: {e}"),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_catalog_metas_skips_bad_item() {
+        let raw = serde_json::json!({
+            "metas": [
+                {"id": "tt1", "type": "movie", "name": "Good"},
+                "junk",
+                {"type": "movie", "name": "No id"},
+                {"id": "tt2", "type": "series", "name": "Also good", "poster": false}
+            ]
+        });
+        let items = parse_catalog_metas(raw).expect("parse metas");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "tt1");
+        assert_eq!(items[1].id, "tt2");
+        assert_eq!(items[1].poster, None);
+    }
+
+    #[test]
+    fn test_parse_stream_items_skips_bad_item() {
+        let raw = serde_json::json!([
+            {"name": "Good", "url": "https://example.com/a.mp4"},
+            42,
+            {"name": "No url", "url": false}
+        ]);
+        let items = parse_stream_items(raw).expect("parse streams");
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0].url.as_deref(),
+            Some("https://example.com/a.mp4")
+        );
+        assert_eq!(items[1].url, None);
     }
 }
