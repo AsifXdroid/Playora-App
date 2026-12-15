@@ -22,7 +22,12 @@ use moviebox_tui::config;
 use moviebox_tui::download::{self, safe_file_stem};
 use moviebox_tui::favorites::{FavoriteItem, FavoritesManager};
 use moviebox_tui::history::{HistoryManager, WatchHistoryItem};
-use moviebox_tui::player::{self, PlayerKind};
+use moviebox_tui::player;
+// PlayerKind is only used by the desktop external-player path
+// (cfg'd out on Android) — gate the import so the Android build
+// does not warn about an unused import.
+#[cfg(not(target_os = "android"))]
+use moviebox_tui::player::PlayerKind;
 use moviebox_tui::providers::addons::client::AddonClient;
 use moviebox_tui::providers::addons::models::{addon_preset, InstalledAddon};
 use moviebox_tui::providers::matcher::{parse_year, pin_key};
@@ -1976,12 +1981,15 @@ async fn spawn_download_worker(
     app: tauri::AppHandle,
     service: Arc<MovieBoxService>,
     downloads_ref: Arc<Mutex<Vec<UiDownloadItem>>>,
-    proxy_mutex: Arc<Mutex<Option<LocalStreamProxy>>>,
+    // Underscore-prefixed: on Android their only uses (the ffmpeg /
+    // proxy DASH-download path) are cfg'd out, so without the prefix
+    // the Android build warns about unused parameters.
+    _proxy_mutex: Arc<Mutex<Option<LocalStreamProxy>>>,
     dl_id: String,
     dest: PathBuf,
     req: DownloadRequest,
     cancel: Arc<AtomicBool>,
-    pid_slot: Arc<Mutex<Option<u32>>>,
+    _pid_slot: Arc<Mutex<Option<u32>>>,
     exited: Arc<AtomicBool>,
     done: Arc<tokio::sync::Notify>,
     torrent_stream_ref: Arc<Mutex<Option<torrent_stream::TorrentStreamSession>>>,
@@ -2188,7 +2196,7 @@ async fn spawn_download_worker(
         #[cfg(not(target_os = "android"))]
         {
             let proxy = {
-                let mut guard = proxy_mutex.lock().await;
+                let mut guard = _proxy_mutex.lock().await;
                 if guard.is_none() {
                     *guard = Some(LocalStreamProxy::start().await?);
                 }
@@ -2234,7 +2242,7 @@ async fn spawn_download_worker(
                 match child_res {
                     Ok(child) => {
                         {
-                            let mut p = pid_slot.lock().await;
+                            let mut p = _pid_slot.lock().await;
                             *p = child.id();
                         }
                         let dest_poll = dest.clone();
@@ -2275,7 +2283,7 @@ async fn spawn_download_worker(
                         done_flag.store(true, Ordering::Relaxed);
                         let _ = poller.await;
                         {
-                            let mut p = pid_slot.lock().await;
+                            let mut p = _pid_slot.lock().await;
                             *p = None;
                         }
                     }
@@ -3221,7 +3229,20 @@ fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
     let dl_dir = moviebox_tui::service::resolve_download_dir(
         cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
     );
+    // Fresh-install default player: on desktop the inbuilt WebView player
+    // is crash-prone, so prefer a detected external player (mpv first,
+    // then vlc) and only fall back to "builtin" when neither is installed.
+    // Android always uses "builtin" (its detected list holds only that).
+    #[cfg(target_os = "android")]
     let fallback_player = builtin_player_name();
+    #[cfg(not(target_os = "android"))]
+    let fallback_player = if detected.iter().any(|p| p == "mpv") {
+        "mpv".to_string()
+    } else if detected.iter().any(|p| p == "vlc") {
+        "vlc".to_string()
+    } else {
+        builtin_player_name()
+    };
 
     Ok(UiSettings {
         default_player: cfg
