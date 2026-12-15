@@ -3397,6 +3397,11 @@ pub struct PlayerPrefs {
     pub captions_enabled: bool,
     pub caption_theme: String,
     pub caption_size: u32,
+    /// Preferred subtitle language ("hi", "en", …). Empty = no
+    /// preference yet. New field — `default` so old saved prefs
+    /// (which lack it) still parse.
+    #[serde(default)]
+    pub caption_language: String,
     #[serde(rename = "brightness", alias = "player_brightness")]
     pub player_brightness: f32,
     #[serde(rename = "volume", alias = "player_volume")]
@@ -3421,6 +3426,7 @@ impl Default for PlayerPrefs {
             captions_enabled: true,
             caption_theme: "default".to_string(),
             caption_size: 100,
+            caption_language: String::new(),
             player_brightness: -1.0,
             player_volume: 1.0,
             playback_speed: 1.0,
@@ -3439,6 +3445,7 @@ fn get_player_prefs() -> Result<PlayerPrefs, String> {
         captions_enabled: cfg.captions_enabled,
         caption_theme: cfg.caption_theme,
         caption_size: cfg.caption_size,
+        caption_language: cfg.caption_language,
         // 1.0 was the old default and there is no brightness setting in
         // the UI, so a saved 1.0 was never user-chosen — it forced every
         // playback to full brightness. Treat it as system default.
@@ -3462,6 +3469,7 @@ fn save_player_prefs(prefs: PlayerPrefs) -> Result<(), String> {
         cfg.captions_enabled = prefs.captions_enabled;
         cfg.caption_theme = prefs.caption_theme;
         cfg.caption_size = prefs.caption_size.clamp(50, 200);
+        cfg.caption_language = prefs.caption_language;
         cfg.player_brightness = if prefs.player_brightness < 0.0 {
             -1.0
         } else {
@@ -3540,6 +3548,16 @@ pub struct PlayerState {
     pub closed: bool,
     /// "Up next" countdown running — keep polling for next_requested.
     pub auto_next_pending: bool,
+    /// In-player prefs as the native Android player last reported
+    /// them. Desktop returns the defaults below — the desktop player
+    /// persists its own changes straight into the shared prefs via
+    /// onUpdatePrefs, so the frontend must only apply these on
+    /// Android, never let them overwrite desktop values.
+    pub speed: f32,
+    pub captions_enabled: bool,
+    pub caption_theme: String,
+    pub quality: String,
+    pub brightness: f32,
 }
 
 #[tauri::command]
@@ -3579,6 +3597,34 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
                     .get("autoNextPending")
                     .and_then(|x: &serde_json::Value| x.as_bool())
                     .unwrap_or(false),
+                // In-player prefs reported by the native player (see
+                // PlayerActivity.currentSpeed etc.). Defaults = the
+                // launch values, so an old build that doesn't report
+                // them reads back exactly what was sent in.
+                speed: v
+                    .get("speed")
+                    .and_then(|x: &serde_json::Value| x.as_f64())
+                    .map(|x| x as f32)
+                    .unwrap_or(1.0),
+                captions_enabled: v
+                    .get("captionsEnabled")
+                    .and_then(|x: &serde_json::Value| x.as_bool())
+                    .unwrap_or(true),
+                caption_theme: v
+                    .get("captionTheme")
+                    .and_then(|x: &serde_json::Value| x.as_str())
+                    .unwrap_or("default")
+                    .to_string(),
+                quality: v
+                    .get("quality")
+                    .and_then(|x: &serde_json::Value| x.as_str())
+                    .unwrap_or("auto")
+                    .to_string(),
+                brightness: v
+                    .get("brightness")
+                    .and_then(|x: &serde_json::Value| x.as_f64())
+                    .map(|x| x as f32)
+                    .unwrap_or(-1.0),
             },
             Err(_) => PlayerState {
                 position_seconds: 0,
@@ -3588,6 +3634,11 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
                 ended: false,
                 closed: false,
                 auto_next_pending: false,
+                speed: 1.0,
+                captions_enabled: true,
+                caption_theme: "default".to_string(),
+                quality: "auto".to_string(),
+                brightness: -1.0,
             },
         }
     }
@@ -3603,6 +3654,11 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
                 ended: false,
                 closed: false,
                 auto_next_pending: false,
+                speed: 1.0,
+                captions_enabled: true,
+                caption_theme: "default".to_string(),
+                quality: "auto".to_string(),
+                brightness: -1.0,
             };
         };
         let Some(sess) = guard.as_mut() else {
@@ -3614,6 +3670,11 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
                 ended: false,
                 closed: false,
                 auto_next_pending: false,
+                speed: 1.0,
+                captions_enabled: true,
+                caption_theme: "default".to_string(),
+                quality: "auto".to_string(),
+                brightness: -1.0,
             };
         };
         if sess.running {
@@ -3650,6 +3711,14 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
             ended: sess.ended,
             closed: false,
             auto_next_pending: false,
+            // Desktop reports defaults: the desktop player persists
+            // its own changes via onUpdatePrefs, and the frontend
+            // only applies these fields on Android.
+            speed: 1.0,
+            captions_enabled: true,
+            caption_theme: "default".to_string(),
+            quality: "auto".to_string(),
+            brightness: -1.0,
         }
     }
 }
