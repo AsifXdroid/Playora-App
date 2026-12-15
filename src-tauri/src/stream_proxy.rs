@@ -158,6 +158,9 @@ impl LocalStreamProxy {
     }
 }
 
+// Only called from the desktop player path (cfg'd out on Android) —
+// gate it so the Android build does not warn about dead code.
+#[cfg(not(target_os = "android"))]
 pub fn token_from_proxy_url(proxy_url: &str) -> Option<String> {
     let rest = proxy_url.split("/p/").nth(1)?;
     let token = rest.split('/').next()?.trim();
