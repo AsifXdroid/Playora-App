@@ -36,6 +36,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.HorizontalScrollView
@@ -158,6 +160,13 @@ class PlayerActivity : AppCompatActivity() {
   private lateinit var pipBtn: ImageView
   private lateinit var settingsBtn: TextView
   private lateinit var settingsSheet: ScrollView
+  // Generation counter for the settings sheet's open/close animation:
+  // a close that was cancelled by a reopen must never hide the sheet,
+  // and a stale posted open must never start an animation after a
+  // close. (ViewPropertyAnimator.withEndAction does not run when its
+  // animation is cancelled, but the posted pivot runnable below needs
+  // the same guard, so both check the token.)
+  private var settingsSheetAnimToken: Int = 0
   private lateinit var errorBox: LinearLayout
   private lateinit var errorText: TextView
   // Buffering indicator, owned by us: the Media3 built-in one was
@@ -384,6 +393,45 @@ class PlayerActivity : AppCompatActivity() {
       } else {
         intArrayOf(0x28FFFFFF, 0x04FFFFFF, 0x00000000)
       }
+    ).apply {
+      cornerRadius = radius
+    }
+
+    return LayerDrawable(arrayOf(baseFill, specularSheen))
+  }
+
+  /**
+   * The settings sheet's NEW liquid-glass surface (item 5, post-1.1.0
+   * fixes): the same dark glass the web kit's popups wear — a flat
+   * translucent dark body ≈ rgba(22,22,24,0.78), a thin bright rim,
+   * and a soft top sheen. It deliberately does NOT reuse
+   * glassSurfaceDrawable: that gradient is the older hand-rolled
+   * glass the pills and HUDs still use; only this sheet changes.
+   *
+   * No live backdrop blur here, on purpose: on this project
+   * (minSdk 24, compileSdk 36) there is no API that blurs what lies
+   * *behind* a view inside the same window. RenderEffect blurs the
+   * contents of the RenderNode it is installed on — put on the sheet
+   * it would blur the sheet's own rows and text — and
+   * Window.setBackgroundBlurRadius only blurs the screen behind the
+   * window (and needs a translucent floating window; this activity
+   * is opaque fullscreen, and the video is inside it). A true
+   * backdrop effect (RenderNode.setBackdropRenderEffect) needs SDK
+   * 37.2. The translucent fill + bright rim + sheen is the glass;
+   * the video stays sharp behind it, so quality / aspect changes
+   * stay visible while the sheet is open.
+   */
+  private fun liquidGlassSettingsDrawable(): LayerDrawable {
+    val radius = dp(22).toFloat()
+    val baseFill = GradientDrawable().apply {
+      cornerRadius = radius
+      setColor(0xC7161618.toInt())
+      setStroke(dp(1), 0x99FFFFFF.toInt())
+    }
+
+    val specularSheen = GradientDrawable(
+      GradientDrawable.Orientation.TOP_BOTTOM,
+      intArrayOf(0x1AFFFFFF, 0x03FFFFFF, 0x00000000)
     ).apply {
       cornerRadius = radius
     }
@@ -917,7 +965,7 @@ class PlayerActivity : AppCompatActivity() {
     val scroll = ScrollView(this).apply {
       visibility = View.GONE
       isVerticalScrollBarEnabled = false
-      background = glassSurfaceDrawable(22, elevated = true)
+      background = liquidGlassSettingsDrawable()
       // MATCH_PARENT height (not WRAP_CONTENT): a ScrollView
       // sized to its content grows past the bottom margin on a
       // short landscape screen, so the last rows (Playback Speed,
@@ -1519,11 +1567,70 @@ class PlayerActivity : AppCompatActivity() {
     val show = !forceClose && settingsSheet.visibility != View.VISIBLE
     if (show) {
       refreshSettingsSelections()
+      // Grow-out from the settings gear, like the liquid-glass
+      // popups elsewhere in the app: the sheet swells out of the
+      // gear (scale + fade, slight overshoot, then settles). The
+      // pivot is the gear's centre in the sheet's own coordinates —
+      // measured after layout, since the sheet was GONE until now.
+      // No auto-dismiss is added anywhere: the sheet stays open
+      // while the user tweaks settings (keepControlsAwakeForSettings
+      // already holds the controls awake for it).
+      val token = ++settingsSheetAnimToken
+      settingsSheet.animate().cancel()
       settingsSheet.visibility = View.VISIBLE
+      settingsSheet.alpha = 0f
+      settingsSheet.scaleX = 0.92f
+      settingsSheet.scaleY = 0.92f
       styleBareGear(active = true)
       keepControlsAwakeForSettings()
+      settingsSheet.post {
+        if (token == settingsSheetAnimToken) {
+          val gearLoc = IntArray(2)
+          settingsBtn.getLocationOnScreen(gearLoc)
+          val sheetLoc = IntArray(2)
+          settingsSheet.getLocationOnScreen(sheetLoc)
+          settingsSheet.pivotX = (gearLoc[0] + settingsBtn.width / 2f) - sheetLoc[0]
+          settingsSheet.pivotY = (gearLoc[1] + settingsBtn.height / 2f) - sheetLoc[1]
+          settingsSheet.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .alpha(1f)
+            .setDuration(280L)
+            .setInterpolator(OvershootInterpolator(1.5f))
+            .withLayer()
+            .start()
+        }
+      }
     } else {
-      settingsSheet.visibility = View.GONE
+      if (settingsSheet.visibility != View.VISIBLE) {
+        // Already hidden: nothing to animate. Just make sure the
+        // gear and the controls timeout are in their resting state.
+        styleBareGear(active = false)
+        playerView.controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS
+        if (!inPipMode) playerView.showController()
+        return
+      }
+      // Shrink + fade back towards the gear; only hide at the end,
+      // and only if nothing reopened the sheet meanwhile (the token
+      // also guards the posted open runnable above).
+      val token = ++settingsSheetAnimToken
+      settingsSheet.animate().cancel()
+      settingsSheet.animate()
+        .scaleX(0.94f)
+        .scaleY(0.94f)
+        .alpha(0f)
+        .setDuration(180L)
+        .setInterpolator(DecelerateInterpolator())
+        .withLayer()
+        .withEndAction {
+          if (token == settingsSheetAnimToken) {
+            settingsSheet.visibility = View.GONE
+            settingsSheet.scaleX = 1f
+            settingsSheet.scaleY = 1f
+            settingsSheet.alpha = 1f
+          }
+        }
+        .start()
       styleBareGear(active = false)
       // Restore the normal auto-hide countdown (restarted from now)
       // so controls don't stay on screen forever after closing.
