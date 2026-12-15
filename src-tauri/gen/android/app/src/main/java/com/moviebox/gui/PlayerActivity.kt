@@ -124,6 +124,16 @@ class PlayerActivity : AppCompatActivity() {
     // polling before the countdown fired nextRequested, so auto-next
     // never started the next episode.
     @Volatile var autoNextPending: Boolean = false
+    // In-player prefs, reported to the frontend via getPlayerState so
+    // a change he makes inside the player carries forward to the next
+    // video (the frontend saves them into the shared prefs). Volume
+    // is the Android system volume — nothing app-side to report.
+    // Audio language already persists in SharedPreferences.
+    @Volatile var currentSpeed: Float = 1f
+    @Volatile var currentCaptionsEnabled: Boolean = true
+    @Volatile var currentCaptionTheme: String = "default"
+    @Volatile var currentQuality: String = "auto"
+    @Volatile var currentBrightness: Float = -1f
 
     fun resetState() {
       lastPositionSeconds = 0
@@ -133,6 +143,11 @@ class PlayerActivity : AppCompatActivity() {
       ended = false
       closed = false
       autoNextPending = false
+      currentSpeed = 1f
+      currentCaptionsEnabled = true
+      currentCaptionTheme = "default"
+      currentQuality = "auto"
+      currentBrightness = -1f
     }
 
     // Normal controls auto-hide delay. While the settings sheet is
@@ -1072,6 +1087,8 @@ class PlayerActivity : AppCompatActivity() {
             toggleCaptions()
           }
           captionTheme = key
+          // Report it so the next video opens with this caption style.
+          currentCaptionTheme = key
           applyCaptionStyle()
           refreshSettingsSelections()
         }
@@ -1089,6 +1106,8 @@ class PlayerActivity : AppCompatActivity() {
         val pill = makeSettingsPill(label, idx == speedIndex) {
           speedIndex = idx
           exoPlayer?.setPlaybackSpeed(speeds[speedIndex])
+          // Report it so the next video opens at this speed.
+          currentSpeed = speeds[speedIndex]
           refreshSettingsSelections()
         }
         speedPills.add(idx to pill)
@@ -1283,6 +1302,7 @@ class PlayerActivity : AppCompatActivity() {
     } else if (detectedTrackHeights.size > 1) {
       val autoPill = makeSettingsPill("Auto", qualityPref == "auto") {
         qualityPref = "auto"
+        currentQuality = qualityPref
         applyQuality()
         refreshSettingsSelections()
       }
@@ -1292,6 +1312,7 @@ class PlayerActivity : AppCompatActivity() {
         val key = "${h}p"
         val pill = makeSettingsPill(key, qualityPref.equals(key, ignoreCase = true)) {
           qualityPref = key
+          currentQuality = qualityPref
           applyQuality()
           refreshSettingsSelections()
         }
@@ -1307,6 +1328,7 @@ class PlayerActivity : AppCompatActivity() {
       qualities.forEachIndexed { idx, q ->
         val pill = makeSettingsPill(qualityLabels[idx], q.equals(qualityPref, ignoreCase = true)) {
           qualityPref = q
+          currentQuality = qualityPref
           applyQuality()
           refreshSettingsSelections()
         }
@@ -1326,6 +1348,8 @@ class PlayerActivity : AppCompatActivity() {
     // Keep the bare quality ("1080p") so maxHeight parsing and saved prefs
     // keep working; the "(Preview)" tag lives on the pill label only.
     qualityPref = opt.label.removeSuffix(" (Preview)")
+    // Report it so the next video opens at this quality cap.
+    currentQuality = qualityPref
     savedPosition = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: savedPosition
     savedPlayWhenReady = exoPlayer?.playWhenReady ?: true
     streamUrl = opt.url
@@ -1857,6 +1881,8 @@ class PlayerActivity : AppCompatActivity() {
               if (gestureMode == 1) {
                 val nextB = (startBrightness + deltaRatio).coerceIn(0.02f, 1f)
                 brightnessPref = nextB
+                // Report it so the next video opens at this brightness.
+                currentBrightness = nextB
                 applyBrightness()
                 showGestureHud(isBrightness = true, nextB, isLeft = true)
               } else {
@@ -2074,6 +2100,13 @@ class PlayerActivity : AppCompatActivity() {
     if (v in 0f..1f) volumePref = v
     val q = intent.getStringExtra(EXTRA_QUALITY) ?: "auto"
     qualityPref = q
+    // Report the launch values until he changes something in-player,
+    // so the frontend can tell a real change apart from these.
+    currentSpeed = speeds[speedIndex]
+    currentCaptionsEnabled = captionsEnabled
+    currentCaptionTheme = captionTheme
+    currentQuality = qualityPref
+    currentBrightness = brightnessPref
 
     releaseQualities.clear()
     detectedTrackHeights = emptyList()
@@ -2155,6 +2188,8 @@ class PlayerActivity : AppCompatActivity() {
   private fun toggleCaptions() {
     val selector = trackSelector ?: return
     captionsEnabled = !captionsEnabled
+    // Report it so the next video opens with captions the same way.
+    currentCaptionsEnabled = captionsEnabled
     selector.parameters = selector.buildUponParameters()
       .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !captionsEnabled)
       .build()

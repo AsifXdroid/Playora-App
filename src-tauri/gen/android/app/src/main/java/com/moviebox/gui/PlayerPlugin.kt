@@ -126,6 +126,15 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     ret.put("ended", PlayerActivity.ended)
     ret.put("closed", PlayerActivity.closed)
     ret.put("autoNextPending", PlayerActivity.autoNextPending)
+    // In-player prefs, so a change made inside the player carries
+    // forward to the next video (the frontend saves them into the
+    // shared prefs). Audio language is not here — it already
+    // persists in the player's own SharedPreferences.
+    ret.put("speed", PlayerActivity.currentSpeed)
+    ret.put("captionsEnabled", PlayerActivity.currentCaptionsEnabled)
+    ret.put("captionTheme", PlayerActivity.currentCaptionTheme)
+    ret.put("quality", PlayerActivity.currentQuality)
+    ret.put("brightness", PlayerActivity.currentBrightness)
     invoke.resolve(ret)
   }
 
