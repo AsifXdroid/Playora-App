@@ -337,6 +337,9 @@ export interface PlayerPrefs {
   captions_enabled: boolean
   caption_theme: string
   caption_size: number
+  /** Preferred subtitle language as a normalised code ("hi", "en", …).
+   * Empty = no preference yet, first subtitle wins. */
+  caption_language: string
   brightness: number
   volume: number
   speed: number
@@ -367,6 +370,14 @@ export interface PlayerState {
   closed: boolean
   /** "Up next" countdown running — keep polling for next_requested. */
   auto_next_pending: boolean
+  /** In-player prefs as the native Android player last reported them
+   * (speed, captions, quality, brightness). Desktop returns the
+   * defaults — only apply these on Android. */
+  speed: number
+  captions_enabled: boolean
+  caption_theme: string
+  quality: string
+  brightness: number
 }
 
 export async function getPlayerState(): Promise<PlayerState> {
