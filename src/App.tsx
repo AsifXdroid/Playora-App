@@ -1282,20 +1282,18 @@ const REFRESH_RATE_KEY = 'moviebox.refresh_rate'
 
 // Track 1 Settings redesign: sub-screens inside the Settings view. Local
 // state only — the Page type and bottom nav are untouched, except Watch
-// History which navigates to the existing 'history' page. 'subtitles' is
-// a child of 'advanced', so Back from it returns to 'advanced'.
+// History which navigates to the existing 'history' page.
+// (Post-1.1.0 cleanup: the 'provider', 'speed', 'quality' and
+// 'subtitles' drill-ins were removed — those options live only in
+// the video player's own settings panel now.)
 type SettingsView =
   | 'main'
   | 'player'
-  | 'provider'
-  | 'speed'
-  | 'quality'
   | 'addons'
   | 'favorites'
   | 'storage'
   | 'updates'
   | 'advanced'
-  | 'subtitles'
   | 'about'
   | 'tester'
   | 'licences'
@@ -2040,7 +2038,16 @@ export default function App() {
         const allowed = isAndroid ? ['builtin'] : ['builtin', 'mpv', 'vlc']
         const filtered = (s.detected_players ?? []).filter((p) => allowed.includes(p))
         const available = filtered.length > 0 ? filtered : ['builtin']
-        const fallback = 'builtin'
+        // Fresh-install default: on desktop prefer a detected external
+        // player (mpv, then vlc) — the inbuilt player crashes on PC.
+        // Mobile stays on the inbuilt player.
+        const fallback = isAndroid
+          ? 'builtin'
+          : available.includes('mpv')
+            ? 'mpv'
+            : available.includes('vlc')
+              ? 'vlc'
+              : 'builtin'
         setPlayer(allowed.includes(s.default_player) ? s.default_player : fallback)
         setDetectedPlayers(available)
         setDownloadDir(s.download_dir)
@@ -3787,9 +3794,16 @@ export default function App() {
   // it lands. Declared before handleDownload, which calls it for
   // quiet (hold-to-download) starts.
   const flyDownloadIcon = (title: string) => {
+    // TEMP-DEBUG (post-1.1.0 fly fix): prove on-device whether the
+    // fly fires at all and where it is aimed. Remove once confirmed.
     const target = document
       .querySelector('[aria-label="Downloads"]')
       ?.getBoundingClientRect()
+    console.log('[fly-debug] flyDownloadIcon', {
+      title,
+      targetFound: !!target,
+      from: holdPointRef.current,
+    })
     const tx = target ? target.left + target.width / 2 : window.innerWidth / 2
     const ty = target ? target.top + target.height / 2 : window.innerHeight - 48
     const from = holdPointRef.current ?? {
@@ -3831,6 +3845,11 @@ export default function App() {
           cover_url: details.poster_url ?? null,
         })
         if (item.status === 'Completed') {
+          // TEMP-DEBUG (post-1.1.0 fly fix): this branch skips the
+          // fly on purpose (nothing new started) — log it so a
+          // missing fly on a re-download is not mistaken for a
+          // broken fly. Remove once confirmed.
+          console.log('[fly-debug] skip fly: already downloaded', details.title)
           showToast('Already downloaded — find it in Downloads')
         } else if (opts?.quiet) {
           // Slide-to-download (item 2): no toast and no jump to the
@@ -3999,13 +4018,11 @@ export default function App() {
   // everything else returns straight to the main list.
   const backFromSettingsView = () =>
     setSettingsView((v) =>
-      v === 'subtitles' || v === 'speed' || v === 'quality' || v === 'provider'
-        ? 'player'
-        : v === 'tester'
-          ? 'advanced'
-          : v === 'licences'
-            ? 'about'
-            : 'main',
+      v === 'tester'
+        ? 'advanced'
+        : v === 'licences'
+          ? 'about'
+          : 'main',
     )
 
   // Torrentio is the one addon with a top-level switch: the switch installs
@@ -4822,7 +4839,13 @@ export default function App() {
     if (!downloadPick) return
     const { cand, rel } = downloadPick
     if (downloadBlockReason(rel, isAndroid) !== null) return
-    setDownloadSheetOpen(false)
+    // Post-1.1.0 fix: the slide's tick needs ~0.47s to draw, but
+    // the sheet used to close in ~0.18s and unmounted the slide
+    // first. The download itself starts at once below — only the
+    // sheet close waits 600ms, so the tick is visible before the
+    // sheet leaves. (Kept here, not in the slide handler, so a
+    // Cancel tap during the wait still just closes the sheet.)
+    window.setTimeout(() => setDownloadSheetOpen(false), 600)
     // Quiet start: no toast and no jump to the Downloads page yet —
     // the icon flies from the slide to the nav first and the toast
     // pops when it lands (same as hold-to-download did).
@@ -4996,7 +5019,11 @@ export default function App() {
                   text; they float over the poster's top-half
                   background and never touch the back button (left)
                   or the title (below). */}
-              <div className="relative z-10 mb-6 flex items-start justify-between gap-3">
+              {/* Post-1.1.0 fix: the top buttons stay put while the
+                  page scrolls — sticky inside the scrolling main.
+                  The gradient scrim keeps the bare icons legible
+                  over the poster / content scrolling under them. */}
+              <div className="sticky top-0 z-30 -mx-4 sm:-mx-6 px-4 sm:px-6 pt-2 pb-3 mb-6 flex items-start justify-between gap-3 bg-gradient-to-b from-[#08090A] via-[#08090A]/85 to-transparent">
                 <ProminentBackButton onBack={closeDetail} />
                 <div className="flex flex-col items-center gap-2 shrink-0">
                   <GlassButton
@@ -6809,7 +6836,7 @@ export default function App() {
             </motion.div>
           ) : (
             /* Settings Page — flat Material 3 list (Track 1 redesign).
-               Top level: 16 rows in 6 sections. Details live one tap away
+               Top level: 11 rows in 6 sections. Details live one tap away
                in sub-screens driven by settingsView (local state — the Page
                type and bottom nav are untouched), except Watch History,
                which navigates to the existing 'history' page. */
@@ -6843,7 +6870,7 @@ export default function App() {
                     <SettingsRow
                       label="Player"
                       value={formatPlayerName(player)}
-                      hint="Provider, audio, captions, quality, speed & more — all in one place"
+                      hint="Player choice, audio, captions & more — all in one place"
                       chevron
                       onClick={() => setSettingsView('player')}
                     />
@@ -6965,14 +6992,13 @@ export default function App() {
                         </SettingsNote>
                       )}
 
-                      <SettingsSection title="Provider">
-                        <SettingsRow
-                          label="Provider"
-                          value={providerLabel(provider)}
-                          hint="Default search & stream source"
-                          chevron
-                          onClick={() => setSettingsView('provider')}
-                        />
+                      {/* Post-1.1.0 cleanup: the Provider picker row
+                          is gone from app Settings (the default
+                          provider is now auto-chosen only — the
+                          per-title Sources pill + auto-switcher
+                          below still work). Only the auto-switch
+                          toggle stays here. */}
+                      <SettingsSection title="Provider switching">
                         <SettingsRow
                           label="Switch provider automatically"
                           info="When the current provider only has a 15-min preview — or nothing at all — try another provider for the same title"
@@ -6994,10 +7020,6 @@ export default function App() {
                           info="Hindi by default — pick another track in the player and it remembers your choice"
                         />
                         <SettingsRow
-                          label="Volume boost"
-                          hint="Swipe volume past 100% in the player"
-                        />
-                        <SettingsRow
                           label="Captions"
                           right={
                             <SettingsSwitch
@@ -7015,128 +7037,14 @@ export default function App() {
                           label="Subtitle language"
                           hint="Comes with each stream — pick it in the player when a title has more than one"
                         />
-                        <SettingsRow
-                          label="Caption appearance"
-                          value={
-                            playerPrefs.caption_theme === 'yellow'
-                              ? 'Yellow'
-                              : playerPrefs.caption_theme === 'large'
-                                ? 'Large'
-                                : 'Default'
-                          }
-                          chevron
-                          onClick={() => setSettingsView('subtitles')}
-                        />
-                      </SettingsSection>
-
-                      <SettingsSection title="Playback defaults">
-                        <SettingsRow
-                          label="Video quality"
-                          value={
-                            playerPrefs.quality === 'auto'
-                              ? 'Auto'
-                              : playerPrefs.quality === '480p'
-                                ? 'Data saver'
-                                : playerPrefs.quality
-                          }
-                          hint="Data saver streams at 480p"
-                          chevron
-                          onClick={() => setSettingsView('quality')}
-                        />
-                        <SettingsRow
-                          label="Playback speed"
-                          value={`${playerPrefs.speed}×`}
-                          chevron
-                          onClick={() => setSettingsView('speed')}
-                        />
-                        <SettingsRow
-                          label="Auto-play next episode"
-                          right={
-                            <SettingsSwitch
-                              checked={playerPrefs.auto_next}
-                              onToggle={() =>
-                                updatePlayerPrefs({ auto_next: !playerPrefs.auto_next })
-                              }
-                              label="Auto-play next episode"
-                            />
-                          }
-                        />
-                        <SettingsRow
-                          label="Player gestures"
-                          info="On the mobile player: hold for 2× speed · slide to scrub · double-tap ±10s."
-                        />
                       </SettingsSection>
                     </>
                   )}
 
-                  {settingsView === 'provider' && (
-                    <>
-                      <SettingsSubHeader title="Provider" onBack={backFromSettingsView} />
-                      <SettingsSection title="Provider">
-                        {PROVIDERS.map((prov) => (
-                          <SettingsOptionRow
-                            key={prov.id}
-                            label={prov.label}
-                            hint={
-                              prov.id === 'addons'
-                                ? 'Stremio addons (Torrentio)'
-                                : 'Default search & stream source'
-                            }
-                            selected={provider === prov.id}
-                            onSelect={() => persistSettings(player, prov.id, downloadDir)}
-                          />
-                        ))}
-                      </SettingsSection>
-                    </>
-                  )}
-
-                  {settingsView === 'speed' && (
-                    <>
-                      <SettingsSubHeader title="Playback speed" onBack={backFromSettingsView} />
-                      <SettingsSection title="Playback speed">
-                        {[0.75, 1, 1.25, 1.5, 2].map((sp) => (
-                          <SettingsOptionRow
-                            key={sp}
-                            label={`${sp}×`}
-                            selected={Math.abs(playerPrefs.speed - sp) < 0.05}
-                            onSelect={() => updatePlayerPrefs({ speed: sp })}
-                          />
-                        ))}
-                      </SettingsSection>
-                    </>
-                  )}
-
-                  {settingsView === 'quality' && (
-                    <>
-                      <SettingsSubHeader title="Video quality" onBack={backFromSettingsView} />
-                      <SettingsSection title="Video quality">
-                        {(
-                          [
-                            { value: 'auto', label: 'Auto', hint: 'Best available quality' },
-                            { value: '1080p', label: '1080p' },
-                            { value: '720p', label: '720p' },
-                            {
-                              value: '480p',
-                              label: 'Data saver',
-                              hint: 'Streams at 480p — uses the least data',
-                            },
-                          ] as { value: string; label: string; hint?: string }[]
-                        ).map((opt) => (
-                          <SettingsOptionRow
-                            key={opt.value}
-                            label={opt.label}
-                            hint={opt.hint}
-                            selected={playerPrefs.quality === opt.value}
-                            onSelect={() => updatePlayerPrefs({ quality: opt.value })}
-                          />
-                        ))}
-                      </SettingsSection>
-                      <SettingsNote>
-                        Preferred quality for new streams. A title only plays at the
-                        qualities its source actually has.
-                      </SettingsNote>
-                    </>
-                  )}
+                  {/* Post-1.1.0 cleanup: the 'provider', 'speed'
+                      and 'quality' drill-in screens were removed
+                      with their rows — those options live only in
+                      the video player's own settings panel now. */}
 
                   {settingsView === 'addons' && (
                     <>
@@ -7540,48 +7448,10 @@ export default function App() {
                     </>
                   )}
 
-                  {settingsView === 'subtitles' && (
-                    <>
-                      <SettingsSubHeader title="Subtitles" onBack={backFromSettingsView} />
-                      <SettingsSection title="Caption style">
-                        {(
-                          [
-                            { value: 'default', label: 'Default' },
-                            { value: 'yellow', label: 'Yellow' },
-                            { value: 'large', label: 'Large' },
-                          ] as const
-                        ).map((opt) => (
-                          <SettingsOptionRow
-                            key={opt.value}
-                            label={opt.label}
-                            selected={playerPrefs.caption_theme === opt.value}
-                            onSelect={() => updatePlayerPrefs({ caption_theme: opt.value })}
-                          />
-                        ))}
-                      </SettingsSection>
-                      <SettingsSection title="Caption size">
-                        {(
-                          [
-                            { value: 75, label: 'Small' },
-                            { value: 100, label: 'Default' },
-                            { value: 150, label: 'Large' },
-                          ] as const
-                        ).map((opt) => (
-                          <SettingsOptionRow
-                            key={opt.value}
-                            label={opt.label}
-                            selected={playerPrefs.caption_size === opt.value}
-                            onSelect={() => updatePlayerPrefs({ caption_size: opt.value })}
-                          />
-                        ))}
-                      </SettingsSection>
-                      <SettingsNote>
-                        Subtitle language comes with each stream — pick it in the player
-                        when a title has more than one. Applies to the next stream you
-                        play.
-                      </SettingsNote>
-                    </>
-                  )}
+                  {/* Post-1.1.0 cleanup: the 'subtitles' drill-in
+                      screen was removed with its Caption appearance
+                      row — caption style/size live only in the video
+                      player's own settings panel now. */}
 
                   {settingsView === 'about' && (
                     <>
@@ -8647,7 +8517,12 @@ export default function App() {
                   tone="danger"
                   onConfirm={() => {
                     const action = confirmAction.onConfirm
-                    setConfirmAction(null)
+                    // Post-1.1.0 fix: the slide's tick needs ~0.47s
+                    // to draw, but the dialog used to close at once
+                    // and unmounted the slide first. The delete runs
+                    // now; only the dialog close waits 600ms, so the
+                    // tick is visible before it leaves.
+                    window.setTimeout(() => setConfirmAction(null), 600)
                     action()
                   }}
                 />
