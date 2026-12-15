@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
-import { AnimatePresence, motion } from 'framer-motion'
+import { AnimatePresence, animate, motion, useMotionValue } from 'framer-motion'
 import { listen } from '@tauri-apps/api/event'
 import {
   AlertTriangle,
@@ -575,6 +575,24 @@ function HistoryCard({
   // that would otherwise fire after the drag ends (and open the title).
   const draggedRef = useRef(false)
   const [exitDir, setExitDir] = useState(0)
+  // Rubber-band slide-to-delete: the card's own measured width decides
+  // the delete threshold (70% of the width — a nearly full slide).
+  // Anything shorter springs back to x:0 on release instead of deleting.
+  // x is a MotionValue driven by exactly one animation at a time (the
+  // drag while the finger is down, one spring on release) — see the
+  // motion.div below.
+  const cardRef = useRef<HTMLDivElement | null>(null)
+  const [cardWidth, setCardWidth] = useState(200)
+  const x = useMotionValue(0)
+  useEffect(() => {
+    const el = cardRef.current
+    if (!el) return
+    const measure = () => setCardWidth(el.offsetWidth || 200)
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
   const clearTimer = () => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current)
@@ -593,33 +611,57 @@ function HistoryCard({
         <span className="text-xs font-semibold text-white">Delete</span>
       </div>
     <motion.div
+      ref={cardRef}
       // Only the first screenful animates in (see Browse grid): a long
       // history animating every card at once froze the desktop webview.
       initial={index < 12 ? { opacity: 0, y: 14, scale: 0.96 } : false}
+      // x is NOT in the resting animate target on purpose: after a drag
+      // ends, framer-motion's animation state would re-assert x:0 through
+      // the shared transition (soft spring + up to 0.3s entrance delay)
+      // while the drag's own release inertia (velocity-carrying, 750ms
+      // decay, bounce at the constraints) also drove x — two springs
+      // fighting over one value is what made a partial swipe wobble
+      // instead of settling. x is driven only by the drag itself, by the
+      // single spring in onDragEnd below, and by the exit here.
       animate={
         exitDir !== 0
           ? { x: exitDir * 420, opacity: 0 }
-          : { opacity: 1, y: 0, scale: 1, x: 0 }
+          : { opacity: 1, y: 0, scale: 1 }
       }
+      style={{ x }}
       transition={{ ...SPRING_SOFT, delay: exitDir !== 0 ? 0 : Math.min(index, 10) * 0.03 }}
       whileHover={{ y: -5, scale: 1.02 }}
       whileTap={{ scale: 0.98 }}
       // Slide-to-delete: horizontal drag only (touch-action stays
       // pan-y, so vertical scroll still works). Disabled in select
       // mode, where taps toggle selection.
+      // Rubber band: the card follows the finger up to its full width,
+      // stretching a little past it (dragElastic), and on release below
+      // the delete threshold one critically-damped spring (stiffness
+      // 550, damping 45 — damping ratio ~0.96, no overshoot) carries it
+      // home with no delay. dragMomentum is off so no flick velocity
+      // is carried into the return.
       drag={selectionMode ? false : 'x'}
-      dragConstraints={{ left: -160, right: 160 }}
-      dragElastic={0.06}
+      dragConstraints={{ left: -cardWidth, right: cardWidth }}
+      dragElastic={0.08}
+      dragMomentum={false}
       onDragEnd={(_, info) => {
-        if (Math.abs(info.offset.x) > 90) {
+        // Delete ONLY on a nearly full slide: the finger must travel
+        // 70% of the card's width. Anything shorter springs back.
+        if (Math.abs(info.offset.x) >= cardWidth * 0.7) {
           draggedRef.current = true
           setExitDir(info.offset.x < 0 ? -1 : 1)
           window.setTimeout(onSwipeDelete, 180)
-        } else if (Math.abs(info.offset.x) > 10) {
-          draggedRef.current = true
-          window.setTimeout(() => {
-            draggedRef.current = false
-          }, 200)
+        } else {
+          // One spring, no delay, no overshoot — the card settles
+          // exactly where it started.
+          animate(x, 0, { type: 'spring', stiffness: 550, damping: 45 })
+          if (Math.abs(info.offset.x) > 10) {
+            draggedRef.current = true
+            window.setTimeout(() => {
+              draggedRef.current = false
+            }, 200)
+          }
         }
       }}
       role="button"
@@ -830,6 +872,59 @@ const cappedQuality = (
   if (!pref || pref === 'auto') return releaseQuality ?? 'auto'
   if (!releaseQuality) return pref
   return qualityRank(pref) < qualityRank(releaseQuality) ? pref : releaseQuality
+}
+
+// Subtitle language, normalised to a short code ("hi", "en", "ta", …)
+// from a subtitle's display name ("Hindi", "English [SDH]", "hin").
+// Unknown names pass through cleaned and lowercased, so an exact-name
+// match still works when both sides use the same wording.
+const normalizeSubtitleLang = (name: string): string => {
+  const clean = name
+    .toLowerCase()
+    .replace(/\[[^\]]*\]/g, '')
+    .replace(/\([^)]*\)/g, '')
+    .replace(/[^a-z]/g, '')
+  const known: Record<string, string> = {
+    hindi: 'hi', hin: 'hi', hi: 'hi',
+    english: 'en', eng: 'en', en: 'en',
+    tamil: 'ta', tam: 'ta', ta: 'ta',
+    telugu: 'te', tel: 'te', te: 'te',
+    malayalam: 'ml', mal: 'ml', ml: 'ml',
+    kannada: 'kn', kan: 'kn', kn: 'kn',
+    punjabi: 'pa', pan: 'pa', pa: 'pa',
+    bengali: 'bn', ben: 'bn', bn: 'bn',
+    marathi: 'mr', mar: 'mr', mr: 'mr',
+    urdu: 'ur', urd: 'ur', ur: 'ur',
+    gujarati: 'gu', guj: 'gu', gu: 'gu',
+    spanish: 'es', spa: 'es', es: 'es',
+    french: 'fr', fre: 'fr', fra: 'fr', fr: 'fr',
+    german: 'de', ger: 'de', deu: 'de', de: 'de',
+    portuguese: 'pt', por: 'pt', pt: 'pt',
+    arabic: 'ar', ara: 'ar', ar: 'ar',
+    japanese: 'ja', jpn: 'ja', ja: 'ja',
+    korean: 'ko', kor: 'ko', ko: 'ko',
+    chinese: 'zh', chi: 'zh', zho: 'zh', zh: 'zh',
+    russian: 'ru', rus: 'ru', ru: 'ru',
+  }
+  return known[clean] ?? clean
+}
+
+// Pick the subtitle for a new title/episode: the remembered language
+// first (the one he picked last time), else the first subtitle in the
+// list, exactly as before. Never invents a subtitle — null when the
+// list is empty. The remembered language is kept even when it has no
+// match here, so the next title that has it still gets it.
+const pickSubtitleForPrefs = (
+  subs: SubtitleOption[],
+  captionLanguage: string,
+): SubtitleOption | null => {
+  if (subs.length === 0) return null
+  const want = captionLanguage.trim().toLowerCase()
+  if (want) {
+    const match = subs.find((s) => normalizeSubtitleLang(s.name) === want)
+    if (match) return match
+  }
+  return subs[0]
 }
 
 // Best release of a source for display: the highest-quality full-length
@@ -1326,6 +1421,7 @@ const DEFAULT_PLAYER_PREFS: PlayerPrefs = {
   captions_enabled: true,
   caption_theme: 'default',
   caption_size: 100,
+  caption_language: '',
   brightness: -1,
   volume: 1.0,
   speed: 1.0,
@@ -1605,6 +1701,21 @@ export default function App() {
 
   // Player prefs + active playback bridge (Android built-in & Desktop MPV/VLC).
   const [playerPrefs, setPlayerPrefs] = useState<PlayerPrefs>(DEFAULT_PLAYER_PREFS)
+  // Ref mirror of playerPrefs, updated synchronously (see
+  // updatePlayerPrefs): the player poll runs on a 2s interval and its
+  // closure would otherwise read stale prefs, and a next-episode
+  // launch in the same tick as a prefs update must already see the
+  // new values. The play-request builders below read this ref.
+  const playerPrefsRef = useRef<PlayerPrefs>(DEFAULT_PLAYER_PREFS)
+  useEffect(() => {
+    playerPrefsRef.current = playerPrefs
+  }, [playerPrefs])
+  // Quality actually sent to the player at the last launch (the capped
+  // release quality, not the pref — see the poll handler). The native
+  // player reports that launch value back until the user picks a
+  // different quality in-player, so the poll must not mistake the
+  // launch value for a user choice.
+  const lastSentQualityRef = useRef<string>('auto')
   const [playerPolling, setPlayerPolling] = useState(false)
   // Desktop embedded player (bundled mpv via IPC): real track list +
   // position, polled while playback runs. Null on Android / idle.
@@ -2282,6 +2393,48 @@ export default function App() {
       getPlayerState()
         .then((st) => {
           if (cancelled) return
+          // In-player prefs the native player reports (Android only):
+          // a speed / captions / quality / brightness change he made
+          // inside the player carries forward to the next video.
+          // Applied FIRST in this tick, before next/prev/closed
+          // handling below, so a next-episode launch already uses
+          // the new values. Desktop is excluded on purpose: the
+          // desktop player persists its own changes via
+          // onUpdatePrefs, and its poll returns defaults that must
+          // never overwrite them.
+          // Quality needs one guard: the player is launched with the
+          // capped release quality (e.g. "1080p" while the pref is
+          // "auto"), and it reports that launch value back until he
+          // picks a different quality in-player — so only a value
+          // different from the last-sent launch quality counts as
+          // his choice.
+          if (isAndroid) {
+            const cur = playerPrefsRef.current
+            const patch: Partial<PlayerPrefs> = {}
+            if (Number.isFinite(st.speed) && Math.abs(st.speed - cur.speed) > 0.001) {
+              patch.speed = st.speed
+            }
+            if (st.captions_enabled !== cur.captions_enabled) {
+              patch.captions_enabled = st.captions_enabled
+            }
+            if (st.caption_theme && st.caption_theme !== cur.caption_theme) {
+              patch.caption_theme = st.caption_theme
+            }
+            if (
+              st.quality &&
+              st.quality !== cur.quality &&
+              st.quality !== lastSentQualityRef.current
+            ) {
+              patch.quality = st.quality
+            }
+            if (
+              Number.isFinite(st.brightness) &&
+              Math.abs(st.brightness - cur.brightness) > 0.01
+            ) {
+              patch.brightness = st.brightness
+            }
+            if (Object.keys(patch).length > 0) updatePlayerPrefs(patch)
+          }
           // Save progress with the REAL duration the player reports.
           // (Before: duration was hardcoded 0, so duration_seconds
           // stayed null and Continue Watching could never fill.)
@@ -2857,7 +3010,11 @@ export default function App() {
     // A card "Play now" / "Download" that found nothing playable has
     // nowhere to go — drop it so it can't fire on a later title.
     if (!picked) pendingCardActionRef.current = null
-    setSelectedSubtitle(res.subtitles[0] ?? null)
+    // Subtitle for this title: the remembered language first (the one
+    // he picked last time), else the first in the list as before.
+    setSelectedSubtitle(
+      pickSubtitleForPrefs(res.subtitles, playerPrefsRef.current.caption_language),
+    )
     setAlternatives(res.alternatives ?? [])
     setPendingCandidate(res.pending_candidate ?? null)
     setNoProvider(res.no_provider ?? null)
@@ -3501,7 +3658,7 @@ export default function App() {
         applyStreamsResponse(res, prov, id)
         allReleases = res.releases
         rel = pickRelease(res.releases)
-        activeSub = res.subtitles[0] ?? null
+        activeSub = pickSubtitleForPrefs(res.subtitles, playerPrefsRef.current.caption_language)
         if (!rel && res.pending_candidate) {
           showToast(
             `Found a possible match on ${providerLabel(res.pending_candidate.provider)} — confirm it above first`,
@@ -3624,16 +3781,19 @@ export default function App() {
         next_episode: next?.ep ?? null,
         prev_season: prev?.se ?? null,
         prev_episode: prev?.ep ?? null,
-        auto_next: playerPrefs.auto_next,
-        captions_enabled: playerPrefs.captions_enabled,
-        caption_theme: playerPrefs.caption_theme,
-        caption_size: playerPrefs.caption_size,
-        brightness: playerPrefs.brightness,
-        volume: playerPrefs.volume,
-        speed: playerPrefs.speed,
-        quality: cappedQuality(rel.quality, playerPrefs.quality),
+        auto_next: playerPrefsRef.current.auto_next,
+        captions_enabled: playerPrefsRef.current.captions_enabled,
+        caption_theme: playerPrefsRef.current.caption_theme,
+        caption_size: playerPrefsRef.current.caption_size,
+        brightness: playerPrefsRef.current.brightness,
+        volume: playerPrefsRef.current.volume,
+        speed: playerPrefsRef.current.speed,
+        quality: cappedQuality(rel.quality, playerPrefsRef.current.quality),
         all_releases: allReleases,
       }
+      // Remember the quality actually sent, so the poll can tell a
+      // user-picked quality apart from this launch value (see above).
+      lastSentQualityRef.current = req.quality
 
       // Desktop mpv: try in-window playback first — the video renders
       // inside the app over the viewport div. Any failure falls back
@@ -3779,7 +3939,10 @@ export default function App() {
       if (detailSeq !== detailSeqRef.current || streamSeq !== streamSeqRef.current) return
       applyStreamsResponse(res, item.id.provider, item.id.value)
       const nextRel = pickRelease(res.releases)
-      const nextSub = res.subtitles[0] ?? null
+      const nextSub = pickSubtitleForPrefs(
+        res.subtitles,
+        playerPrefsRef.current.caption_language,
+      )
       if (!nextRel) {
         if (res.pending_candidate) {
           showToast(
@@ -3840,16 +4003,18 @@ export default function App() {
         next_episode: following?.ep ?? null,
         prev_season: preceding?.se ?? null,
         prev_episode: preceding?.ep ?? null,
-        auto_next: playerPrefs.auto_next,
-        captions_enabled: playerPrefs.captions_enabled,
-        caption_theme: playerPrefs.caption_theme,
-        caption_size: playerPrefs.caption_size,
-        brightness: playerPrefs.brightness,
-        volume: playerPrefs.volume,
-        speed: playerPrefs.speed,
-        quality: cappedQuality(nextRel.quality, playerPrefs.quality),
+        auto_next: playerPrefsRef.current.auto_next,
+        captions_enabled: playerPrefsRef.current.captions_enabled,
+        caption_theme: playerPrefsRef.current.caption_theme,
+        caption_size: playerPrefsRef.current.caption_size,
+        brightness: playerPrefsRef.current.brightness,
+        volume: playerPrefsRef.current.volume,
+        speed: playerPrefsRef.current.speed,
+        quality: cappedQuality(nextRel.quality, playerPrefsRef.current.quality),
         all_releases: res.releases,
       }
+      // Remember the quality actually sent (see handlePlay above).
+      lastSentQualityRef.current = req.quality
       // Next/previous episode: same in-window prepare as handlePlay —
       // the existing embedded window is reused when there is one.
       if (!isAndroid && player === 'mpv') {
@@ -4115,7 +4280,14 @@ export default function App() {
   }
 
   const updatePlayerPrefs = (patch: Partial<PlayerPrefs>) => {
-    const next = { ...playerPrefs, ...patch }
+    // Merge against the ref, not state: the player poll calls this
+    // from a 2s-interval closure that would otherwise merge against
+    // prefs from when polling started and clobber newer changes.
+    const next = { ...playerPrefsRef.current, ...patch }
+    // Refresh the ref synchronously, so a next-episode launch in the
+    // same tick already reads the new values (state updates land on
+    // the next render, which is too late for that launch).
+    playerPrefsRef.current = next
     setPlayerPrefs(next)
     if (!inTauri) return
     if (prefsSaveTimerRef.current !== null) {
@@ -7824,7 +7996,15 @@ export default function App() {
                         {subtitles.map((sub) => (
                           <button
                             key={sub.url}
-                            onClick={() => setSelectedSubtitle(sub)}
+                            onClick={() => {
+                              setSelectedSubtitle(sub)
+                              // Remember this subtitle's language, so
+                              // the next title opens with the same
+                              // language instead of the first subtitle.
+                              updatePlayerPrefs({
+                                caption_language: normalizeSubtitleLang(sub.name),
+                              })
+                            }}
                             className={`w-full text-left px-3 py-2 rounded-[12px] text-xs flex items-center justify-between transition-colors ${
                               selectedSubtitle?.url === sub.url
                                 ? 'bg-white/12 text-white'
