@@ -33,6 +33,12 @@ pub struct Config {
     pub captions_enabled: bool,
     pub caption_theme: String,
     pub caption_size: u32,
+    /// Preferred subtitle language, as a normalised code ("hi", "en",
+    /// …) — empty = no preference yet, first subtitle wins. The
+    /// frontend remembers the language of the subtitle the user last
+    /// picked, so the next title opens with the same language instead
+    /// of always taking the first subtitle in the list.
+    pub caption_language: String,
     pub player_brightness: f32,
     pub player_volume: f32,
     pub playback_speed: f32,
@@ -85,6 +91,7 @@ impl Default for Config {
             captions_enabled: true,
             caption_theme: "default".to_string(),
             caption_size: 100,
+            caption_language: String::new(),
             player_brightness: -1.0, // -1 = system brightness
             player_volume: 1.0,
             playback_speed: 1.0,
@@ -484,9 +491,22 @@ mod tests {
         let config = Config::default();
         assert!(config.auto_update);
         assert_eq!(config.active_provider, ProviderKind::MovieBox);
+        // Preferred subtitle language: empty until the user picks one.
+        assert_eq!(config.caption_language, "");
 
         let json = serde_json::to_string(&config).expect("serialize");
         let deserialized: Config = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(deserialized.active_mode, config.active_mode);
+
+        // Round-trip keeps a remembered language, and a config saved
+        // before the field existed still loads (serde default).
+        let mut remembered = Config::default();
+        remembered.caption_language = "hi".to_string();
+        let json = serde_json::to_string(&remembered).expect("serialize");
+        let back: Config = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.caption_language, "hi");
+        let old_json = json.replace(",\"caption_language\":\"hi\"", "");
+        let old: Config = serde_json::from_str(&old_json).expect("old config loads");
+        assert_eq!(old.caption_language, "");
     }
 }
