@@ -1378,6 +1378,60 @@ const DISMISSED_UPDATE_KEY = 'moviebox.dismissed_update_version'
 const UPDATE_NOTIFICATIONS_KEY = 'moviebox.update_notifications'
 const INSTALLED_PREVIEW_KEY = 'moviebox.installed_preview_run'
 
+// Anonymous install counter — one +1 per install, so the total is roughly
+// "how many people opened Playora". Free, no account, no key: the endpoint
+// is countapi.mileshilliard.com, the open-source successor to countapi.xyz
+// (countapi.xyz itself is dead since 2024; counterapi.dev v1 returns 410
+// and v2 needs an API key — both checked live 2026-12-15). Nothing
+// personal is sent: no device id, no user data, just a GET that bumps the
+// public key below. Read the total any time (no login) at
+// https://countapi.mileshilliard.com/api/v1/get/playora-installs — the key
+// is public, so anyone who knows its name could bump it: treat the number
+// as approximate and cross-check it against GitHub release download counts.
+const INSTALL_COUNTED_KEY = 'moviebox.install_counted_v1'
+const INSTALL_COUNTER_URL = 'https://countapi.mileshilliard.com/api/v1/hit/playora-installs'
+
+// Titles proven unplayable on every provider — dropped from the
+// lists so a dead card never shows again (the user's rule: if a
+// title is unavailable it must not show in the list). One timestamp
+// covers the whole list; entries older than 7 days are forgotten, so
+// a title can be re-checked later instead of staying hidden forever
+// on the strength of one bad day.
+const DEAD_TITLES_KEY = 'moviebox.dead_titles_v1'
+const DEAD_TITLES_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const DEAD_TITLES_MAX = 200
+
+function loadDeadTitles(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(DEAD_TITLES_KEY)
+    if (!raw) return new Set()
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return new Set()
+    const { at, keys } = parsed as { at?: unknown; keys?: unknown }
+    if (typeof at !== 'number' || Date.now() - at > DEAD_TITLES_TTL_MS) {
+      window.localStorage.removeItem(DEAD_TITLES_KEY)
+      return new Set()
+    }
+    if (!Array.isArray(keys)) return new Set()
+    return new Set(keys.filter((k): k is string => typeof k === 'string'))
+  } catch {
+    return new Set()
+  }
+}
+
+function saveDeadTitles(titles: Set<string>) {
+  try {
+    window.localStorage.setItem(
+      DEAD_TITLES_KEY,
+      JSON.stringify({ at: Date.now(), keys: [...titles].slice(0, DEAD_TITLES_MAX) }),
+    )
+  } catch {
+    // ignore — the in-memory set still filters this session
+  }
+}
+
+const deadTitleKey = (item: CatalogItem) => `${item.id.provider}:${item.id.value}`
+
 // localStorage key for the smooth-scrolling mode (Track 1, Advanced).
 // Persisted locally because the native set_refresh_rate command (Kotlin
 // track) may not exist yet — a failed apply falls back to 'auto'.
@@ -2192,6 +2246,30 @@ export default function App() {
       .catch(() => {})
   }, [inTauri])
 
+  // Anonymous install counter: ping once per install, on first launch.
+  // The flag is set BEFORE the fetch, so a failed/offline ping never
+  // retries and never shows an error — the count just misses that one
+  // install. Fire-and-forget with a 5 s cap; counting must never slow
+  // down or break startup.
+  useEffect(() => {
+    if (!inTauri) return
+    try {
+      if (window.localStorage.getItem(INSTALL_COUNTED_KEY)) return
+      window.localStorage.setItem(INSTALL_COUNTED_KEY, '1')
+    } catch {
+      return
+    }
+    try {
+      const ctrl = new AbortController()
+      const timer = window.setTimeout(() => ctrl.abort(), 5000)
+      fetch(INSTALL_COUNTER_URL, { signal: ctrl.signal })
+        .catch(() => {})
+        .finally(() => window.clearTimeout(timer))
+    } catch {
+      // ignore — counting must never break startup
+    }
+  }, [inTauri])
+
   // All sources, eagerly — but searched ONCE per opened title/episode
   // and saved in alternativesCacheRef. Switching source/provider must
   // never re-search: this effect re-runs when streamsLoading toggles
@@ -2691,7 +2769,7 @@ export default function App() {
       getMergedBrowseCatalog(1, true)
         .then((items) => {
           if (cancelled) return
-          setAnimeItems(items)
+          setAnimeItems(withoutDeadTitles(items))
           setAnimePage(1)
           setAnimeHasMore(items.length > 0)
           setAnimeLoaded(true)
@@ -2717,7 +2795,7 @@ export default function App() {
       getMergedBrowseCatalog(1, false)
         .then((items) => {
           if (cancelled) return
-          setBrowseItems(items)
+          setBrowseItems(withoutDeadTitles(items))
           setBrowsePage(1)
           setBrowseHasMore(items.length > 0)
           browseLoadedAtRef.current = Date.now()
@@ -2770,7 +2848,7 @@ export default function App() {
           const seen = new Set(
             prev.map((i) => `${i.id.provider}:${i.id.value}:${i.title.toLowerCase()}`),
           )
-          const fresh = items.filter(
+          const fresh = withoutDeadTitles(items).filter(
             (i) => !seen.has(`${i.id.provider}:${i.id.value}:${i.title.toLowerCase()}`),
           )
           if (fresh.length === 0) setHasMore(false)
@@ -2869,7 +2947,7 @@ export default function App() {
     setHomeSearching(true)
     searchMedia(q, searchProvider === 'all' ? undefined : searchProvider)
       .then((res) => {
-        if (seq === homeSearchSeqRef.current) setHomeResults(res)
+        if (seq === homeSearchSeqRef.current) setHomeResults(withoutDeadTitles(res))
       })
       .catch((e) => {
         if (seq === homeSearchSeqRef.current) showToast(String(e))
@@ -2943,7 +3021,8 @@ export default function App() {
     const timer = window.setTimeout(() => {
       searchMedia(q, searchProvider === 'all' ? undefined : searchProvider)
         .then((res) => {
-          if (seq === browseSearchSeqRef.current) setBrowseSearchResults(res)
+          if (seq === browseSearchSeqRef.current)
+            setBrowseSearchResults(withoutDeadTitles(res))
         })
         .catch((e) => {
           if (seq === browseSearchSeqRef.current) showToast(String(e))
@@ -3161,6 +3240,36 @@ export default function App() {
     }
   }
 
+  // Titles proven unplayable on every provider (see DEAD_TITLES_KEY
+  // above). The ref is the live set; every list load filters through
+  // it, and markTitleDead drops a card from all four lists at once.
+  const deadTitlesRef = useRef<Set<string> | null>(null)
+  const deadTitles = () => {
+    if (!deadTitlesRef.current) deadTitlesRef.current = loadDeadTitles()
+    return deadTitlesRef.current
+  }
+  const withoutDeadTitles = (items: CatalogItem[]) => {
+    const dead = deadTitles()
+    return dead.size === 0 ? items : items.filter((i) => !dead.has(deadTitleKey(i)))
+  }
+  const markTitleDead = (item: CatalogItem) => {
+    const dead = deadTitles()
+    dead.add(deadTitleKey(item))
+    // Cap the list: drop the oldest entries first (Sets keep
+    // insertion order).
+    while (dead.size > DEAD_TITLES_MAX) {
+      const first = dead.values().next().value
+      if (first === undefined) break
+      dead.delete(first)
+    }
+    saveDeadTitles(dead)
+    const drop = (list: CatalogItem[]) => list.filter((i) => !dead.has(deadTitleKey(i)))
+    setBrowseItems((prev) => drop(prev))
+    setAnimeItems((prev) => drop(prev))
+    setBrowseSearchResults((prev) => drop(prev))
+    setHomeResults((prev) => drop(prev))
+  }
+
   const openDetail = async (
     item: CatalogItem,
     initialSeason?: number,
@@ -3317,7 +3426,64 @@ export default function App() {
         mediaType: d.media_type,
       })
     } catch (e) {
-      if (detailSeq === detailSeqRef.current) showToast(String(e))
+      if (detailSeq !== detailSeqRef.current) return
+      // Offline: nothing can be checked, and nothing may be marked
+      // dead on the strength of a dead connection.
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        showToast('You seem to be offline — try reopening this title when you are back online')
+        return
+      }
+      // Details failed (parse error, timeout, not found) — the title
+      // may still play from another provider. findAlternatives
+      // returns full details per match, so a hit makes the page
+      // playable from there instead of a dead card.
+      try {
+        const isSeriesCard = item.media_type === 'series'
+        const found = await findAlternatives(
+          item.title,
+          item.year,
+          item.media_type,
+          isSeriesCard ? 1 : 0,
+          isSeriesCard ? 1 : 0,
+        )
+        if (detailSeq !== detailSeqRef.current) return
+        const full =
+          found.find(
+            (c) => c.confidence >= 0.9 && c.releases.some((r) => !isPreviewRelease(r)),
+          ) ?? found.find((c) => c.releases.some((r) => !isPreviewRelease(r)))
+        if (full) {
+          const d2 = full.details
+          setDetails(d2)
+          const se2 = d2.media_type === 'series' ? (d2.seasons[0]?.number ?? 1) : 0
+          const ep2 =
+            d2.media_type === 'series' ? (d2.seasons[0]?.episodes[0]?.number ?? 1) : 0
+          setSelectedSeason(se2)
+          setSelectedEpisode(ep2)
+          const siblings2 = d2.dubs.map((x) => x.subject_id)
+          showToast(
+            `Found it on ${providerLabel(full.provider)} — ${providerLabel(item.id.provider)} couldn't load this title`,
+          )
+          loadStreams(full.provider, full.details.id.value, se2, ep2, siblings2, {
+            title: d2.title,
+            year: d2.year,
+            mediaType: d2.media_type,
+            autoSwitch: false,
+          })
+          return
+        }
+      } catch {
+        // Fall through to the dead-card path below.
+      }
+      // No provider has it. A transient failure (timeout, unreachable,
+      // rate limit) must not hide a good title — only a definitive
+      // miss drops the card from the lists.
+      const msg = String(e)
+      if (/cannot reach|timed out|rate limited|unavailable/i.test(msg)) {
+        showToast(msg)
+        return
+      }
+      markTitleDead(item)
+      showToast(`Couldn't load "${item.title}" on any provider — removed from the list`)
     } finally {
       if (detailSeq === detailSeqRef.current) setDetailsLoading(false)
     }
@@ -5699,11 +5865,17 @@ export default function App() {
                       <MoreHorizontal className="w-4 h-4 shrink-0" />
                       <span className="truncate">
                         Sources
-                        <span className="font-normal text-[#8A8F98]">
-                          {' '}
-                          · {providerLabel(servedBy)}
-                          {currentAudio ? ` · ${currentAudio}` : ''}
-                        </span>
+                        {/* The provider is shown only once details
+                            loaded — before that it is just the card's
+                            provider, unverified, and the pill must not
+                            claim a source that was never confirmed. */}
+                        {details && (
+                          <span className="font-normal text-[#8A8F98]">
+                            {' '}
+                            · {providerLabel(servedBy)}
+                            {currentAudio ? ` · ${currentAudio}` : ''}
+                          </span>
+                        )}
                       </span>
                       {/* Chevron: it must read at a glance as "change
                           the source here" (final item 8 guardrail) —
