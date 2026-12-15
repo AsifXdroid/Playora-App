@@ -2324,8 +2324,13 @@ class PlayerActivity : AppCompatActivity() {
 
     val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
 
+    // Buffer: keep more video downloaded ahead so a slow source doesn't
+    // stall playback. min 30s / max 3 min (was 15s / 50s — too little
+    // cushion on slow direct sources, e.g. Pokemon buffering every minute).
+    // Same player serves torrents and direct streams, so this covers both.
+    // Start delay unchanged (2s); resume after a stall waits for 5s.
     val loadControl = DefaultLoadControl.Builder()
-      .setBufferDurationsMs(15_000, 50_000, 2_000, 4_000)
+      .setBufferDurationsMs(30_000, 180_000, 2_000, 5_000)
       .setPrioritizeTimeOverSizeThresholds(true)
       .build()
 
