@@ -10,4 +10,8 @@
    and the check badge go white with it. */
 [data-sileo-viewport] [data-sileo-toast] {
   --sileo-state-success: #ffffff;
+  /* Post-1.1.0 fix: the toast pill must never eat taps — it sits
+     over the detail page's back + favourite buttons at y≈72–112
+     for 6s. No toast has action buttons, so nothing is lost. */
+  pointer-events: none;
 }

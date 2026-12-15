@@ -5,6 +5,8 @@ mod preview_channel;
 mod stream_proxy;
 mod torrent_stream;
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
+mod mpv_embed;
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
 mod xembed;
 
 use std::collections::HashMap;
@@ -22,7 +24,12 @@ use moviebox_tui::config;
 use moviebox_tui::download::{self, safe_file_stem};
 use moviebox_tui::favorites::{FavoriteItem, FavoritesManager};
 use moviebox_tui::history::{HistoryManager, WatchHistoryItem};
-use moviebox_tui::player::{self, PlayerKind};
+use moviebox_tui::player;
+// PlayerKind is only used by the desktop external-player path
+// (cfg'd out on Android) — gate the import so the Android build
+// does not warn about an unused import.
+#[cfg(not(target_os = "android"))]
+use moviebox_tui::player::PlayerKind;
 use moviebox_tui::providers::addons::client::AddonClient;
 use moviebox_tui::providers::addons::models::{addon_preset, InstalledAddon};
 use moviebox_tui::providers::matcher::{parse_year, pin_key};
@@ -1197,7 +1204,18 @@ async fn play_media(
 
     #[cfg(not(target_os = "android"))]
     {
-        // Desktop built-in WebView player: no mpv/VLC process. The
+        // Point FFmpeg/FFprobe env vars at the bundled copies early so both
+        // the built-in HTML5 fallback and external players find them.
+        if let Some((ffmpeg, ffprobe)) =
+            mpv_ipc::bundled_ffmpeg_paths(app.path().resource_dir().ok())
+        {
+            unsafe {
+                std::env::set_var("MOVIEBOX_FFMPEG_PATH", &ffmpeg);
+                std::env::set_var("MOVIEBOX_FFPROBE_PATH", &ffprobe);
+            }
+        }
+
+        // Desktop built-in player: libmpv GLArea (with HTML5 fallback).
         // stream is registered with the local proxy (which also serves
         // the ffmpeg remux/probe/subtitle endpoints) and the frontend
         // opens the in-window player via the builtin-play event.
@@ -1338,8 +1356,45 @@ async fn play_media(
                 hist.save();
             }
 
+            #[cfg(all(target_os = "linux", not(target_os = "android")))]
+            let backend = if mpv_embed::is_available() {
+                let subs = proxied_sub
+                    .as_ref()
+                    .map(|u| {
+                        vec![mpv_embed::MpvEmbedSubtitle {
+                            url: u.clone(),
+                            label: Some("Subtitles".to_string()),
+                            lang: None,
+                        }]
+                    });
+                let embed_req = mpv_embed::MpvEmbedPlayRequest {
+                    url: proxied_url.clone(),
+                    title: Some(display_title.clone()),
+                    start_position: if initial_pos > 1 {
+                        Some(initial_pos as f64)
+                    } else {
+                        None
+                    },
+                    subtitles: subs,
+                    volume: None,
+                    speed: None,
+                };
+                match mpv_embed::play(&app, embed_req) {
+                    Ok(()) => "libmpv",
+                    Err(e) => {
+                        eprintln!("[mpv_embed] falling back to html5 builtin player: {e}");
+                        "html5"
+                    }
+                }
+            } else {
+                "html5"
+            };
+            #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+            let backend = "html5";
+
             let payload = serde_json::json!({
                 "session_id": session_id,
+                "backend": backend,
                 "provider": kind.cache_key(),
                 "subject_id": req.subject_id,
                 "title": req.title,
@@ -1398,20 +1453,6 @@ async fn play_media(
             player::clear_cached_player_executables();
         }
         let using_bundled_mpv = bundled_mpv.is_some();
-
-        // Same bundle also ships ffmpeg/ffprobe for the built-in
-        // WebView player (staged by desktop-release.yml next to mpv).
-        // Pointing the env vars at them makes stream_proxy use the
-        // bundled copies instead of failing when the system has none.
-        // (stream_proxy::ffmpeg_binary reads these vars first.)
-        if let Some((ffmpeg, ffprobe)) =
-            mpv_ipc::bundled_ffmpeg_paths(app.path().resource_dir().ok())
-        {
-            unsafe {
-                std::env::set_var("MOVIEBOX_FFMPEG_PATH", &ffmpeg);
-                std::env::set_var("MOVIEBOX_FFPROBE_PATH", &ffprobe);
-            }
-        }
 
         // Desktop supports MPV and VLC natively. Pick the requested one (if installed),
         // route DASH (.mpd) streams to MPV, or fall back when unparseable.
@@ -1976,12 +2017,15 @@ async fn spawn_download_worker(
     app: tauri::AppHandle,
     service: Arc<MovieBoxService>,
     downloads_ref: Arc<Mutex<Vec<UiDownloadItem>>>,
-    proxy_mutex: Arc<Mutex<Option<LocalStreamProxy>>>,
+    // Underscore-prefixed: on Android their only uses (the ffmpeg /
+    // proxy DASH-download path) are cfg'd out, so without the prefix
+    // the Android build warns about unused parameters.
+    _proxy_mutex: Arc<Mutex<Option<LocalStreamProxy>>>,
     dl_id: String,
     dest: PathBuf,
     req: DownloadRequest,
     cancel: Arc<AtomicBool>,
-    pid_slot: Arc<Mutex<Option<u32>>>,
+    _pid_slot: Arc<Mutex<Option<u32>>>,
     exited: Arc<AtomicBool>,
     done: Arc<tokio::sync::Notify>,
     torrent_stream_ref: Arc<Mutex<Option<torrent_stream::TorrentStreamSession>>>,
@@ -2188,7 +2232,7 @@ async fn spawn_download_worker(
         #[cfg(not(target_os = "android"))]
         {
             let proxy = {
-                let mut guard = proxy_mutex.lock().await;
+                let mut guard = _proxy_mutex.lock().await;
                 if guard.is_none() {
                     *guard = Some(LocalStreamProxy::start().await?);
                 }
@@ -2234,7 +2278,7 @@ async fn spawn_download_worker(
                 match child_res {
                     Ok(child) => {
                         {
-                            let mut p = pid_slot.lock().await;
+                            let mut p = _pid_slot.lock().await;
                             *p = child.id();
                         }
                         let dest_poll = dest.clone();
@@ -2275,7 +2319,7 @@ async fn spawn_download_worker(
                         done_flag.store(true, Ordering::Relaxed);
                         let _ = poller.await;
                         {
-                            let mut p = pid_slot.lock().await;
+                            let mut p = _pid_slot.lock().await;
                             *p = None;
                         }
                     }
@@ -3170,6 +3214,19 @@ fn normalize_default_player(value: &str) -> String {
 
 #[tauri::command]
 fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
+    #[cfg(not(target_os = "android"))]
+    let cfg = {
+        let current = config::load();
+        if !current.builtin_default_migrated {
+            config::update(|c| {
+                c.default_player = Some(builtin_player_name());
+                c.builtin_default_migrated = true;
+            })
+        } else {
+            current
+        }
+    };
+    #[cfg(target_os = "android")]
     let cfg = config::load();
 
     #[cfg(target_os = "android")]
@@ -3221,20 +3278,9 @@ fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
     let dl_dir = moviebox_tui::service::resolve_download_dir(
         cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
     );
-    // Fresh-install default player: on desktop the inbuilt WebView player
-    // is crash-prone, so prefer a detected external player (mpv first,
-    // then vlc) and only fall back to "builtin" when neither is installed.
-    // Android always uses "builtin" (its detected list holds only that).
-    #[cfg(target_os = "android")]
+    // Default to Playora's built-in player across all platforms; external
+    // players (mpv, vlc) remain selectable in Settings via detected_players.
     let fallback_player = builtin_player_name();
-    #[cfg(not(target_os = "android"))]
-    let fallback_player = if detected.iter().any(|p| p == "mpv") {
-        "mpv".to_string()
-    } else if detected.iter().any(|p| p == "vlc") {
-        "vlc".to_string()
-    } else {
-        builtin_player_name()
-    };
 
     Ok(UiSettings {
         default_player: cfg
@@ -3768,6 +3814,43 @@ fn set_video_viewport(rect: serde_json::Value, visible: bool) -> Result<(), Stri
 #[tauri::command]
 fn destroy_video_embed() {}
 
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[tauri::command]
+fn builtin_mpv_state() -> mpv_embed::BuiltinMpvState {
+    mpv_embed::get_state()
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[tauri::command]
+fn builtin_mpv_command(action: String, value: Option<serde_json::Value>) -> Result<(), String> {
+    mpv_embed::command(&action, value)
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[tauri::command]
+fn builtin_mpv_stop(app: tauri::AppHandle) -> Result<(), String> {
+    mpv_embed::stop(&app)
+}
+
+#[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+#[tauri::command]
+fn builtin_mpv_state() -> serde_json::Value {
+    serde_json::json!({ "available": false, "active": false })
+}
+
+#[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+#[tauri::command]
+fn builtin_mpv_command(action: String, value: Option<serde_json::Value>) -> Result<(), String> {
+    let _ = (action, value);
+    Err("libmpv embed is only available on Linux".to_string())
+}
+
+#[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+#[tauri::command]
+fn builtin_mpv_stop() -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(target_os = "android")]
 fn init_android_player_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("android-player")
@@ -3875,6 +3958,9 @@ pub fn run() {
             prepare_video_embed,
             set_video_viewport,
             destroy_video_embed,
+            builtin_mpv_state,
+            builtin_mpv_command,
+            builtin_mpv_stop,
             app_update::check_app_update,
             app_update::download_app_update,
             app_update::install_app_update,

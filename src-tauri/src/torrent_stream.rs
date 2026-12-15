@@ -427,15 +427,14 @@ fn pick_subtitle(
     srts.last().map(|f| (*f).clone())
 }
 
-/// Bitrate-aware start buffer: ~15 seconds of video, clamped so a
-/// healthy swarm is ready inside the countdown and a high-bitrate
-/// file doesn't stall immediately after launch.
+/// Bitrate-aware start buffer: ~2 seconds of header/initial pieces (512 KiB–2 MiB)
+/// so healthy swarms open the player quickly and let the player's own buffer handle the rest.
 fn start_buffer_target(file_len: u64, duration_seconds: Option<u64>) -> u64 {
-    const MIN: u64 = 2 * 1024 * 1024;
-    const MAX: u64 = 16 * 1024 * 1024;
+    const MIN: u64 = 512 * 1024;
+    const MAX: u64 = 2 * 1024 * 1024;
     match duration_seconds.filter(|&d| d > 0) {
         Some(d) => (file_len / d)
-            .saturating_mul(15)
+            .saturating_mul(2)
             .clamp(MIN, MAX)
             .min(file_len),
         None => MIN.min(file_len),

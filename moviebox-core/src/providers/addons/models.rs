@@ -464,6 +464,7 @@ impl InstalledAddon {
     /// and the only preset: free, no key, live-verified (manifest
     /// v0.0.15). Paid/debrid addons (MediaFusion, Comet) were removed.
     pub const TORRENTIO_MANIFEST: &'static str = "https://torrentio.strem.fun/manifest.json";
+    pub const PEERFLIX_MANIFEST: &'static str = "https://peerflix.mov/manifest.json";
 
     pub fn cinemeta_default() -> Self {
         Self {
@@ -493,6 +494,21 @@ impl InstalledAddon {
             name: "Torrentio".to_string(),
             version: None,
             description: Some("Free torrent streams, no key needed.".to_string()),
+            enabled: true,
+            provides_catalog: false,
+            provides_meta: false,
+            provides_stream: true,
+            id_prefixes: vec!["tt".to_string()],
+            types: vec!["movie".to_string(), "series".to_string()],
+        }
+    }
+
+    pub fn peerflix_default() -> Self {
+        Self {
+            manifest_url: Self::PEERFLIX_MANIFEST.to_string(),
+            name: "Peerflix".to_string(),
+            version: None,
+            description: Some("Fast torrent backup, no key needed.".to_string()),
             enabled: true,
             provides_catalog: false,
             provides_meta: false,
@@ -658,7 +674,14 @@ pub const ADDON_PRESETS: &[AddonPreset] = &[
         name: "Torrentio",
         manifest_url: InstalledAddon::TORRENTIO_MANIFEST,
         needs_setup: false,
-        blurb: "Free torrent streams, no key needed. Magnets open in a torrent app, or play in-app.",
+        blurb: "Full-length torrent streams.",
+    },
+    AddonPreset {
+        id: "peerflix",
+        name: "Peerflix",
+        manifest_url: InstalledAddon::PEERFLIX_MANIFEST,
+        needs_setup: false,
+        blurb: "Fast torrent backup.",
     },
 ];
 

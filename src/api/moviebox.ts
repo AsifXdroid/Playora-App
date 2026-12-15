@@ -184,7 +184,7 @@ export interface UiSettings {
 }
 
 // --- In-app updates (Android first) -------------------------------------
-// Source of truth is the GitHub Release of AsifXdroid/MovieBox-Gui-.
+// Source of truth is the GitHub Release of AsifXdroid/Playora-App.
 // Android cannot install silently: download only fetches the APK, the
 // system installer does the install, and the APK must be signed with the
 // same key as the installed app.
@@ -797,6 +797,7 @@ export interface BuiltinQualityOption {
 
 export interface BuiltinPlayPayload {
   session_id: number
+  backend?: 'libmpv' | 'html5'
   provider: string
   subject_id: string
   title: string
@@ -821,4 +822,43 @@ export interface BuiltinPlayPayload {
   prev_episode: number | null
   auto_next: boolean
   quality_options: BuiltinQualityOption[]
+}
+
+export interface MpvTrackItem {
+  id: number
+  kind: string
+  title: string
+  lang: string
+  selected: boolean
+}
+
+export interface BuiltinMpvState {
+  available: boolean
+  active: boolean
+  paused: boolean
+  buffering: boolean
+  eof: boolean
+  position: number
+  duration: number
+  volume: number
+  muted: boolean
+  speed: number
+  sub_visible: boolean
+  current_aid: number | null
+  current_sid: number | null
+  audio_tracks: MpvTrackItem[]
+  subtitle_tracks: MpvTrackItem[]
+  error: string | null
+}
+
+export async function builtinMpvState(): Promise<BuiltinMpvState> {
+  return invoke<BuiltinMpvState>('builtin_mpv_state')
+}
+
+export async function builtinMpvCommand(action: string, value?: unknown): Promise<void> {
+  await invoke('builtin_mpv_command', { action, value: value ?? null })
+}
+
+export async function builtinMpvStop(): Promise<void> {
+  await invoke('builtin_mpv_stop')
 }
