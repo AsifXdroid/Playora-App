@@ -92,19 +92,49 @@ impl DramachiClient {
             self.base_url,
             encode_param(title_id)
         );
-        let resp = self.client.get(&url).send().await?.error_for_status()?;
-        let data: DramachiTitleDetailsResponse = resp
-            .json()
-            .await
-            .map_err(|e| DramachiError::Parsing(format!("failed to parse title details: {e}")))?;
-        if let Ok(mut lock) = self.title_cache.lock() {
-            *lock = Some((
-                title_id.to_string(),
-                std::time::Instant::now(),
-                data.clone(),
-            ));
+        // One retry on transient network failure: on a slow/flaky
+        // connection (the phone showed 0.30 KB/s) the 15 s title_v2
+        // fetch can time out, and that produces the exact same dead
+        // card as a parse failure. Parse errors are never retried —
+        // they would fail identically.
+        let mut last_err: Option<DramachiError> = None;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(750)).await;
+            }
+            let sent = self.client.get(&url).send().await;
+            let resp = match sent {
+                Ok(resp) => match resp.error_for_status() {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        if attempt == 0 && is_transient_reqwest_error(&e) {
+                            last_err = Some(DramachiError::Network(e));
+                            continue;
+                        }
+                        return Err(DramachiError::Network(e));
+                    }
+                },
+                Err(e) => {
+                    if attempt == 0 && is_transient_reqwest_error(&e) {
+                        last_err = Some(DramachiError::Network(e));
+                        continue;
+                    }
+                    return Err(DramachiError::Network(e));
+                }
+            };
+            let data: DramachiTitleDetailsResponse = resp.json().await.map_err(|e| {
+                DramachiError::Parsing(format!("failed to parse title details: {e}"))
+            })?;
+            if let Ok(mut lock) = self.title_cache.lock() {
+                *lock = Some((
+                    title_id.to_string(),
+                    std::time::Instant::now(),
+                    data.clone(),
+                ));
+            }
+            return Ok(data);
         }
-        Ok(data)
+        Err(last_err.unwrap_or(DramachiError::NotFound))
     }
 
     async fn search_page(
@@ -168,7 +198,7 @@ impl DramachiClient {
             return Ok(Vec::new());
         }
         let data = self.search_page(query, page).await?;
-        Ok(Self::map_search_items(data.data.unwrap_or_default()))
+        Ok(Self::map_search_items(data.data))
     }
 
     /// Recent catalog pages (empty query = full catalog, last pages are
@@ -193,7 +223,7 @@ impl DramachiClient {
         let mut first_err: Option<DramachiError> = None;
         for result in futures::future::join_all(fetches).await {
             match result {
-                Ok(data) => items.extend(data.data.unwrap_or_default()),
+                Ok(data) => items.extend(data.data),
                 Err(e) => {
                     if first_err.is_none() {
                         first_err = Some(e);
@@ -687,6 +717,21 @@ impl DramachiClient {
         releases.sort_by_key(|r| std::cmp::Reverse(r.resolution_i64()));
 
         Ok(releases)
+    }
+}
+
+/// True when a reqwest error is worth one retry: a timeout, a connect
+/// failure, or a 5xx / 429 status. Anything else (4xx, decode error)
+/// would fail identically on a retry.
+fn is_transient_reqwest_error(e: &reqwest::Error) -> bool {
+    if e.is_timeout() || e.is_connect() {
+        return true;
+    }
+    match e.status() {
+        Some(status) => {
+            status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        }
+        None => false,
     }
 }
 
