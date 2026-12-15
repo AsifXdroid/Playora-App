@@ -87,6 +87,20 @@
   background-color: #08090a;
 }
 
+/* Transparent viewport when native libmpv GLArea renders behind WebKitGTK */
+html[data-player-transparent="true"],
+html[data-player-transparent="true"] body,
+html[data-player-transparent="true"] #root,
+html[data-player-transparent="true"] .linear-canvas {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+html[data-player-transparent="true"] .linear-canvas > :not([data-builtin-player="true"]) {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
 /*
  * Aave + LiquidGlassDesign Glass Surface:
  * - Inner luminous sheen + deep ambient shadow + inner bezel highlight

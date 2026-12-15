@@ -26,6 +26,8 @@ pub struct Config {
     /// Once true, Torrentio is never re-seeded — so removing it via the
     /// Settings toggle sticks. Default false for fresh and old configs.
     pub torrentio_seeded: bool,
+    pub peerflix_seeded: bool,
+    pub builtin_default_migrated: bool,
     pub default_player: Option<String>,
     pub player_quality: String,
     pub captions_enabled: bool,
@@ -76,6 +78,8 @@ impl Default for Config {
             tv_enabled: true,
             addons_enabled: false,
             torrentio_seeded: false,
+            peerflix_seeded: false,
+            builtin_default_migrated: false,
             default_player: None,
             player_quality: "auto".to_string(),
             captions_enabled: true,
@@ -406,14 +410,37 @@ pub fn load_addons() -> Vec<InstalledAddon> {
     // the check never duplicates the entry. The aggregator gates on the
     // stored `provides_stream` flag and fetches the manifest live from
     // the URL at query time, so no manifest fetch is needed to install.
+    // Drop unconfigured ElfHosted Comet/MediaFusion URLs if previously seeded
+    // (their unconfigured endpoints return Forbidden / empty streams).
+    let before_len = list.len();
+    list.retain(|a| {
+        let u = a.manifest_url.to_ascii_lowercase();
+        !u.contains("comet.elfhosted.com/manifest.json")
+            && !u.contains("mediafusion.elfhosted.com/manifest.json")
+    });
+    if list.len() != before_len {
+        changed = true;
+    }
+
+    let cfg_now = load();
     let torrentio_key = addon_url_key(InstalledAddon::TORRENTIO_MANIFEST);
     if !list.iter().any(|a| addon_url_key(&a.manifest_url) == torrentio_key)
-        && !load().torrentio_seeded
+        && !cfg_now.torrentio_seeded
     {
         list.push(InstalledAddon::torrentio_default());
         changed = true;
         update(|cfg| {
             cfg.torrentio_seeded = true;
+        });
+    }
+    let peerflix_key = addon_url_key(InstalledAddon::PEERFLIX_MANIFEST);
+    if !list.iter().any(|a| addon_url_key(&a.manifest_url) == peerflix_key)
+        && !cfg_now.peerflix_seeded
+    {
+        list.push(InstalledAddon::peerflix_default());
+        changed = true;
+        update(|cfg| {
+            cfg.peerflix_seeded = true;
         });
     }
     if changed {

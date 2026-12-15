@@ -422,16 +422,17 @@ class PlayerActivity : AppCompatActivity() {
    * stay visible while the sheet is open.
    */
   private fun liquidGlassSettingsDrawable(): LayerDrawable {
-    val radius = dp(22).toFloat()
+    val radius = dp(18).toFloat()
+    val borderPx = (dp(1) / 2).coerceAtLeast(1)
     val baseFill = GradientDrawable().apply {
       cornerRadius = radius
-      setColor(0xC7161618.toInt())
-      setStroke(dp(1), 0x99FFFFFF.toInt())
+      setColor(0xB80B0D12.toInt())
+      setStroke(borderPx, 0x2EFFFFFF)
     }
 
     val specularSheen = GradientDrawable(
       GradientDrawable.Orientation.TOP_BOTTOM,
-      intArrayOf(0x1AFFFFFF, 0x03FFFFFF, 0x00000000)
+      intArrayOf(0x18FFFFFF, 0x05FFFFFF, 0x00000000)
     ).apply {
       cornerRadius = radius
     }
@@ -962,20 +963,20 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   private fun buildSettingsSheet(): ScrollView {
-    val scroll = ScrollView(this).apply {
+    val scroll = object : ScrollView(this) {
+      override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val maxH = (resources.displayMetrics.heightPixels - dp(184)).coerceAtLeast(dp(180))
+        val clampedH = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
+        super.onMeasure(widthMeasureSpec, clampedH)
+      }
+    }.apply {
       visibility = View.GONE
       isVerticalScrollBarEnabled = false
       background = liquidGlassSettingsDrawable()
-      // MATCH_PARENT height (not WRAP_CONTENT): a ScrollView
-      // sized to its content grows past the bottom margin on a
-      // short landscape screen, so the last rows (Playback Speed,
-      // Aspect Ratio) were clipped behind the time bar. Bounded
-      // by the top/bottom margins, the panel fills the space
-      // between them and scrolls inside it instead — every row
-      // stays fully visible and tappable.
+      elevation = dp(12).toFloat()
       layoutParams = FrameLayout.LayoutParams(
         dp(320),
-        FrameLayout.LayoutParams.MATCH_PARENT,
+        FrameLayout.LayoutParams.WRAP_CONTENT,
         Gravity.TOP or Gravity.END,
       ).apply {
         setMargins(dp(16), dp(60), dp(16), dp(124))

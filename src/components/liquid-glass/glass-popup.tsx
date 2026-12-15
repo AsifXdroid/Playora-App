@@ -171,18 +171,22 @@ function fitIn(g: { hx: number; hy: number; r: number }, ox: number, oy: number,
   return lo
 }
 
+const IS_LINUX_WEBKIT =
+  typeof navigator !== 'undefined' &&
+  /Linux/i.test(navigator.userAgent) &&
+  /AppleWebKit/i.test(navigator.userAgent) &&
+  !/Chrome|Chromium|Edg|Android/i.test(navigator.userAgent)
+
 const CSS = `
 ${TEMPO_CSS}
 ${[...RIDE, '--glass-list-lit'].map((name) => `@property ${name}{syntax:'*';inherits:false}`).join('\n')}
 [data-glass-popup]{isolation:isolate;overflow:visible!important;background:transparent}
 [data-glass-popup][data-glass-off]{background:rgb(255 255 255 / .86);border:1px solid rgb(0 0 0 / .1);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px)}
-:is(.dark,[data-theme=dark]) [data-glass-popup][data-glass-off]{background:rgb(23 23 23 / .86);border-color:rgb(255 255 255 / .14)}
+:is(.dark,[data-theme=dark]) [data-glass-popup][data-glass-off]{background:linear-gradient(180deg,rgb(36 39 48 / .88),rgb(20 22 28 / .90));border-color:rgb(255 255 255 / .14);box-shadow:inset 0 1px 0 rgb(255 255 255 / .10),0 18px 42px rgb(0 0 0 / .45)}
 [data-glass-popup]:not([data-glass-off]) :is([role=listbox],[role=menu],[data-glass-list]){opacity:var(--glass-out,0)}
 [data-glass-popup]:not([data-glass-off]) :is([role=option],[role=menuitem],[data-glass-item]){--glass-in:clamp(0,calc((var(--glass-items,0) - var(--glass-i,0) * var(--glass-gap)) / var(--glass-fade)),1);opacity:calc(var(--glass-base,1) * var(--glass-in));translate:0 calc((1 - var(--glass-in)) * 6px)}
 [data-glass-popup] :is([role=option],[role=menuitem],[data-glass-item])[data-disabled]{--glass-base:.4}
 [data-glass-popup][data-glass-arriving] :is([role=listbox],[role=menu],[data-glass-list]){overflow:hidden}
-[data-glass-popup][data-glass-off] :is([role=listbox],[role=menu],[data-glass-list]){transition:opacity .16s ease}
-[data-glass-popup][data-glass-off]:is([data-starting-style],[data-ending-style]) :is([role=listbox],[role=menu],[data-glass-list]){opacity:0}
 [data-glass-anchor]>:not(canvas){translate:0 var(--glass-sway-y,0px);scale:var(--glass-sway-sx,1) var(--glass-sway-sy,1);filter:var(--glass-lit,none)}
 [data-glass-popup]:not([data-glass-off]) :is([role=listbox],[role=menu],[data-glass-list]){translate:var(--glass-ride-x,0px) var(--glass-ride-y,0px);scale:var(--glass-zoom,1);clip-path:var(--glass-clip,none);filter:var(--glass-list-lit,) var(--glass-soft,)}
 [data-glass-anchor][data-glass-morphing]>:not(canvas){filter:var(--glass-lit,) blur(var(--glass-label-blur,0px)) opacity(var(--glass-label,1))}
@@ -1054,6 +1058,7 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
   }
 
   const setTrigger = (canvas: HTMLCanvasElement | null) => {
+    if (IS_LINUX_WEBKIT) return () => {}
     const el = canvas?.parentElement
     const ctx = canvas?.getContext('2d')
     engine = getGlassEngine()
@@ -1498,9 +1503,10 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
     const el = canvas?.parentElement
     const ctx = canvas?.getContext('2d')
     if (!canvas || !el || !ctx) return () => {}
-    const e = getGlassEngine()
+    const e = IS_LINUX_WEBKIT ? null : getGlassEngine()
     if (!e) {
       el.dataset.glassOff = ''
+      el.dataset.glassTone = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
       return () => {}
     }
     engine = e
@@ -1708,6 +1714,9 @@ export function GlassPopupSurface({ popup: morph }: { popup: GlassPopup }) {
   useEffect(() => morph.setPanel(canvasRef.current, holdRef.current, shadowRef.current), [morph])
   return (
     <>
+      <style href="liquid-glass-popup" precedence="default">
+        {CSS}
+      </style>
       <canvas ref={canvasRef} aria-hidden style={canvasStyle} />
       <span ref={holdRef} aria-hidden data-glass-hold="" />
       <span ref={shadowRef} aria-hidden data-glass-card-shadow="" />

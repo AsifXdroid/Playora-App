@@ -3,19 +3,24 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { listen } from '@tauri-apps/api/event'
 import {
   AlertTriangle,
+  Bell,
   Clock,
   Compass,
   Download,
   Film,
   FolderOpen,
+  HardDrive,
   Heart,
   Home,
+  Info,
+  Layers,
   MoreHorizontal,
   Pause,
   Play,
   RotateCw,
   Search,
   Settings,
+  Sliders,
   Subtitles,
   Trash2,
   Tv,
@@ -27,6 +32,7 @@ import {
 import {
   AppUpdateInfo,
   AppUpdateProgress,
+  builtinMpvStop,
   BuiltinPlayPayload,
   CatalogItem,
   checkAppUpdate,
@@ -106,7 +112,6 @@ import apacheLicenseText from './assets/apache-2.0.txt?raw'
 import { getMaxRefreshRate, setRefreshRate, type RefreshRateMode } from './api/refreshRate'
 import { MOCK_MEDIA } from './data/mockMedia'
 import { PosterArt } from './components/PosterArt'
-import { LiquidGlass } from './components/LiquidGlass'
 import { GlassCard } from './components/liquid-glass/glass-card'
 import { GlassButton } from './components/liquid-glass/glass-button'
 import {
@@ -159,13 +164,16 @@ const SPRING_SNAPPY = { type: 'spring' as const, stiffness: 460, damping: 34, ma
 // AnimatePresence passes `custom` (navDir) to the exiting view too, so
 // the exit direction follows the navigation, not the direction the view
 // entered with.
+// GPU-composited page transition (transform + opacity only — no CSS filter
+// blur, which forced WebKitGTK & Android WebView to re-rasterize whole
+// pages on every animation frame and caused visible snaps/stutter).
 const PAGE_VARIANTS = {
-  enter: (dir: number) => ({ opacity: 0, x: 96 * dir, filter: 'blur(3px)' }),
-  center: { opacity: 1, x: 0, filter: 'blur(0px)' },
-  exit: (dir: number) => ({ opacity: 0, x: -96 * dir, filter: 'blur(3px)' }),
+  enter: (dir: number) => ({ opacity: 0, x: 24 * dir, scale: 0.992 }),
+  center: { opacity: 1, x: 0, scale: 1 },
+  exit: (dir: number) => ({ opacity: 0, x: -24 * dir, scale: 0.992 }),
 }
 const PAGE_VARIANT_TRANSITION = {
-  duration: 0.25,
+  duration: 0.18,
   ease: [0.22, 1, 0.36, 1] as const,
 }
 // transitions.dev 06 modal tokens (src/index.css): modals scale up from
@@ -222,7 +230,7 @@ function mockToCatalog(): CatalogItem[] {
     title: m.title,
     media_type: m.type === 'movie' ? 'movie' : 'series',
     year: String(m.year),
-    poster_url: null,
+    poster_url: m.posterUrl,
     season_count: m.type === 'movie' ? null : 1,
   }))
 }
@@ -699,7 +707,7 @@ function HistoryCard({
             onPointerDown={(e) => e.stopPropagation()}
             onContextMenu={(e) => e.stopPropagation()}
           >
-            <GlassDropdownMenu over="center">
+            <GlassDropdownMenu over="center" tempo="quick">
               <GlassButtonGroup size="sm" className="bg-neutral-900 text-white">
                 <GlassDropdownMenuTrigger asChild>
                   <GlassButtonGroupItem
@@ -715,7 +723,7 @@ function HistoryCard({
                   <Play className="w-4 h-4" />
                   Play
                 </GlassDropdownMenuItem>
-                <GlassDropdownMenuItem onSelect={onLongPress}>
+                <GlassDropdownMenuItem destructive onSelect={onSwipeDelete}>
                   <Trash2 className="w-4 h-4" />
                   Remove from history
                 </GlassDropdownMenuItem>
@@ -1328,9 +1336,21 @@ const DEFAULT_PLAYER_PREFS: PlayerPrefs = {
 
 export default function App() {
   const inTauri = isTauriRuntime()
-  const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)
+  const isAndroid =
+    typeof navigator !== 'undefined' &&
+    (/Android/i.test(navigator.userAgent) ||
+      (typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('mobile') === '1'))
 
-  const [page, setPage] = useState<Page>('home')
+  const [hideHomeScreen, setHideHomeScreen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('playora_hide_home') === '1'
+    } catch {
+      return false
+    }
+  })
+
+  const [page, setPage] = useState<Page>(() => (hideHomeScreen ? 'browse' : 'home'))
   const [browseFilter, setBrowseFilter] = useState<BrowseFilter>('all')
   // Browse search (design change): a magnifier icon that expands into a
   // bar on tap or swipe-down. It runs the SAME unified all-sources
@@ -1372,6 +1392,7 @@ export default function App() {
   // gone — the menu is the picker now.)
   const renderSearchProviderPicker = (which: 'home' | 'browse') => (
     <GlassDropdownMenu
+      tempo="quick"
       open={searchProviderMenu === which}
       onOpenChange={(open) => setSearchProviderMenu(open ? which : null)}
     >
@@ -1465,14 +1486,6 @@ export default function App() {
     width: typeof window !== 'undefined' ? window.innerWidth : 0,
     height: typeof window !== 'undefined' ? window.innerHeight : 0,
   })
-
-  // Cmd+K Palette
-  const [cmdOpen, setCmdOpen] = useState(false)
-  const [cmdQuery, setCmdQuery] = useState('')
-  const [cmdResults, setCmdResults] = useState<CatalogItem[]>([])
-  const [cmdSearching, setCmdSearching] = useState(false)
-  const [cmdIndex, setCmdIndex] = useState(0)
-  const cmdSearchSeqRef = useRef(0)
 
   // Detail & Streams
   const [selectedCatalog, setSelectedCatalog] = useState<CatalogItem | null>(null)
@@ -1588,7 +1601,7 @@ export default function App() {
   const [player, setPlayer] = useState('builtin')
   const [detectedPlayers, setDetectedPlayers] = useState<string[]>(['builtin'])
   const [builtinSession, setBuiltinSession] = useState<BuiltinPlayPayload | null>(null)
-  const [downloadDir, setDownloadDir] = useState('~/Downloads/MovieBox-TUI')
+  const [downloadDir, setDownloadDir] = useState('~/Downloads/Playora')
 
   // Player prefs + active playback bridge (Android built-in & Desktop MPV/VLC).
   const [playerPrefs, setPlayerPrefs] = useState<PlayerPrefs>(DEFAULT_PLAYER_PREFS)
@@ -2039,15 +2052,9 @@ export default function App() {
         const filtered = (s.detected_players ?? []).filter((p) => allowed.includes(p))
         const available = filtered.length > 0 ? filtered : ['builtin']
         // Fresh-install default: on desktop prefer a detected external
-        // player (mpv, then vlc) — the inbuilt player crashes on PC.
-        // Mobile stays on the inbuilt player.
-        const fallback = isAndroid
-          ? 'builtin'
-          : available.includes('mpv')
-            ? 'mpv'
-            : available.includes('vlc')
-              ? 'vlc'
-              : 'builtin'
+        // Default to the built-in player on all platforms; external players
+        // (mpv, vlc) remain selectable in Settings.
+        const fallback = 'builtin'
         setPlayer(allowed.includes(s.default_player) ? s.default_player : fallback)
         setDetectedPlayers(available)
         setDownloadDir(s.download_dir)
@@ -2139,24 +2146,43 @@ export default function App() {
     inTauri,
   ])
 
-  // While a torrent starts, tick the 15 s countdown. The backend
-  // keeps buffering past 0 (Wait longer / background pill), so this
-  // timer only drives the plate, never the session.
+  // While a torrent starts, poll live peer/buffer status and only surface the
+  // slow-peers prompt after 25 s if nothing has started downloading yet.
   useEffect(() => {
     if (!torrentStarting) return
     setTorrentWaitExpired(false)
     setTorrentStartElapsed(0)
     const startedAt = Date.now()
-    const tickTimer = setInterval(() => {
+    let hasTransfer = false
+    const pollStatus = () => {
+      getTorrentStreamStatus()
+        .then((st) => {
+          setTorrentStatus(st)
+          if (st.downloaded_bytes > 0 || st.download_speed_bps > 0) {
+            hasTransfer = true
+          }
+        })
+        .catch(() => {})
+    }
+    pollStatus()
+    const statusTimer = window.setInterval(pollStatus, 800)
+    const tickTimer = window.setInterval(() => {
       const elapsed = Math.floor((Date.now() - startedAt) / 1000)
       setTorrentStartElapsed(elapsed)
-      if (elapsed >= 15) {
-        // Countdown over: show options, but keep the session
-        // buffering behind them so Wait longer truly resumes.
-        setTorrentWaitExpired(true)
+      if (elapsed >= 25 && !hasTransfer) {
+        if (autoSwitch && torrentTryAnotherRef.current) {
+          cancelTorrentStart()
+          showToast('No active peers — switching to next available source…')
+          torrentTryAnotherRef.current()
+        } else {
+          setTorrentWaitExpired(true)
+        }
       }
-    }, 250)
-    return () => clearInterval(tickTimer)
+    }, 500)
+    return () => {
+      window.clearInterval(statusTimer)
+      window.clearInterval(tickTimer)
+    }
   }, [torrentStarting, torrentCountdownRound])
 
   const cancelTorrentStart = () => {
@@ -2222,6 +2248,15 @@ export default function App() {
       unlisten?.()
     }
   }, [inTauri, isAndroid])
+
+  // Make WebView canvas transparent while native libmpv renders into GLArea behind it.
+  useEffect(() => {
+    const active = !isAndroid && builtinSession?.backend === 'libmpv'
+    document.documentElement.dataset.playerTransparent = active ? 'true' : 'false'
+    return () => {
+      document.documentElement.dataset.playerTransparent = 'false'
+    }
+  }, [isAndroid, builtinSession])
 
   // Poll torrent stream progress while the desktop built-in player plays a torrent.
   useEffect(() => {
@@ -2599,6 +2634,38 @@ export default function App() {
   // Design change: no Featured rows on Home — the row and its fetch are
   // gone, so Home is just the logo and the search bar.
 
+  const hasActiveDownloads = downloads.some((d) => d.status === 'Downloading')
+  const prevDownloadStatusRef = useRef<Record<string, string>>({})
+
+  // Detect download completion anywhere in the app and fire a crisp toast.
+  useEffect(() => {
+    const prev = prevDownloadStatusRef.current
+    const next: Record<string, string> = {}
+    for (const d of downloads) {
+      next[d.id] = d.status
+      if (prev[d.id] === 'Downloading' && d.status === 'Completed') {
+        showToast(`Download complete: ${d.title}`)
+      }
+    }
+    prevDownloadStatusRef.current = next
+  }, [downloads])
+
+  // Keep polling active downloads even when the user is on another tab.
+  useEffect(() => {
+    if (!inTauri || !hasActiveDownloads || page === 'downloads') return
+    const timer = window.setInterval(() => {
+      getDownloads()
+        .then((list) => {
+          setDownloads(list)
+          if (list.some((d) => d.status === 'Completed')) {
+            getDownloadedLibrary().then(setLocalLibrary).catch(() => {})
+          }
+        })
+        .catch(() => {})
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [inTauri, hasActiveDownloads, page])
+
   // Load page-specific live data
   useEffect(() => {
     if (!inTauri) return
@@ -2734,41 +2801,6 @@ export default function App() {
     }, 350)
     return () => window.clearTimeout(timer)
   }, [browseQuery, inTauri, searchProvider])
-
-  // Debounced Cmd+K search with stale-response cancellation
-  useEffect(() => {
-    if (!cmdOpen) return
-    const q = cmdQuery.trim()
-    if (!q) {
-      cmdSearchSeqRef.current += 1
-      setCmdResults(browseItemsRef.current.slice(0, 10))
-      setCmdSearching(false)
-      return
-    }
-    if (!inTauri) {
-      setCmdResults(
-        mockToCatalog().filter((m) => m.title.toLowerCase().includes(q.toLowerCase())),
-      )
-      return
-    }
-    const seq = ++cmdSearchSeqRef.current
-    setCmdSearching(true)
-    const timer = setTimeout(() => {
-      searchMedia(q, searchProvider === 'all' ? undefined : searchProvider)
-        .then((res) => {
-          if (seq === cmdSearchSeqRef.current) setCmdResults(res)
-        })
-        .catch(() => {})
-        .finally(() => {
-          if (seq === cmdSearchSeqRef.current) setCmdSearching(false)
-        })
-    }, 300)
-    return () => clearTimeout(timer)
-  }, [cmdQuery, cmdOpen, inTauri, searchProvider])
-
-  useEffect(() => {
-    setCmdIndex(0)
-  }, [cmdQuery, cmdOpen])
 
   // A card/history menu's "Play now" / "Download": openDetail opened the
   // title and the streams response picked the best release; act on it
@@ -3001,7 +3033,6 @@ export default function App() {
     setSelectedSubtitle(null)
     setStreamsLoading(false)
     setDrawerOpen(false)
-    setCmdOpen(false)
     setServedBy(item.id.provider)
     setServedId(item.id.value)
     setSwitchedFrom(null)
@@ -3022,7 +3053,20 @@ export default function App() {
     if (!inTauri) {
       setDetailsLoading(false)
       const mock = MOCK_MEDIA.find((m) => m.id === item.id.value) ?? MOCK_MEDIA[0]
-      setDetails({
+      const mockSeasons =
+        item.media_type === 'series'
+          ? [
+              {
+                number: 1,
+                episodes: [
+                  { season: 1, number: 1, title: 'Episode 1', overview: null },
+                  { season: 1, number: 2, title: 'Episode 2', overview: null },
+                  { season: 1, number: 3, title: 'Episode 3', overview: null },
+                ],
+              },
+            ]
+          : []
+      const mockDetails: MediaDetails = {
         id: item.id,
         title: item.title,
         media_type: item.media_type,
@@ -3034,12 +3078,55 @@ export default function App() {
         stars: null,
         prints: null,
         audios: null,
-        poster_url: item.poster_url,
+        poster_url: item.poster_url ?? mock.posterUrl,
         duration: mock.duration,
         genres: mock.genres,
-        seasons: [],
+        seasons: mockSeasons,
         dubs: [],
-      })
+      }
+      setDetails(mockDetails)
+      const sampleVideo =
+        'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4'
+      const mockReleases: Release[] = mock.sources.map((s) => ({
+        provider: 'moviebox',
+        filename: `${mock.title} [${s.quality}]`,
+        size_bytes: s.quality === '4K' ? 4_800_000_000 : s.quality === '1080p' ? 2_200_000_000 : 950_000_000,
+        quality: s.quality,
+        codec: s.codec,
+        language: 'English',
+        season: item.media_type === 'series' ? 1 : null,
+        episode: item.media_type === 'series' ? 1 : null,
+        mirrors: [
+          {
+            label: s.provider,
+            resolver_url: sampleVideo,
+            direct_file: true,
+            headers: [],
+          },
+        ],
+      }))
+      setReleases(mockReleases)
+      setSelectedRelease(mockReleases[0] ?? null)
+      setAlternatives([
+        {
+          provider: 'moviebox',
+          details: mockDetails,
+          releases: mockReleases,
+          confidence: 1,
+        },
+        {
+          provider: 'fourkhdhub',
+          details: { ...mockDetails, id: { provider: 'fourkhdhub', value: mock.id } },
+          releases: mockReleases.map((r) => ({ ...r, provider: 'fourkhdhub' as const })).reverse(),
+          confidence: 0.9,
+        },
+        {
+          provider: 'addons',
+          details: { ...mockDetails, id: { provider: 'addons', value: mock.id } },
+          releases: mockReleases.map((r) => ({ ...r, provider: 'addons' as const })),
+          confidence: 0.85,
+        },
+      ])
       return
     }
 
@@ -3273,9 +3360,10 @@ export default function App() {
     const startGen = ++torrentStartGenRef.current
     setTorrentStartFailed(false)
     setTorrentReady(false)
-    setTorrentBackgroundBoth(false)
+    setTorrentBackgroundBoth(true)
     setTorrentTitle(details?.title ?? '')
     setTorrentStarting(true)
+    showToast('Finding torrent peers in the background…')
     try {
       const info = await startTorrentStream(magnet, choice)
       if (startGen !== torrentStartGenRef.current) {
@@ -3343,7 +3431,50 @@ export default function App() {
     const prov = servedBy
     const id = servedId ?? item.id.value
     if (!inTauri) {
-      showToast(`Preview mode: launch via Tauri to play ${title} in ${effectivePlayer}`)
+      const sampleVideo =
+        'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4'
+      const activeUrl = rel?.mirrors[0]?.resolver_url || sampleVideo
+      const previewSeason = item.media_type === 'series' ? selectedSeason : 0
+      const previewEpisode = item.media_type === 'series' ? selectedEpisode : 0
+      setBuiltinSession({
+        session_id: Date.now(),
+        backend: 'html5',
+        provider: prov,
+        subject_id: id,
+        title,
+        display_title:
+          item.media_type === 'series' && previewSeason > 0 && previewEpisode > 0
+            ? `${title} · S${String(previewSeason).padStart(2, '0')}E${String(previewEpisode).padStart(2, '0')}`
+            : title,
+        cover_url: details?.poster_url ?? item.poster_url,
+        media_type: item.media_type,
+        year: details?.year ?? item.year,
+        season: previewSeason,
+        episode: previewEpisode,
+        stream_url: activeUrl,
+        remux_url: null,
+        probe_url: null,
+        sub_track_base: null,
+        subtitle_url: null,
+        stream_kind: 'video',
+        is_local: false,
+        is_live: false,
+        resume_seconds: 0,
+        next_season: item.media_type === 'series' ? previewSeason : null,
+        next_episode: item.media_type === 'series' ? previewEpisode + 1 : null,
+        prev_season: item.media_type === 'series' && previewEpisode > 1 ? previewSeason : null,
+        prev_episode: item.media_type === 'series' && previewEpisode > 1 ? previewEpisode - 1 : null,
+        auto_next: true,
+        quality_options: releases.map((r) => ({
+          label: r.quality ?? 'Auto',
+          streamUrl: r.mirrors[0]?.resolver_url || sampleVideo,
+          remuxUrl: null,
+          probeUrl: null,
+          subTrackBase: null,
+          streamKind: 'video',
+          isPreview: false,
+        })),
+      })
       return
     }
 
@@ -3397,7 +3528,7 @@ export default function App() {
         notifyLargeOnMobileData(rel.size_bytes)
       }
       // Torrent release: never send a magnet to the built-in player.
-      // Play it inside MovieBox (in-app torrent stream) — over Wi-Fi,
+      // Play it inside Playora (in-app torrent stream) — over Wi-Fi,
       // or over mobile data when the file is mobile-friendly sized.
       // Big files on mobile data, or a stream that can't start, open
       // in a torrent app instead (startInAppTorrent handles it).
@@ -4025,25 +4156,29 @@ export default function App() {
           : 'main',
     )
 
-  // Torrentio is the one addon with a top-level switch: the switch installs
-  // it when missing and removes it when installed.
-  const torrentioAddon = addons.find((a) =>
-    a.manifest_url.toLowerCase().includes('torrentio'),
-  ) ?? null
-  const torrentioInstalled = torrentioAddon !== null
+  // One-tap free stream addon presets (Torrentio, Peerflix).
+  const findPresetAddon = (needle: string) =>
+    addons.find((a) => a.manifest_url.toLowerCase().includes(needle)) ?? null
 
-  const handleToggleTorrentio = async () => {
+  const torrentioAddon = findPresetAddon('torrentio')
+  const peerflixAddon = findPresetAddon('peerflix.mov')
+
+  const handleToggleAddonPreset = async (
+    presetId: string,
+    label: string,
+    existing: (typeof addons)[number] | null,
+  ) => {
     if (!inTauri) {
       showToast('Preview mode: install addons in the Tauri app')
       return
     }
     try {
-      if (torrentioAddon) {
-        setAddons(await removeAddon(torrentioAddon.manifest_url))
-        showToast('Torrentio removed')
+      if (existing) {
+        setAddons(await removeAddon(existing.manifest_url))
+        showToast(`${label} removed`)
       } else {
-        setAddons(await installAddonPreset('torrentio'))
-        showToast('Torrentio installed')
+        setAddons(await installAddonPreset(presetId))
+        showToast(`${label} installed`)
       }
     } catch (e) {
       showToast(String(e))
@@ -4477,21 +4612,22 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
-        setCmdOpen((v) => !v)
-        return
-      }
-      if (cmdOpen) {
-        if (e.key === 'ArrowDown') {
-          e.preventDefault()
-          setCmdIndex((i) => Math.min(i + 1, Math.max(0, cmdResults.length - 1)))
-        } else if (e.key === 'ArrowUp') {
-          e.preventDefault()
-          setCmdIndex((i) => Math.max(i - 1, 0))
-        } else if (e.key === 'Enter' && cmdResults[cmdIndex]) {
-          e.preventDefault()
-          openDetail(cmdResults[cmdIndex])
-        } else if (e.key === 'Escape') {
-          setCmdOpen(false)
+        if (hideHomeScreen || (page === 'browse' && !selectedCatalog)) {
+          if (selectedCatalog) {
+            setSelectedCatalog(null)
+            setDetailParked(false)
+          }
+          setPage('browse')
+          setBrowseSearchOpen(true)
+          window.setTimeout(() => browseInputRef.current?.focus(), 60)
+        } else {
+          if (selectedCatalog) {
+            setSelectedCatalog(null)
+            setDetailParked(false)
+          }
+          setPage('home')
+          setHomeFocused(true)
+          window.setTimeout(() => homeInputRef.current?.focus(), 60)
         }
         return
       }
@@ -4529,7 +4665,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [cmdOpen, cmdResults, cmdIndex, drawerOpen, episodesOpen, selectedCatalog, detailParked, detailOrigin, page, settingsView, isMobileViewport, homeFocused, keyboardOpen, homeQuery, browseSearchOpen, browseFilter, magnetNoApp, confirmAction])
+  }, [drawerOpen, episodesOpen, selectedCatalog, detailParked, detailOrigin, page, settingsView, isMobileViewport, homeFocused, keyboardOpen, homeQuery, browseSearchOpen, browseFilter, magnetNoApp, confirmAction])
 
   const filteredBrowseItems = useMemo(() => {
     // A Browse query shows the unified all-sources search results (the
@@ -4565,6 +4701,107 @@ export default function App() {
       }),
     )
   }, [browseItems, animeItems, browseFilter, favorites, browseQuery, browseSearchResults])
+
+  const openDetailRef = useRef(openDetail)
+  openDetailRef.current = openDetail
+  const handleToggleFavItemRef = useRef(handleToggleFavoriteItem)
+  handleToggleFavItemRef.current = handleToggleFavoriteItem
+  const isFavItemRef = useRef(isFavoriteItem)
+  isFavItemRef.current = isFavoriteItem
+
+  // Memoize Browse grid cards so opening dropdowns ("All", "All sources") or
+  // typing in search doesn't re-reconcile 100+ cards + card menus on click.
+  const browseGridCards = useMemo(
+    () =>
+      filteredBrowseItems.map((item, idx) => (
+        <motion.button
+          key={`${item.id.provider}-${item.id.value}`}
+          initial={idx < 12 ? { opacity: 0, y: 14, scale: 0.96 } : false}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ ...SPRING_SOFT, delay: Math.min(idx, 10) * 0.03 }}
+          whileHover={{ y: -5, scale: 1.02 }}
+          whileTap={{ scale: 0.98 }}
+          onClick={() => openDetailRef.current(item)}
+          className="group row-card poster-specular-frame relative aspect-2/3 rounded-[22px] overflow-hidden text-left shadow-2xl"
+        >
+          <PosterArt
+            title={item.title}
+            subtitle={item.media_type}
+            year={item.year}
+            posterUrl={item.poster_url}
+          />
+
+          <div className="absolute top-2.5 inset-x-2.5 flex items-center justify-between pointer-events-none">
+            <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-black/70 text-zinc-200 border border-white/10">
+              {item.media_type}
+            </span>
+            {item.year && (
+              <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-black/70 text-zinc-200 border border-white/8">
+                {item.year}
+              </span>
+            )}
+          </div>
+
+          <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-[transform,opacity] duration-300 w-11 h-11 rounded-full bg-white text-[#08090A] flex items-center justify-center shadow-2xl">
+            <Play className="w-4 h-4 fill-current ml-0.5" />
+          </div>
+
+          <div
+            className="absolute bottom-2.5 right-2.5 z-10"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <GlassDropdownMenu over="center" tempo="quick">
+              <GlassButtonGroup size="sm" className="bg-neutral-900 text-white">
+                <GlassDropdownMenuTrigger asChild>
+                  <GlassButtonGroupItem
+                    aria-label={`More options for ${item.title}`}
+                    className="px-0"
+                  >
+                    <MoreHorizontal className="w-4 h-4" />
+                  </GlassButtonGroupItem>
+                </GlassDropdownMenuTrigger>
+              </GlassButtonGroup>
+              <GlassDropdownMenuContent>
+                <GlassDropdownMenuItem
+                  onSelect={() => void openDetailRef.current(item, undefined, undefined, 'play')}
+                >
+                  <Play className="w-4 h-4" />
+                  Play now
+                </GlassDropdownMenuItem>
+                <GlassDropdownMenuItem
+                  onSelect={() => void openDetailRef.current(item, undefined, undefined, 'download')}
+                >
+                  <Download className="w-4 h-4" />
+                  Download
+                </GlassDropdownMenuItem>
+                <GlassDropdownMenuItem
+                  onSelect={(e) => {
+                    e.preventDefault()
+                    void handleToggleFavItemRef.current(item)
+                  }}
+                >
+                  <motion.span
+                    key={String(isFavItemRef.current(item))}
+                    initial={{ scale: 0.4 }}
+                    animate={{ scale: 1 }}
+                    transition={{ type: 'spring', stiffness: 500, damping: 18 }}
+                    className="flex"
+                  >
+                    <Heart
+                      className={`w-4 h-4 ${isFavItemRef.current(item) ? 'fill-current text-rose-400' : ''}`}
+                    />
+                  </motion.span>
+                  {isFavItemRef.current(item)
+                    ? 'Remove from favourites'
+                    : 'Add to favourites'}
+                </GlassDropdownMenuItem>
+              </GlassDropdownMenuContent>
+            </GlassDropdownMenu>
+          </div>
+        </motion.button>
+      )),
+    [filteredBrowseItems, favorites],
+  )
 
   const isFavorited = Boolean(
     selectedCatalog &&
@@ -4610,20 +4847,28 @@ export default function App() {
     </span>
   )
 
-  const navLinks: { id: Page; label: string; icon: React.ReactNode }[] = isAndroid
+  const iconSize = isAndroid ? 'size-[22px]!' : 'size-5!'
+  const navLinks: { id: Page; label: string; icon: React.ReactNode }[] = hideHomeScreen
     ? [
-        { id: 'home', label: 'Home', icon: <Home className="size-[22px]!" /> },
-        { id: 'browse', label: 'Browse', icon: <Compass className="size-[22px]!" /> },
-        { id: 'downloads', label: 'Downloads', icon: downloadsNavIcon('size-[22px]!') },
-        { id: 'settings', label: 'Settings', icon: <Settings className="size-[22px]!" /> },
+        { id: 'browse', label: 'Browse', icon: <Compass className={iconSize} /> },
+        { id: 'history', label: 'History', icon: <Clock className={iconSize} /> },
+        { id: 'downloads', label: 'Downloads', icon: downloadsNavIcon(iconSize) },
+        { id: 'settings', label: 'Settings', icon: <Settings className={iconSize} /> },
       ]
-    : [
-        { id: 'home', label: 'Home', icon: <Home className="size-5!" /> },
-        { id: 'browse', label: 'Browse', icon: <Compass className="size-5!" /> },
-        { id: 'history', label: 'History', icon: <Clock className="size-5!" /> },
-        { id: 'downloads', label: 'Downloads', icon: downloadsNavIcon('size-5!') },
-        { id: 'settings', label: 'Settings', icon: <Settings className="size-5!" /> },
-      ]
+    : isAndroid
+      ? [
+          { id: 'home', label: 'Home', icon: <Home className="size-[22px]!" /> },
+          { id: 'browse', label: 'Browse', icon: <Compass className="size-[22px]!" /> },
+          { id: 'downloads', label: 'Downloads', icon: downloadsNavIcon('size-[22px]!') },
+          { id: 'settings', label: 'Settings', icon: <Settings className="size-[22px]!" /> },
+        ]
+      : [
+          { id: 'home', label: 'Home', icon: <Home className="size-5!" /> },
+          { id: 'browse', label: 'Browse', icon: <Compass className="size-5!" /> },
+          { id: 'history', label: 'History', icon: <Clock className="size-5!" /> },
+          { id: 'downloads', label: 'Downloads', icon: downloadsNavIcon('size-5!') },
+          { id: 'settings', label: 'Settings', icon: <Settings className="size-5!" /> },
+        ]
 
   const viewKey = selectedCatalog
     ? `detail-${selectedCatalog.id.provider}-${selectedCatalog.id.value}`
@@ -4935,6 +5180,35 @@ export default function App() {
         />
       </div>
 
+      {/* Full-screen Media Detail backdrop: fills the entire viewport with the
+          active movie/show's color atmosphere and soft artwork accent while
+          keeping text contrast high and zero hard-cut edges. */}
+      {selectedCatalog && !detailParked && (details?.poster_url ?? selectedCatalog.poster_url) && (
+        <div
+          aria-hidden
+          className="pointer-events-none fixed inset-0 overflow-hidden z-0"
+        >
+          <img
+            src={details?.poster_url ?? selectedCatalog.poster_url ?? undefined}
+            alt=""
+            className="w-full h-full object-cover object-center scale-115 blur-xl transform-gpu opacity-45 saturate-150"
+          />
+          <img
+            src={details?.poster_url ?? selectedCatalog.poster_url ?? undefined}
+            alt=""
+            className="absolute inset-x-0 top-0 w-full h-[80%] md:left-auto md:right-0 md:w-[62%] md:h-[82%] object-cover object-top opacity-35 md:opacity-30"
+            style={{
+              maskImage:
+                'radial-gradient(ellipse 85% 75% at 55% 28%, black 15%, rgba(0,0,0,0.5) 50%, transparent 86%)',
+              WebkitMaskImage:
+                'radial-gradient(ellipse 85% 75% at 55% 28%, black 15%, rgba(0,0,0,0.5) 50%, transparent 86%)',
+            }}
+          />
+          <div className="absolute inset-0 bg-gradient-to-r from-[#08090A]/75 via-[#08090A]/45 to-[#08090A]/40 md:from-[#08090A]/85 md:via-[#08090A]/55 md:to-[#08090A]/45" />
+          <div className="absolute inset-0 bg-gradient-to-b from-[#08090A]/25 via-transparent to-[#08090A]/92" />
+        </div>
+      )}
+
       {/* Floating Liquid Glass Navigation Pill (Iconly "Video App": active tab is
           a filled pill, other tabs icon-only) + red resume-play button that
           replaces the old round + button and resumes the last video watched. */}
@@ -4959,7 +5233,7 @@ export default function App() {
               icon: item.icon,
               'aria-label': item.label,
             }))}
-            className="border border-white/16 shadow-[0_14px_40px_rgba(0,0,0,0.55)] max-w-full"
+            className="bg-[#0B0D12]/65! backdrop-blur-md border border-white/16 shadow-[0_14px_40px_rgba(0,0,0,0.55)] max-w-full"
           />
           {/* beUI magnetic button: pulls toward the cursor on desktop
               (off on touch / reduced motion), spring press on tap. */}
@@ -4991,39 +5265,7 @@ export default function App() {
           {selectedCatalog && !detailParked ? (
             /* Detail View */
             <motion.div key={viewKey} variants={PAGE_VARIANTS} custom={navDir} initial="enter" animate="center" exit="exit" transition={PAGE_VARIANT_TRANSITION} className="relative max-w-4xl w-full min-w-0 mx-auto pt-8 pb-10 sm:pb-0">
-              {/* Poster as the top-half background: the cover fills
-                  the top of the page down to the title, then grades
-                  into the solid page colour below — the
-                  music-player look (cover on top, solid colour
-                  below). The poster card below stays as it is. */}
-              {(details?.poster_url ?? selectedCatalog.poster_url) && (
-                <div
-                  aria-hidden
-                  className="pointer-events-none absolute inset-x-0 top-0 -mx-4 sm:-mx-6 h-[360px] sm:h-[420px] overflow-hidden"
-                >
-                  <img
-                    src={details?.poster_url ?? selectedCatalog.poster_url ?? undefined}
-                    alt=""
-                    className="w-full h-full object-cover object-top"
-                  />
-                  <div className="absolute inset-0 bg-gradient-to-b from-black/25 via-black/10 to-[#08090A]" />
-                </div>
-              )}
-              {/* Prominent icon-only back button (global rule) — no
-                  "Back" / parent-page text next to it. Floating
-                  actions at the top-right, stacked vertically:
-                  Favourite (heart) on top, Download below — the old
-                  Download / Favourite row under the Sources pill is
-                  gone. Same behaviour: download opens the options
-                  popup first, heart pops + buzzes. Icon-only, no
-                  text; they float over the poster's top-half
-                  background and never touch the back button (left)
-                  or the title (below). */}
-              {/* Post-1.1.0 fix: the top buttons stay put while the
-                  page scrolls — sticky inside the scrolling main.
-                  The gradient scrim keeps the bare icons legible
-                  over the poster / content scrolling under them. */}
-              <div className="sticky top-0 z-30 -mx-4 sm:-mx-6 px-4 sm:px-6 pt-2 pb-3 mb-6 flex items-start justify-between gap-3 bg-gradient-to-b from-[#08090A] via-[#08090A]/85 to-transparent">
+              <div className="sticky top-0 z-30 -mx-4 sm:-mx-6 px-4 sm:px-6 pt-2 pb-3 mb-6 flex items-start justify-between gap-3">
                 <ProminentBackButton onBack={closeDetail} />
                 <div className="flex flex-col items-center gap-2 shrink-0">
                   <GlassButton
@@ -5095,20 +5337,20 @@ export default function App() {
                       {details?.title ?? selectedCatalog.title}
                     </h1>
                     {details?.tagline && (
-                      <p className="text-xs text-[#8A8F98] mt-1">{details.tagline}</p>
+                      <p className="text-xs text-zinc-300/90 mt-1">{details.tagline}</p>
                     )}
 
                     <div className="flex items-center gap-2.5 mt-2.5 mb-2.5">
                       {details?.imdb_rating && (
-                        <span className="font-mono text-[11px] px-2.5 py-0.5 rounded-full bg-white/8 text-zinc-200 border border-white/10">
+                        <span className="font-mono text-[11px] px-2.5 py-0.5 rounded-full bg-black/35 text-zinc-100 border border-white/12">
                           ★ {details.imdb_rating}
                         </span>
                       )}
-                      <span className="font-mono text-[11px] text-[#8A8F98]">
+                      <span className="font-mono text-[11px] text-zinc-300/90">
                         {details?.year ?? selectedCatalog.year ?? ''}
                         {details?.duration ? ` · ${details.duration}` : ''}
                       </span>
-                      <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-white/6 text-[#8A8F98]">
+                      <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-black/35 border border-white/10 text-zinc-300">
                         {selectedCatalog.id.provider}
                       </span>
                     </div>
@@ -5118,7 +5360,7 @@ export default function App() {
                         {details.genres.slice(0, 5).map((g) => (
                           <span
                             key={g}
-                            className="text-[11px] px-2.5 py-0.5 rounded-full bg-white/5 border border-white/8 text-zinc-300"
+                            className="text-[11px] px-2.5 py-0.5 rounded-full bg-black/35 border border-white/12 text-zinc-200"
                           >
                             {g}
                           </span>
@@ -5161,7 +5403,7 @@ export default function App() {
                     {activeSeasons.length > 0 && (
                       <button
                         onClick={() => setEpisodesOpen(true)}
-                        className="mt-5 w-full min-w-0 bg-neutral-900 text-white rounded-[14px] border border-white/12 px-4 py-3 flex items-center justify-between gap-3 hover:bg-white/8 transition-colors"
+                        className="mt-5 w-fit max-w-full min-w-0 bg-neutral-900 text-white rounded-[14px] border border-white/12 px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-white/8 transition-colors"
                       >
                         <span className="flex items-center gap-2 min-w-0">
                           <span className="text-xs font-medium shrink-0">Episodes</span>
@@ -5196,7 +5438,7 @@ export default function App() {
                             if (owner) handlePickCandidateRelease(owner, best)
                             else setSelectedRelease(best)
                           }}
-                          className="mt-4 w-full text-left rounded-[14px] border border-white/25 bg-white/[0.07] px-4 py-3 flex items-center gap-3 hover:bg-white/12 transition-colors"
+                          className="mt-4 w-fit max-w-full text-left rounded-[14px] border border-white/25 bg-white/[0.07] px-4 py-2.5 flex items-center gap-3 hover:bg-white/12 transition-colors"
                         >
                           <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/15 text-white shrink-0">
                             Best
@@ -5280,7 +5522,7 @@ export default function App() {
                     <GlassButton
                       material="tinted"
                       onClick={() => setDrawerOpen(true)}
-                      className="w-full min-w-0 bg-neutral-900 text-white mt-3"
+                      className="w-fit max-w-full min-w-0 bg-neutral-900 text-white mt-3"
                     >
                       <MoreHorizontal className="w-4 h-4 shrink-0" />
                       <span className="truncate">
@@ -6065,6 +6307,7 @@ export default function App() {
                     Live TV is gone (item 5): All / Movies / Series /
                     Anime only. */}
                 <GlassDropdownMenu
+                  tempo="quick"
                   open={browseFilterOpen}
                   onOpenChange={setBrowseFilterOpen}
                 >
@@ -6132,7 +6375,7 @@ export default function App() {
                     exit={{ opacity: 0, scale: 0.2 }}
                     transition={SPRING_SOFT}
                   >
-                    <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} refract={false} className="shrink-0">
+                    <GlassCard className="rounded-[22px] shrink-0">
                       <div className="px-4 h-12 flex items-center gap-3">
                         <Search className="w-4 h-4 text-[#8A8F98] shrink-0" />
                         <input
@@ -6169,7 +6412,7 @@ export default function App() {
                           <X className="w-4 h-4" />
                         </button>
                       </div>
-                    </LiquidGlass>
+                    </GlassCard>
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -6183,7 +6426,7 @@ export default function App() {
                     exit={{ opacity: 0 }}
                     transition={{ duration: 0.25 }}
                     onClick={dismissSwipeHint}
-                    className="fixed inset-0 z-40 flex items-center justify-center px-6 bg-black/55 backdrop-blur-[2px]"
+                    className="fixed inset-0 z-40 flex items-center justify-center px-6 bg-black/65"
                     role="dialog"
                     aria-label="Swipe hint"
                   >
@@ -6294,8 +6537,9 @@ export default function App() {
                 </div>
               </div>
               ) : filteredBrowseItems.length === 0 ? (
-              <GlassCard>
-                <p className="text-xs text-[#8A8F98] text-center py-10 px-4">
+              <div className="flex flex-col items-center justify-center text-center py-20 px-4 gap-3">
+                <Film className="w-7 h-7 text-white/20" />
+                <p className="text-sm text-[#8A8F98]">
                   {browseQuery.trim()
                     ? `No results for “${browseQuery.trim()}”.`
                     : browseFilter === 'favorites'
@@ -6304,107 +6548,11 @@ export default function App() {
                         ? (animeNotice ?? 'No anime found right now.')
                         : (browseNotice ?? 'No catalog items available.')}
                 </p>
-              </GlassCard>
+              </div>
               ) : (
               <>
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
-                {filteredBrowseItems.map((item, idx) => (
-                  <motion.button
-                    key={`${item.id.provider}-${item.id.value}`}
-                    // Only the first screenful animates in: a merged feed
-                    // can hold 100+ cards, and animating every one at
-                    // once on each filter/page change froze the desktop
-                    // webview. Cards past the fold render still.
-                    initial={idx < 12 ? { opacity: 0, y: 14, scale: 0.96 } : false}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    transition={{ ...SPRING_SOFT, delay: Math.min(idx, 10) * 0.03 }}
-                    whileHover={{ y: -5, scale: 1.02 }}
-                    whileTap={{ scale: 0.98 }}
-                    onClick={() => openDetail(item)}
-                    className="group row-card poster-specular-frame relative aspect-2/3 rounded-[22px] overflow-hidden text-left shadow-2xl"
-                  >
-                    <PosterArt
-                      title={item.title}
-                      subtitle={item.media_type}
-                      year={item.year}
-                      posterUrl={item.poster_url}
-                    />
-
-                    <div className="absolute top-2.5 inset-x-2.5 flex items-center justify-between pointer-events-none">
-                      <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-black/70 text-zinc-200 border border-white/10">
-                        {item.media_type}
-                      </span>
-                      {item.year && (
-                        <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-black/70 text-zinc-200 border border-white/8">
-                          {item.year}
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-[transform,opacity] duration-300 w-11 h-11 rounded-full bg-white text-[#08090A] flex items-center justify-center shadow-2xl">
-                      <Play className="w-4 h-4 fill-current ml-0.5" />
-                    </div>
-
-                    {/* Card menu: the kit's menu grows out of the
-                        button. The wrapper stops the tap so it never
-                        opens the detail page underneath. */}
-                    <div
-                      className="absolute bottom-2.5 right-2.5 z-10"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <GlassDropdownMenu over="center">
-                        <GlassButtonGroup size="sm" className="bg-neutral-900 text-white">
-                          <GlassDropdownMenuTrigger asChild>
-                            <GlassButtonGroupItem
-                              aria-label={`More options for ${item.title}`}
-                              className="px-0"
-                            >
-                              <MoreHorizontal className="w-4 h-4" />
-                            </GlassButtonGroupItem>
-                          </GlassDropdownMenuTrigger>
-                        </GlassButtonGroup>
-                        <GlassDropdownMenuContent>
-                          <GlassDropdownMenuItem
-                            onSelect={() => void openDetail(item, undefined, undefined, 'play')}
-                          >
-                            <Play className="w-4 h-4" />
-                            Play now
-                          </GlassDropdownMenuItem>
-                          <GlassDropdownMenuItem
-                            onSelect={() => void openDetail(item, undefined, undefined, 'download')}
-                          >
-                            <Download className="w-4 h-4" />
-                            Download
-                          </GlassDropdownMenuItem>
-                          <GlassDropdownMenuItem
-                            onSelect={(e) => {
-                              // Toggle, don't close (item 13): the heart
-                              // pop + toast are the feedback, and the
-                              // menu stays open so he sees the heart fill.
-                              e.preventDefault()
-                              void handleToggleFavoriteItem(item)
-                            }}
-                          >
-                            <motion.span
-                              key={String(isFavoriteItem(item))}
-                              initial={{ scale: 0.4 }}
-                              animate={{ scale: 1 }}
-                              transition={{ type: 'spring', stiffness: 500, damping: 18 }}
-                              className="flex"
-                            >
-                              <Heart
-                                className={`w-4 h-4 ${isFavoriteItem(item) ? 'fill-current text-rose-400' : ''}`}
-                              />
-                            </motion.span>
-                            {isFavoriteItem(item)
-                              ? 'Remove from favourites'
-                              : 'Add to favourites'}
-                          </GlassDropdownMenuItem>
-                        </GlassDropdownMenuContent>
-                      </GlassDropdownMenu>
-                    </div>
-                  </motion.button>
-                ))}
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 sm:gap-5">
+                {browseGridCards}
               </div>
               {!browseQuery.trim() &&
                 (browseFilter === 'all' ||
@@ -6447,28 +6595,26 @@ export default function App() {
                    overlaps even at 360px wide. */
                 <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 min-h-11">
                   <div className="flex justify-start">
-                    <button
+                    <GlassButton
                       onClick={() => setSelectedHistoryKeys([])}
-                      className="min-h-11 px-3 -ml-3 text-sm text-[#8A8F98] hover:text-white transition-colors"
                     >
                       Cancel
-                    </button>
+                    </GlassButton>
                   </div>
                   <span className="text-xs font-normal text-[#8A8F98] whitespace-nowrap">
-                    {/* transitions.dev 02 number pop-in: the count swaps on
-                        a drum when items are selected / deselected. */}
                     <PopInNumber value={selectedHistoryKeys.length} /> selected
                   </span>
                   <div className="flex justify-end">
-                    <button
+                    <GlassButton
+                      material="tinted"
                       onClick={deleteSelectedHistory}
                       title="Delete selected history"
                       aria-label="Delete selected history"
-                      className="min-h-11 px-4 rounded-full bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25 flex items-center gap-1.5 text-sm font-medium transition-colors"
+                      className="bg-rose-500/80 text-white hover:bg-rose-500"
                     >
                       <Trash2 className="w-4 h-4" />
                       Delete
-                    </button>
+                    </GlassButton>
                   </div>
                 </div>
               ) : (
@@ -6485,11 +6631,12 @@ export default function App() {
               {historyLoading && historyItems.length === 0 ? (
                 <PillLoader label="Loading…" />
               ) : historyItems.length === 0 ? (
-                <GlassCard>
-                  <p className="text-xs text-[#8A8F98] text-center py-10 px-4">
+                <div className="flex flex-col items-center justify-center text-center py-20 px-4 gap-3">
+                  <Clock className="w-7 h-7 text-white/20" />
+                  <p className="text-sm text-[#8A8F98]">
                     No watch history recorded yet.
                   </p>
-                </GlassCard>
+                </div>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
                   {historyItems.map((item, idx) => {
@@ -6597,61 +6744,65 @@ export default function App() {
                               </div>
                             </div>
 
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <GlassButtonGroup
-                                size="sm"
-                                aria-label="Download actions"
-                                className="bg-neutral-900 text-white"
-                              >
-                                {isDownloading && (
-                                  <GlassButtonGroupItem
-                                    title="Pause"
-                                    aria-label="Pause"
-                                    onClick={() =>
-                                      pauseDownload(dl.id)
-                                        .then(() => getDownloads().then(setDownloads))
-                                        .catch((e) => showToast(String(e)))
-                                    }
-                                  >
-                                    <Pause className="w-3.5 h-3.5" />
-                                  </GlassButtonGroupItem>
-                                )}
-                                {isPausedOrFailed && (
-                                  <GlassButtonGroupItem
-                                    title="Resume / Retry"
-                                    aria-label="Resume / Retry"
-                                    onClick={() =>
-                                      retryDownload(dl.id)
-                                        .then(() => getDownloads().then(setDownloads))
-                                        .catch((e) => showToast(String(e)))
-                                    }
-                                  >
-                                    <RotateCw className="w-3.5 h-3.5" />
-                                  </GlassButtonGroupItem>
-                                )}
-                                <GlassButtonGroupItem
-                                  title="Delete"
-                                  aria-label={`Delete ${dl.title}`}
+                            <div className="flex items-center gap-2 shrink-0">
+                              {isDownloading && (
+                                <GlassButton
+                                  size="sm"
+                                  title="Pause"
+                                  aria-label="Pause"
                                   onClick={() =>
-                                    setConfirmAction({
-                                      title: 'Delete this download?',
-                                      body: `“${clean.title}${clean.year ? ` (${clean.year})` : ''}” and its file will be deleted from this device.`,
-                                      confirmLabel: 'Delete',
-                                      destructive: true,
-                                      onConfirm: () =>
-                                        deleteDownload(dl.id, true)
-                                          .then(() => {
-                                            getDownloads().then(setDownloads)
-                                            getDownloadedLibrary().then(setLocalLibrary)
-                                          })
-                                          .catch((e) => showToast(String(e))),
-                                    })
+                                    pauseDownload(dl.id)
+                                      .then(() => getDownloads().then(setDownloads))
+                                      .catch((e) => showToast(String(e)))
                                   }
-                                  className="text-[#8A8F98] hover:text-rose-400"
+                                  className="w-9 !px-0"
                                 >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </GlassButtonGroupItem>
-                              </GlassButtonGroup>
+                                  <Pause className="w-3.5 h-3.5" />
+                                </GlassButton>
+                              )}
+                              {isPausedOrFailed && (
+                                <GlassButton
+                                  size="sm"
+                                  title={dl.status === 'Paused' ? 'Resume' : 'Retry'}
+                                  aria-label={dl.status === 'Paused' ? 'Resume' : 'Retry'}
+                                  onClick={() =>
+                                    retryDownload(dl.id)
+                                      .then(() => getDownloads().then(setDownloads))
+                                      .catch((e) => showToast(String(e)))
+                                  }
+                                  className="w-9 !px-0"
+                                >
+                                  {dl.status === 'Paused' ? (
+                                    <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                                  ) : (
+                                    <RotateCw className="w-3.5 h-3.5" />
+                                  )}
+                                </GlassButton>
+                              )}
+                              <GlassButton
+                                size="sm"
+                                material="tinted"
+                                title="Delete"
+                                aria-label={`Delete ${dl.title}`}
+                                onClick={() =>
+                                  setConfirmAction({
+                                    title: 'Delete this download?',
+                                    body: `“${clean.title}${clean.year ? ` (${clean.year})` : ''}” and its file will be deleted from this device.`,
+                                    confirmLabel: 'Delete',
+                                    destructive: true,
+                                    onConfirm: () =>
+                                      deleteDownload(dl.id, true)
+                                        .then(() => {
+                                          getDownloads().then(setDownloads)
+                                          getDownloadedLibrary().then(setLocalLibrary)
+                                        })
+                                        .catch((e) => showToast(String(e))),
+                                  })
+                                }
+                                className="w-9 !px-0 bg-rose-500/15 text-rose-300 hover:bg-rose-500/30 hover:text-white"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </GlassButton>
                             </div>
                             </div>
                             {/* Phone progress block (sm+ uses the column
@@ -6816,7 +6967,7 @@ export default function App() {
                                         .catch((e) => showToast(String(e))),
                                   })
                                 }
-                                className="w-8 !px-0 bg-neutral-900 text-[#8A8F98] hover:text-rose-400"
+                                className="w-9 !px-0 bg-rose-500/15 text-rose-300 hover:bg-rose-500/30 hover:text-white"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </GlassButton>
@@ -6847,66 +6998,77 @@ export default function App() {
             >
               {settingsView === 'main' ? (
                 <>
-                  <h2 className="text-lg font-medium tracking-tight text-white">Settings</h2>
+                  <h2 className="text-lg font-medium tracking-tight text-white px-2">Settings</h2>
 
-                  {/* Your Library first: Watch history is the most-used row
-                      and must be reachable without scrolling. */}
+                  <SettingsSection title="Playback & Experience">
+                    <SettingsRow
+                      label="Player"
+                      icon={<Play className="w-4 h-4" />}
+                      value={formatPlayerName(player)}
+                      hint="Default player, audio, captions & gestures"
+                      chevron
+                      onClick={() => setSettingsView('player')}
+                    />
+                    <SettingsRow
+                      label="Stream addons"
+                      icon={<Layers className="w-4 h-4" />}
+                      value={`${addons.length} installed`}
+                      hint="Torrentio, Peerflix & custom addons"
+                      chevron
+                      onClick={() => setSettingsView('addons')}
+                    />
+                    <SettingsRow
+                      label="Hide Home screen"
+                      icon={<Compass className="w-4 h-4" />}
+                      value={hideHomeScreen ? 'On' : 'Off'}
+                      hint="Start on Browse and show History in the nav bar"
+                      right={
+                        <SettingsSwitch
+                          checked={hideHomeScreen}
+                          onToggle={() => {
+                            const next = !hideHomeScreen
+                            setHideHomeScreen(next)
+                            try {
+                              localStorage.setItem('playora_hide_home', next ? '1' : '0')
+                            } catch {
+                              // Ignore storage errors
+                            }
+                          }}
+                          label="Hide Home screen"
+                        />
+                      }
+                    />
+                  </SettingsSection>
+
                   <SettingsSection title="Your Library">
                     <SettingsRow
                       label="Watch history"
+                      icon={<Clock className="w-4 h-4" />}
                       value={`${historyItems.length} ${historyItems.length === 1 ? 'item' : 'items'}`}
                       chevron
                       onClick={() => setPage('history')}
                     />
                     <SettingsRow
                       label="Favorites"
+                      icon={<Heart className="w-4 h-4" />}
                       value={`${favorites.length} saved`}
                       chevron
                       onClick={() => setSettingsView('favorites')}
                     />
                   </SettingsSection>
 
-                  <SettingsSection title="Playback">
+                  <SettingsSection title="Storage, Updates & System">
                     <SettingsRow
-                      label="Player"
-                      value={formatPlayerName(player)}
-                      hint="Player choice, audio, captions & more — all in one place"
-                      chevron
-                      onClick={() => setSettingsView('player')}
-                    />
-                  </SettingsSection>
-
-                  <SettingsSection title="Stream Addons">
-                    <SettingsRow
-                      label="Torrentio"
-                      value={torrentioInstalled ? 'Installed' : 'Not installed'}
-                      hint="Free, no key. Full-length torrent streams."
-                      right={
-                        <SettingsSwitch
-                          checked={torrentioInstalled}
-                          onToggle={() => void handleToggleTorrentio()}
-                          label="Torrentio"
-                        />
-                      }
-                    />
-                    <SettingsRow
-                      label="More addons"
-                      value={`${addons.length} installed`}
-                      chevron
-                      onClick={() => setSettingsView('addons')}
-                    />
-                  </SettingsSection>
-
-                  <SettingsSection title="Storage & Updates">
-                    <SettingsRow label="Download location" value={isAndroid ? 'Download/Playora' : downloadDir} />
-                    <SettingsRow
-                      label="Storage used"
+                      label="Storage & downloads"
+                      icon={<HardDrive className="w-4 h-4" />}
                       value={storageInfo ? formatBytes(storageInfo.bytes) : '…'}
+                      hint={isAndroid ? 'Saved in Download/Playora' : 'Manage downloaded files & storage'}
                       chevron
                       onClick={() => setSettingsView('storage')}
                     />
                     <SettingsRow
-                      label="Check for updates"
+                      label="App updates"
+                      icon={<RotateCw className="w-4 h-4" />}
                       value={
                         IS_PREVIEW_BUILD
                           ? 'Preview build'
@@ -6924,7 +7086,8 @@ export default function App() {
                     />
                     <SettingsRow
                       label="Update notifications"
-                      hint="Popup when a new release is available"
+                      icon={<Bell className="w-4 h-4" />}
+                      hint="Notify when a new release is available"
                       right={
                         <SettingsSwitch
                           checked={updateNotifications}
@@ -6933,20 +7096,16 @@ export default function App() {
                         />
                       }
                     />
-                  </SettingsSection>
-
-                  <SettingsSection title="Advanced">
                     <SettingsRow
                       label="Advanced"
+                      icon={<Sliders className="w-4 h-4" />}
                       hint={IS_PREVIEW_BUILD ? 'Smooth scrolling, tester previews' : 'Smooth scrolling'}
                       chevron
                       onClick={() => setSettingsView('advanced')}
                     />
-                  </SettingsSection>
-
-                  <SettingsSection title="About">
                     <SettingsRow
                       label="About Playora"
+                      icon={<Info className="w-4 h-4" />}
                       value={`v${currentVersion}`}
                       chevron
                       onClick={() => setSettingsView('about')}
@@ -7046,9 +7205,50 @@ export default function App() {
                       with their rows — those options live only in
                       the video player's own settings panel now. */}
 
-                  {settingsView === 'addons' && (
+                  {settingsView === 'addons' && (() => {
+                    const missingPresets = [
+                      {
+                        id: 'torrentio',
+                        label: 'Torrentio',
+                        hint: 'Full-length torrent streams.',
+                        installed: torrentioAddon !== null,
+                      },
+                      {
+                        id: 'peerflix',
+                        label: 'Peerflix',
+                        hint: 'Fast torrent backup.',
+                        installed: peerflixAddon !== null,
+                      },
+                    ].filter((p) => !p.installed)
+                    return (
                     <>
                       <SettingsSubHeader title="Stream addons" onBack={backFromSettingsView} />
+                      {missingPresets.length > 0 && (
+                        <SettingsSection title="Available presets">
+                          {missingPresets.map((p) => (
+                            <div
+                              key={p.id}
+                              className="min-h-[56px] px-1 py-3 flex items-center justify-between gap-3"
+                            >
+                              <span className="min-w-0">
+                                <span className="block text-sm text-white truncate">
+                                  {p.label}
+                                </span>
+                                <span className="block text-xs text-[#8A8F98] truncate">
+                                  {p.hint}
+                                </span>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleAddonPreset(p.id, p.label, null)}
+                                className="text-xs font-medium text-white bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-full transition-colors shrink-0"
+                              >
+                                Add
+                              </button>
+                            </div>
+                          ))}
+                        </SettingsSection>
+                      )}
                       <SettingsSection title="Installed addons">
                         {addonsLoading && (
                           <div className="px-1 text-xs text-[#8A8F98]">
@@ -7057,8 +7257,7 @@ export default function App() {
                         )}
                         {!addonsLoading && addons.length === 0 && (
                           <SettingsNote>
-                            No addons installed yet — install Torrentio from the main
-                            Settings list.
+                            No addons installed yet — add a preset above to get started.
                           </SettingsNote>
                         )}
                         {addons.map((addon) => (
@@ -7088,7 +7287,8 @@ export default function App() {
                         ))}
                       </SettingsSection>
                     </>
-                  )}
+                    )
+                  })()}
 
                   {settingsView === 'favorites' && (
                     <>
@@ -7552,7 +7752,7 @@ export default function App() {
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={() => setDrawerOpen(false)}
-              className="fixed inset-0 z-30 bg-black/40 backdrop-blur-[2px]"
+              className="fixed inset-0 z-30 bg-black/55"
             />
             <motion.div
               initial={{ opacity: 0, y: 24, scale: 0.96 }}
@@ -7664,7 +7864,7 @@ export default function App() {
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={() => setEpisodesOpen(false)}
-              className="fixed inset-0 z-30 bg-black/40 backdrop-blur-[2px]"
+              className="fixed inset-0 z-30 bg-black/55"
             />
             <motion.div
               initial={{ opacity: 0, y: 24, scale: 0.96 }}
@@ -7741,100 +7941,6 @@ export default function App() {
               </GlassCard>
             </motion.div>
           </>
-        )}
-      </AnimatePresence>
-
-      {/* Global Cmd+K Command Palette */}
-      <AnimatePresence>
-        {cmdOpen && (
-          /* No backdrop-blur-sm on this overlay: a full-screen live blur
-             over the results list re-rasterized on every keystroke
-             while the user types in Cmd+K — that stuttered badly on
-             the Linux desktop webview. A solid dim overlay looks the
-             same and costs nothing. */
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.18 }}
-            className="fixed inset-0 z-50 bg-black/75 flex items-start justify-center pt-24 px-4"
-            onClick={() => setCmdOpen(false)}
-          >
-            <motion.div
-              initial={{ opacity: 0, y: -14, scale: 0.96 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -10, scale: 0.97 }}
-              transition={SPRING_SNAPPY}
-              className="w-full max-w-xl"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <GlassCard className="w-full">
-                <div className="flex items-center gap-3 px-4 h-12 border-b border-white/8">
-                  {cmdSearching ? (
-                    <PillLoader />
-                  ) : (
-                    <Search className="w-4 h-4 text-[#8A8F98]" />
-                  )}
-                  <input
-                    autoFocus
-                    value={cmdQuery}
-                    onChange={(e) => setCmdQuery(e.target.value)}
-                    placeholder="Search Playora catalog..."
-                    className="flex-1 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-hidden"
-                  />
-                  <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded-[7px] bg-white/6 text-[#8A8F98]">
-                    ESC
-                  </kbd>
-                </div>
-
-                <div className="max-h-72 overflow-y-auto p-2 space-y-1">
-                  {cmdResults.map((item, idx) => (
-                    <button
-                      key={`${item.id.provider}-${item.id.value}`}
-                      onMouseEnter={() => setCmdIndex(idx)}
-                      onClick={() => openDetail(item)}
-                      className={`w-full px-3 py-2 rounded-[14px] flex items-center justify-between text-left transition-colors ${
-                        idx === cmdIndex ? 'bg-white/10 text-white' : 'hover:bg-white/5'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        {item.poster_url ? (
-                          <img
-                            src={item.poster_url}
-                            alt=""
-                            loading="lazy"
-                            decoding="async"
-                            className="w-7 h-10 rounded-md object-cover shrink-0"
-                          />
-                        ) : null}
-                        <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-white/6 text-[#8A8F98] shrink-0">
-                          {item.media_type}
-                        </span>
-                        <span className="text-xs font-medium text-white truncate">{item.title}</span>
-                      </div>
-                      <span className="font-mono text-[11px] text-[#8A8F98] shrink-0 ml-2">
-                        {item.year ?? ''}
-                      </span>
-                    </button>
-                  ))}
-                  {cmdSearching && cmdResults.length === 0 && (
-                    <PillLoader label="Searching…" />
-                  )}
-                  {!cmdSearching && cmdQuery.trim() && cmdResults.length === 0 && (
-                    <p className="text-xs text-[#8A8F98] text-center py-5">
-                      No results for &ldquo;{cmdQuery}&rdquo;
-                    </p>
-                  )}
-                </div>
-                {cmdResults.length > 0 && (
-                  <div className="px-3 pt-2 pb-1 mt-1 border-t border-white/6 flex items-center justify-between text-[10px] font-mono text-[#8A8F98]">
-                    <span>{cmdResults.length} result{cmdResults.length === 1 ? '' : 's'}</span>
-                    <span>↑↓ Navigate · ↵ Open · Esc Close</span>
-                  </div>
-                )}
-              </GlassCard>
-            </motion.div>
-          </motion.div>
         )}
       </AnimatePresence>
 
@@ -7952,9 +8058,15 @@ export default function App() {
               {torrentStartFailed || torrentWaitExpired ? (
                 <>
                   <p className="text-sm font-medium text-white leading-relaxed">
-                    Sorry, peers aren't available right now.
+                    {torrentStartFailed
+                      ? "Couldn't start this torrent."
+                      : 'No active peers found yet.'}
                   </p>
-                  <p className="mt-1 text-xs text-[#8A8F98]">Try again later.</p>
+                  <p className="mt-1 text-xs text-[#8A8F98]">
+                    {torrentStartFailed
+                      ? 'Try again or pick another source.'
+                      : 'This torrent may have few seeders, or trackers are slow.'}
+                  </p>
                   {torrentWaitExpired && !torrentStartFailed && (
                     <GlassButton
                       size="lg"
@@ -7965,7 +8077,7 @@ export default function App() {
                       }}
                       className="mt-4 w-full bg-white text-[#08090A] hover:bg-zinc-200"
                     >
-                      Wait longer
+                      Keep waiting
                     </GlassButton>
                   )}
                   <button
@@ -8004,8 +8116,21 @@ export default function App() {
                 </>
               ) : (
                 <>
-                  <p className="mt-1 text-xs text-[#8A8F98]">Starting video…</p>
-                  <CountdownOdometer value={Math.max(0, 15 - torrentStartElapsed)} />
+                  <div className="flex items-center justify-center gap-2">
+                    <span className="inline-block w-3.5 h-3.5 rounded-full border-2 border-white/25 border-t-white animate-spin" />
+                    <p className="text-sm font-medium text-white">
+                      {torrentStatus && (torrentStatus.download_speed_bps > 0 || torrentStatus.downloaded_bytes > 0)
+                        ? 'Buffering stream…'
+                        : torrentStatus && (torrentStatus.peers_connected > 0 || torrentStatus.peers_seen > 0)
+                          ? 'Connecting to peers…'
+                          : 'Finding peers…'}
+                    </p>
+                  </div>
+                  <p className="mt-2 font-mono text-[11px] text-[#8A8F98]">
+                    {torrentStatus && (torrentStatus.peers_connected > 0 || torrentStatus.downloaded_bytes > 0)
+                      ? `${torrentStatus.peers_connected} peer${torrentStatus.peers_connected === 1 ? '' : 's'} · ${formatBytes(torrentStatus.download_speed_bps)}/s · ${formatBytes(torrentStatus.downloaded_bytes)} buffered`
+                      : `Checking trackers & DHT · ${torrentStartElapsed}s`}
+                  </p>
                   <GlassButton
                     size="lg"
                     material="tinted"
@@ -8052,13 +8177,8 @@ export default function App() {
                 className="absolute -inset-1.5 rounded-full bg-white/25 blur-md pointer-events-none"
               />
             )}
-            <motion.button
-              layout
-              transition={SPRING_SOFT}
-              animate={{
-                paddingLeft: torrentReady ? 8 : 0,
-                paddingRight: torrentReady ? 20 : 0,
-              }}
+            <GlassButton
+              size="lg"
               onClick={() => {
                 if (torrentReady) {
                   torrentPlayGateRef.current?.()
@@ -8076,7 +8196,7 @@ export default function App() {
                   ? `Ready to play${torrentTitle ? ` ${torrentTitle}` : ''}`
                   : 'Buffering in background — tap for options'
               }
-              className="relative liquid-glass-pill rounded-full h-[60px] min-w-[60px] max-w-[calc(100vw-2rem)] flex items-center justify-center overflow-hidden shadow-2xl active:scale-95"
+              className="relative !h-[60px] !min-w-[60px] max-w-[calc(100vw-2rem)] !rounded-full shadow-2xl !pl-2 !pr-5"
             >
               {/* Buffering ring around the circle. */}
               <AnimatePresence initial={false}>
@@ -8121,28 +8241,25 @@ export default function App() {
               >
                 <Play className="w-5 h-5 fill-current ml-0.5" />
               </span>
-              <AnimatePresence initial={false}>
-                {torrentReady && (
-                  <motion.span
-                    key="ready-label"
-                    initial={{ width: 0, opacity: 0 }}
-                    animate={{ width: 'auto', opacity: 1 }}
-                    exit={{ width: 0, opacity: 0 }}
-                    transition={SPRING_SOFT}
-                    className="relative z-10 overflow-hidden text-left"
-                  >
-                    <span className="block pl-3 text-sm font-semibold text-white whitespace-nowrap leading-tight">
-                      Ready to play
-                    </span>
-                    {torrentTitle && (
-                      <span className="block pl-3 text-xs text-[#A0A5B0] truncate max-w-[160px] leading-tight">
-                        {torrentTitle}
-                      </span>
-                    )}
-                  </motion.span>
-                )}
-              </AnimatePresence>
-            </motion.button>
+              <span className="relative z-10 overflow-hidden text-left">
+                <span className="block pl-3 text-sm font-semibold text-white whitespace-nowrap leading-tight">
+                  {torrentReady
+                    ? 'Ready to play'
+                    : torrentStatus && (torrentStatus.download_speed_bps > 0 || torrentStatus.downloaded_bytes > 0)
+                      ? 'Buffering torrent…'
+                      : torrentStatus && (torrentStatus.peers_connected > 0 || torrentStatus.peers_seen > 0)
+                        ? 'Connecting to peers…'
+                        : 'Finding peers…'}
+                </span>
+                <span className="block pl-3 text-xs text-[#A0A5B0] truncate max-w-[180px] leading-tight">
+                  {torrentReady
+                    ? torrentTitle || 'Tap to start playback'
+                    : torrentStatus && (torrentStatus.peers_connected > 0 || torrentStatus.downloaded_bytes > 0)
+                      ? `${torrentStatus.peers_connected} peer${torrentStatus.peers_connected === 1 ? '' : 's'} · ${formatBytes(torrentStatus.download_speed_bps)}/s`
+                      : torrentTitle || 'Tap for options'}
+                </span>
+              </span>
+            </GlassButton>
           </motion.div>
         )}
       </AnimatePresence>
@@ -8501,76 +8618,49 @@ export default function App() {
           if (!open) setConfirmAction(null)
         }}
       >
-        <GlassDialogContent>
+        <GlassDialogContent tint={0.88} dim={0.68}>
           <GlassDialogTitle>{confirmAction?.title}</GlassDialogTitle>
           <GlassDialogDescription>{confirmAction?.body}</GlassDialogDescription>
-          {confirmAction?.destructive ? (
-            <>
-              {/* Bencho slide to confirm: a stray tap can't delete —
-                  the handle has to be dragged all the way across.
-                  240px so it fits a 320px phone inside this dialog. */}
-              <div className="flex justify-center pt-1">
-                <SlideConfirm
-                  width={240}
-                  label="Slide to delete"
-                  doneLabel="Deleted"
-                  tone="danger"
-                  onConfirm={() => {
-                    const action = confirmAction.onConfirm
-                    // Post-1.1.0 fix: the slide's tick needs ~0.47s
-                    // to draw, but the dialog used to close at once
-                    // and unmounted the slide first. The delete runs
-                    // now; only the dialog close waits 600ms, so the
-                    // tick is visible before it leaves.
-                    window.setTimeout(() => setConfirmAction(null), 600)
-                    action()
-                  }}
-                />
-              </div>
-              <GlassDialogFooter>
-                <GlassDialogClose
-                  onClick={() => {
-                    confirmAction?.onCancel?.()
-                    setConfirmAction(null)
-                  }}
-                >
-                  Cancel
-                </GlassDialogClose>
-              </GlassDialogFooter>
-            </>
-          ) : (
-            <GlassDialogFooter>
-              <GlassDialogClose
-                onClick={() => {
-                  confirmAction?.onCancel?.()
-                  setConfirmAction(null)
-                }}
-              >
-                Cancel
-              </GlassDialogClose>
-              <GlassDialogClose
-                variant="solid"
-                onClick={() => {
-                  const action = confirmAction?.onConfirm
-                  setConfirmAction(null)
-                  action?.()
-                }}
-              >
-                {confirmAction?.confirmLabel}
-              </GlassDialogClose>
-            </GlassDialogFooter>
-          )}
+          <GlassDialogFooter>
+            <GlassDialogClose
+              onClick={() => {
+                confirmAction?.onCancel?.()
+                setConfirmAction(null)
+              }}
+            >
+              Cancel
+            </GlassDialogClose>
+            <GlassDialogClose
+              variant="solid"
+              onClick={() => {
+                const action = confirmAction?.onConfirm
+                setConfirmAction(null)
+                action?.()
+              }}
+              className={
+                confirmAction?.destructive
+                  ? 'bg-rose-500/85! text-white! hover:bg-rose-500!'
+                  : undefined
+              }
+            >
+              {confirmAction?.confirmLabel ?? 'Confirm'}
+            </GlassDialogClose>
+          </GlassDialogFooter>
         </GlassDialogContent>
       </GlassDialog>
 
-      {/* Full-window Built-in WebView video player (Desktop) */}
-      {!isAndroid && builtinSession && (
+      {/* Full-window Built-in WebView video player (Desktop + browser preview) */}
+      {(!isAndroid || !inTauri) && builtinSession && (
         <Suspense fallback={null}>
           <BuiltinVideoPlayer
+            key={builtinSession.session_id}
             session={builtinSession}
             playerPrefs={playerPrefs}
             hasMpvFallback={detectedPlayers.includes('mpv')}
             onClose={() => {
+              if (builtinSession.backend === 'libmpv') {
+                void builtinMpvStop().catch(() => {})
+              }
               setBuiltinSession(null)
               void stopTorrentIfActive()
             }}
@@ -8592,6 +8682,9 @@ export default function App() {
             }
             onFallbackMpv={() => {
               const s = builtinSession
+              if (s.backend === 'libmpv') {
+                void builtinMpvStop().catch(() => {})
+              }
               setBuiltinSession(null)
               const useRelease = Boolean(selectedCatalog && !s.is_live && selectedRelease)
               // Same in-window prepare handlePlay does for mpv, so the
