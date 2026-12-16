@@ -47,56 +47,68 @@ fn token_path() -> Result<PathBuf, String> {
 
 /// The saved token, if the tester entered one. Never logged.
 #[tauri::command]
-pub fn get_preview_token() -> Result<Option<String>, String> {
-    let path = token_path()?;
-    if !path.exists() {
-        return Ok(None);
-    }
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| format!("Could not read the saved token: {e}"))?;
-    let token = raw.trim().to_string();
-    if token.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(token))
+pub async fn get_preview_token() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let path = token_path()?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Could not read the saved token: {e}"))?;
+        let token = raw.trim().to_string();
+        if token.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(token))
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 /// Save the tester's GitHub token on-device only. Basic shape check only —
 /// GitHub itself validates the token on the first API call.
 #[tauri::command]
-pub fn save_preview_token(token: String) -> Result<(), String> {
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        return Err("Paste a token first".to_string());
-    }
-    if !(token.starts_with("ghp_") || token.starts_with("github_pat_")) {
-        return Err(
-            "That doesn't look like a GitHub token — it should start with ghp_ or github_pat_"
-                .to_string(),
-        );
-    }
-    let path = token_path()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Could not create the config folder: {e}"))?;
-    }
-    std::fs::write(&path, &token).map_err(|e| format!("Could not save the token: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+pub async fn save_preview_token(token: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let token = token.trim().to_string();
+        if token.is_empty() {
+            return Err("Paste a token first".to_string());
+        }
+        if !(token.starts_with("ghp_") || token.starts_with("github_pat_")) {
+            return Err(
+                "That doesn't look like a GitHub token — it should start with ghp_ or github_pat_"
+                    .to_string(),
+            );
+        }
+        let path = token_path()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create the config folder: {e}"))?;
+        }
+        std::fs::write(&path, &token).map_err(|e| format!("Could not save the token: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 /// Forget the saved token.
 #[tauri::command]
-pub fn clear_preview_token() -> Result<(), String> {
-    let path = token_path()?;
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| format!("Could not remove the token: {e}"))?;
-    }
-    Ok(())
+pub async fn clear_preview_token() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let path = token_path()?;
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| format!("Could not remove the token: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
