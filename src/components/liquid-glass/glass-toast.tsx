@@ -531,9 +531,17 @@ function ToastHead({ shown, side, lift, title, less, clear, moved, onLess, onCle
       style={lift ? { translate: `0 calc(${lift} + ${shown ? 0 : 8}px)` } : undefined}
     >
       <span aria-hidden className="pointer-events-none absolute" style={{ top: -HAZE.top, bottom: -HAZE.bottom, left: cut.left - reach, right: cut.right - reach }}>
-        {haze.map((layer, i) => (
-          <span key={i} className={`absolute inset-0 ${fade}`} style={{ backdropFilter: layer.blur, WebkitBackdropFilter: layer.blur, maskImage: layer.mask, WebkitMaskImage: layer.mask, maskComposite: 'intersect', WebkitMaskComposite: 'source-in' }} />
-        ))}
+        {haze.length > 0 && (
+          <span
+            className={`absolute inset-0 ${fade}`}
+            style={{
+              backdropFilter: haze[0].blur,
+              WebkitBackdropFilter: haze[0].blur,
+              maskImage: haze[0].mask,
+              WebkitMaskImage: haze[0].mask,
+            }}
+          />
+        )}
       </span>
       {/* The name in the tone of the toasts' glass (the page's own colour before it draws, and without WebGL2). */}
       <div className={`relative flex h-full items-center gap-2 pr-1.5 pl-4 group-has-[[data-glass-toast][data-glass-tone=dark]]/toaster:text-white group-has-[[data-glass-toast][data-glass-tone=light]]/toaster:text-neutral-900 ${fade}`}>

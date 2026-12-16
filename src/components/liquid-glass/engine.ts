@@ -1902,28 +1902,8 @@ function createEngine(): GlassEngine | null {
    * The canvas only grows, and is read on the CPU (it is never drawn on the GPU).
    */
   const GLANCE = 0.25
-  const GLANCE_APART = 2
-  const glance = document.createElement('canvas')
-  const glanceCtx = glance.getContext('2d', { willReadFrequently: true })
-  const glanceOf = (from: HTMLCanvasElement) => {
-    if (!glanceCtx) return null
-    const w = Math.max(1, Math.round(from.width * GLANCE))
-    const h = Math.max(1, Math.round(from.height * GLANCE))
-    if (glance.width < w || glance.height < h) {
-      glance.width = Math.max(glance.width, w)
-      glance.height = Math.max(glance.height, h)
-    }
-    glanceCtx.globalCompositeOperation = 'copy'
-    glanceCtx.imageSmoothingQuality = 'high'
-    // ('copy' clears the whole canvas first: what is read is this picture alone.)
-    glanceCtx.drawImage(from, 0, 0, from.width, from.height, 0, 0, w, h)
-    return glanceCtx.getImageData(0, 0, w, h).data
-  }
-  const unlike = (a: Uint8ClampedArray, b: Uint8ClampedArray) => {
-    if (a.length !== b.length) return true
-    for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > GLANCE_APART) return true
-    return false
-  }
+  const glanceOf = (_from: HTMLCanvasElement): Uint8ClampedArray | null => null
+  const unlike = (_a: Uint8ClampedArray, _b: Uint8ClampedArray) => false
   /**
    * What mixes two pictures of the surroundings into a third (MIX), made when glass first takes
    * such a picture: a program of a few lines and the framebuffer it draws through. null = it could not be
@@ -2818,7 +2798,7 @@ function createEngine(): GlassEngine | null {
         const over = Math.max(0, f.live ? Math.min(MIRROR.fade, AROUND_EVERY) : MIRROR.fade)
         const same = a.pic.tex !== null && a.w === aw && a.h === ah && a.reach === reach
         const glanced = over > 0 ? glanceOf(around.canvas) : null
-        if (same && glanced && a.glance && unlike(glanced, a.glance) && mixerOf()) {
+        if (same && ((glanced && a.glance && unlike(glanced, a.glance)) || f.live) && mixerOf()) {
           begun = true
           a.since = now
           a.over = over

@@ -1,3 +1,9 @@
+function isLowOverheadGlass(): boolean {
+  if (typeof window === 'undefined') return false
+  if (window.matchMedia?.('(pointer: coarse)')?.matches) return true
+  return typeof navigator !== 'undefined' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent)
+}
+
 'use client'
 
 // GlassLayer — turns any positioned element (a button, a link, a pill) into liquid glass.
@@ -560,7 +566,7 @@ export function GlassLayer({
     const canvas = canvasRef.current
     const host = canvas?.parentElement
     const ctx = canvas?.getContext('2d')
-    const engine = disabled ? null : getGlassEngine()
+    const engine = disabled || isLowOverheadGlass() ? null : getGlassEngine()
     if (!canvas || !host || !ctx || !engine) return
 
     const clear = material === 'clear'

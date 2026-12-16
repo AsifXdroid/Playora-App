@@ -770,50 +770,59 @@ async fn find_alternatives(
 /// Per-title provider pin ("Always use X for this title", design §5).
 /// Stored in config, keyed by normalised title + year + type.
 #[tauri::command]
-fn set_provider_pin(
+async fn set_provider_pin(
     title: String,
     year: Option<String>,
     media_type: Option<String>,
     provider: String,
 ) -> Result<(), String> {
-    let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
-    let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
-    let key = pin_key(&title, year_num, media);
-    let kind = parse_provider(Some(&provider));
-    config::update(|cfg| {
-        cfg.provider_pins.insert(key, kind);
-    });
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
+        let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+        let key = pin_key(&title, year_num, media);
+        let kind = parse_provider(Some(&provider));
+        config::update(|cfg| {
+            cfg.provider_pins.insert(key, kind);
+        });
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn clear_provider_pin(
+async fn clear_provider_pin(
     title: String,
     year: Option<String>,
     media_type: Option<String>,
 ) -> Result<(), String> {
-    let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
-    let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
-    let key = pin_key(&title, year_num, media);
-    config::update(|cfg| {
-        cfg.provider_pins.remove(&key);
-    });
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
+        let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+        let key = pin_key(&title, year_num, media);
+        config::update(|cfg| {
+            cfg.provider_pins.remove(&key);
+        });
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn get_provider_pin(
+async fn get_provider_pin(
     title: String,
     year: Option<String>,
     media_type: Option<String>,
 ) -> Result<Option<String>, String> {
-    let cfg = config::load();
-    let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
-    let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
-    Ok(cfg
-        .provider_pins
-        .get(&pin_key(&title, year_num, media))
-        .map(|k| k.cache_key().to_string()))
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = config::load();
+        let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
+        let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+        cfg.provider_pins
+            .get(&pin_key(&title, year_num, media))
+            .map(|k| k.cache_key().to_string())
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 // --- Chunk 3: Stremio addon presets, magnet intents ---------
 // There is no in-app addon installer beyond this: addons used to be
@@ -851,8 +860,10 @@ fn ui_addons() -> Vec<UiAddon> {
 }
 
 #[tauri::command]
-fn get_addons() -> Vec<UiAddon> {
-    ui_addons()
+async fn get_addons() -> Result<Vec<UiAddon>, String> {
+    tauri::async_runtime::spawn_blocking(ui_addons)
+        .await
+        .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
@@ -883,22 +894,26 @@ async fn install_addon_preset(
 }
 
 #[tauri::command]
-fn remove_addon(manifest_url: String) -> Result<Vec<UiAddon>, String> {
-    let normalized = AddonClient::normalize_manifest_url(&manifest_url);
-    let mut addons = config::load_addons();
-    if addons
-        .iter()
-        .any(|a| AddonClient::normalize_manifest_url(&a.manifest_url) == normalized && a.is_core())
-    {
-        return Err("The built-in Cinemeta addon cannot be removed".to_string());
-    }
-    let before = addons.len();
-    addons.retain(|a| AddonClient::normalize_manifest_url(&a.manifest_url) != normalized);
-    if addons.len() == before {
-        return Err("Addon is not installed".to_string());
-    }
-    config::save_addons(&addons);
-    Ok(ui_addons())
+async fn remove_addon(manifest_url: String) -> Result<Vec<UiAddon>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let normalized = AddonClient::normalize_manifest_url(&manifest_url);
+        let mut addons = config::load_addons();
+        if addons
+            .iter()
+            .any(|a| AddonClient::normalize_manifest_url(&a.manifest_url) == normalized && a.is_core())
+        {
+            return Err("The built-in Cinemeta addon cannot be removed".to_string());
+        }
+        let before = addons.len();
+        addons.retain(|a| AddonClient::normalize_manifest_url(&a.manifest_url) != normalized);
+        if addons.len() == before {
+            return Err("Addon is not installed".to_string());
+        }
+        config::save_addons(&addons);
+        Ok(ui_addons())
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2945,67 +2960,68 @@ fn collect_media_files(
 }
 
 #[tauri::command]
-fn get_downloaded_library() -> Result<Vec<LocalMediaFile>, String> {
-    let cfg = config::load();
-    let custom_dir = cfg.download_dir.as_deref().map(PathBuf::from);
-    let base_dir = moviebox_tui::service::resolve_download_dir(custom_dir.as_deref());
-    let mut files = Vec::new();
-    collect_media_files(&base_dir, &mut files, &base_dir);
-    // Finished downloads are published to public Download/Playora
-    // (Android) — scan it too, deduped by path. The old
-    // Download/MovieBox folder is scanned as well during the
-    // transition, so files not yet migrated still play. Unreadable
-    // (scoped storage) simply yields nothing; the staging copy is only
-    // deleted after a successful publish, and our own MediaStore files
-    // are readable by direct path.
-    #[cfg(target_os = "android")]
-    {
-        for dir in [public_playora_dir(), public_moviebox_dir()] {
-            let mut public_files = Vec::new();
-            collect_media_files(&dir, &mut public_files, &dir);
-            for f in public_files {
-                if !files.iter().any(|x| x.path == f.path) {
-                    files.push(f);
+async fn get_downloaded_library() -> Result<Vec<LocalMediaFile>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = config::load();
+        let custom_dir = cfg.download_dir.as_deref().map(PathBuf::from);
+        let base_dir = moviebox_tui::service::resolve_download_dir(custom_dir.as_deref());
+        let mut files = Vec::new();
+        collect_media_files(&base_dir, &mut files, &base_dir);
+        #[cfg(target_os = "android")]
+        {
+            for dir in [public_playora_dir(), public_moviebox_dir()] {
+                let mut public_files = Vec::new();
+                collect_media_files(&dir, &mut public_files, &dir);
+                for f in public_files {
+                    if !files.iter().any(|x| x.path == f.path) {
+                        files.push(f);
+                    }
                 }
             }
         }
-    }
-    files.sort_by(|a, b| b.modified.cmp(&a.modified));
-    Ok(files)
+        files.sort_by(|a, b| b.modified.cmp(&a.modified));
+        Ok(files)
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]
-fn delete_local_file(path: String) -> Result<(), String> {
-    let p = PathBuf::from(&path);
-    if !p.exists() {
-        return Ok(());
-    }
-    let canonical =
-        std::fs::canonicalize(&p).map_err(|e| format!("Failed to resolve file path: {e}"))?;
-    let cfg = config::load();
-    let dl_dir = moviebox_tui::service::resolve_download_dir(
-        cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
-    );
-    let cache_dir = config::cache_dir();
-    #[cfg(target_os = "android")]
-    let roots = vec![
-        dl_dir,
-        cache_dir,
-        public_playora_dir(),
-        public_moviebox_dir(),
-    ];
-    #[cfg(not(target_os = "android"))]
-    let roots = vec![dl_dir, cache_dir];
-    let allowed = roots.into_iter().any(|root| {
-        std::fs::canonicalize(&root)
-            .map(|r| canonical.starts_with(r))
-            .unwrap_or(false)
-    });
-    if !allowed {
-        return Err("Refusing to delete file outside Playora directories".to_string());
-    }
-    std::fs::remove_file(&canonical).map_err(|e| format!("Failed to delete file: {e}"))?;
-    Ok(())
+async fn delete_local_file(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        if !p.exists() {
+            return Ok(());
+        }
+        let canonical =
+            std::fs::canonicalize(&p).map_err(|e| format!("Failed to resolve file path: {e}"))?;
+        let cfg = config::load();
+        let dl_dir = moviebox_tui::service::resolve_download_dir(
+            cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
+        );
+        let cache_dir = config::cache_dir();
+        #[cfg(target_os = "android")]
+        let roots = vec![
+            dl_dir,
+            cache_dir,
+            public_playora_dir(),
+            public_moviebox_dir(),
+        ];
+        #[cfg(not(target_os = "android"))]
+        let roots = vec![dl_dir, cache_dir];
+        let allowed = roots.into_iter().any(|root| {
+            std::fs::canonicalize(&root)
+                .map(|r| canonical.starts_with(r))
+                .unwrap_or(false)
+        });
+        if !allowed {
+            return Err("Refusing to delete file outside Playora directories".to_string());
+        }
+        std::fs::remove_file(&canonical).map_err(|e| format!("Failed to delete file: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -3063,68 +3079,86 @@ async fn get_downloads(state: State<'_, AppState>) -> Result<Vec<UiDownloadItem>
 }
 
 #[tauri::command]
-fn get_history() -> Result<Vec<UiHistoryItem>, String> {
-    let mut hist = HistoryManager::new();
-    hist.reconcile_pending_playback_states();
-    let mut items: Vec<UiHistoryItem> = hist
-        .recent
-        .iter()
-        .map(|h| UiHistoryItem {
-            provider: h.provider.clone(),
-            subject_id: h.subject_id.clone(),
-            title: h.title.clone(),
-            cover_url: h.cover_url.clone(),
-            stype: h.stype,
-            release_year: h.release_year.clone(),
-            season: h.season,
-            episode: h.episode,
-            timestamp: h.timestamp,
-            duration_seconds: h.duration_seconds,
-            progress_seconds: h.progress_seconds,
-            percent: h.progress_percentage().unwrap_or(0.0),
-            formatted_progress: h.formatted_progress(),
-            completed: h.completed,
-        })
-        .collect();
-    items.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-    Ok(items)
+async fn get_history() -> Result<Vec<UiHistoryItem>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut hist = HistoryManager::new();
+        hist.reconcile_pending_playback_states();
+        let mut items: Vec<UiHistoryItem> = hist
+            .recent
+            .iter()
+            .map(|h| UiHistoryItem {
+                provider: h.provider.clone(),
+                subject_id: h.subject_id.clone(),
+                title: h.title.clone(),
+                cover_url: h.cover_url.clone(),
+                stype: h.stype,
+                release_year: h.release_year.clone(),
+                season: h.season,
+                episode: h.episode,
+                timestamp: h.timestamp,
+                duration_seconds: h.duration_seconds,
+                progress_seconds: h.progress_seconds,
+                percent: h.progress_percentage().unwrap_or(0.0),
+                formatted_progress: h.formatted_progress(),
+                completed: h.completed,
+            })
+            .collect();
+        items.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        items
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 /// Batch 3: remove one entry from watch history (also removes its watched
 /// state), or clear the whole history. Used by the History page, the
 /// Browse-feed history section and the embedded history lists.
 #[tauri::command]
-fn remove_history_item(
+async fn remove_history_item(
     provider: String,
     subject_id: String,
     season: usize,
     episode: usize,
 ) -> Result<(), String> {
-    let mut hist = HistoryManager::new();
-    hist.remove(&provider, &subject_id, season, episode);
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut hist = HistoryManager::new();
+        hist.remove(&provider, &subject_id, season, episode);
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn clear_history() -> Result<(), String> {
-    let mut hist = HistoryManager::new();
-    hist.clear();
-    Ok(())
+async fn clear_history() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut hist = HistoryManager::new();
+        hist.clear();
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn get_favorites() -> Result<Vec<FavoriteItem>, String> {
-    let favs = FavoritesManager::new();
-    Ok(favs.items)
+async fn get_favorites() -> Result<Vec<FavoriteItem>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let favs = FavoritesManager::new();
+        favs.items
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn toggle_favorite(provider: String, details: MediaDetails) -> Result<bool, String> {
-    let mut favs = FavoritesManager::new();
-    let item = FavoriteItem::from_details(&provider, &details);
-    let now_fav = favs.toggle(item);
-    favs.save();
-    Ok(now_fav)
+async fn toggle_favorite(provider: String, details: MediaDetails) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut favs = FavoritesManager::new();
+        let item = FavoriteItem::from_details(&provider, &details);
+        let now_fav = favs.toggle(item);
+        favs.save();
+        now_fav
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 fn load_tv_playlists() -> Vec<String> {
@@ -3213,119 +3247,122 @@ fn normalize_default_player(value: &str) -> String {
 }
 
 #[tauri::command]
-fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
-    #[cfg(not(target_os = "android"))]
-    let cfg = {
-        let current = config::load();
-        if !current.builtin_default_migrated {
-            config::update(|c| {
-                c.default_player = Some(builtin_player_name());
-                c.builtin_default_migrated = true;
-            })
-        } else {
-            current
-        }
-    };
-    #[cfg(target_os = "android")]
-    let cfg = config::load();
-
-    #[cfg(target_os = "android")]
-    let detected: Vec<String> = {
-        // Only the built-in player is offered now; the plugin is still
-        // queried, but its result is filtered down to "builtin".
-        let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
-        let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("detectPlayers", ());
-        let found: Vec<String> = res
-            .ok()
-            .and_then(|v: serde_json::Value| {
-                v.get("players")
-                    .and_then(|p: &serde_json::Value| p.as_array())
-                    .cloned()
-            })
-            .map(|arr: Vec<serde_json::Value>| {
-                arr.into_iter()
-                    .filter_map(|x: serde_json::Value| x.as_str().map(|s: &str| s.to_string()))
-                    .filter(|s| s == "builtin")
-                    .collect()
-            })
-            .unwrap_or_default();
-        if found.is_empty() {
-            vec!["builtin".to_string()]
-        } else {
-            found
-        }
-    };
-
-    #[cfg(not(target_os = "android"))]
-    let detected: Vec<String> = {
-        let _ = app;
-        let mut found = player::detect();
-        if found.is_empty() {
-            player::clear_cached_player_executables();
-            found = player::detect();
-        }
-        let mut players = vec!["builtin".to_string()];
-        for k in found {
-            match k {
-                PlayerKind::Mpv => players.push("mpv".to_string()),
-                PlayerKind::Vlc => players.push("vlc".to_string()),
-                _ => {}
+async fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(not(target_os = "android"))]
+        let cfg = {
+            let current = config::load();
+            if !current.builtin_default_migrated {
+                config::update(|c| {
+                    c.default_player = Some(builtin_player_name());
+                    c.builtin_default_migrated = true;
+                })
+            } else {
+                current
             }
+        };
+        #[cfg(target_os = "android")]
+        let cfg = config::load();
+
+        #[cfg(target_os = "android")]
+        let detected: Vec<String> = {
+            let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
+            let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("detectPlayers", ());
+            let found: Vec<String> = res
+                .ok()
+                .and_then(|v: serde_json::Value| {
+                    v.get("players")
+                        .and_then(|p: &serde_json::Value| p.as_array())
+                        .cloned()
+                })
+                .map(|arr: Vec<serde_json::Value>| {
+                    arr.into_iter()
+                        .filter_map(|x: serde_json::Value| x.as_str().map(|s: &str| s.to_string()))
+                        .filter(|s| s == "builtin")
+                        .collect()
+                })
+                .unwrap_or_default();
+            if found.is_empty() {
+                vec!["builtin".to_string()]
+            } else {
+                found
+            }
+        };
+
+        #[cfg(not(target_os = "android"))]
+        let detected: Vec<String> = {
+            let _ = app;
+            let mut found = player::detect();
+            if found.is_empty() {
+                player::clear_cached_player_executables();
+                found = player::detect();
+            }
+            let mut players = vec!["builtin".to_string()];
+            for k in found {
+                match k {
+                    PlayerKind::Mpv => players.push("mpv".to_string()),
+                    PlayerKind::Vlc => players.push("vlc".to_string()),
+                    _ => {}
+                }
+            }
+            players
+        };
+
+        let dl_dir = moviebox_tui::service::resolve_download_dir(
+            cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
+        );
+        let fallback_player = builtin_player_name();
+
+        UiSettings {
+            default_player: cfg
+                .default_player
+                .map(|p| normalize_default_player(&p))
+                .unwrap_or(fallback_player),
+            active_provider: cfg.active_provider.cache_key().to_string(),
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            detected_players: detected,
+            tv_playlists: load_tv_playlists(),
+            auto_update: cfg.auto_update,
+            last_update_check: cfg.last_update_check,
+            auto_switch: cfg.auto_switch,
         }
-        players
-    };
-
-    let dl_dir = moviebox_tui::service::resolve_download_dir(
-        cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
-    );
-    // Default to Playora's built-in player across all platforms; external
-    // players (mpv, vlc) remain selectable in Settings via detected_players.
-    let fallback_player = builtin_player_name();
-
-    Ok(UiSettings {
-        default_player: cfg
-            .default_player
-            .map(|p| normalize_default_player(&p))
-            .unwrap_or(fallback_player),
-        active_provider: cfg.active_provider.cache_key().to_string(),
-        download_dir: dl_dir.to_string_lossy().into_owned(),
-        detected_players: detected,
-        tv_playlists: load_tv_playlists(),
-        auto_update: cfg.auto_update,
-        last_update_check: cfg.last_update_check,
-        auto_switch: cfg.auto_switch,
     })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn save_settings(
+async fn save_settings(
     default_player: String,
     active_provider: String,
     download_dir: Option<String>,
     auto_switch: Option<bool>,
 ) -> Result<(), String> {
-    config::update(|cfg| {
-        cfg.default_player = Some(normalize_default_player(&default_player));
-        if let Some(kind) = ProviderKind::parse(&active_provider) {
-            cfg.active_provider = kind;
-        }
-        if let Some(dir) = download_dir {
-            let trimmed = dir.trim().to_string();
-            cfg.download_dir = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            };
-        }
-        if let Some(auto) = auto_switch {
-            cfg.auto_switch = auto;
-        }
-    });
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        config::update(|cfg| {
+            cfg.default_player = Some(normalize_default_player(&default_player));
+            if let Some(kind) = ProviderKind::parse(&active_provider) {
+                cfg.active_provider = kind;
+            }
+            if let Some(dir) = download_dir {
+                let trimmed = dir.trim().to_string();
+                cfg.download_dir = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+            }
+            if let Some(auto) = auto_switch {
+                cfg.auto_switch = auto;
+            }
+        });
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn save_watch_progress(
+async fn save_watch_progress(
     provider: String,
     subject_id: String,
     season: usize,
@@ -3337,56 +3374,59 @@ fn save_watch_progress(
     if subject_id.is_empty() || provider == "live" {
         return Ok(());
     }
-    let kind = parse_provider(Some(&provider));
-    let mut hist = HistoryManager::new();
-    if let Some(existing) = hist
-        .get_item(
-            kind.cache_key(),
-            &subject_id,
-            season,
-            episode,
-            title.as_deref(),
-        )
-        .cloned()
-    {
-        let dur_opt = if duration_seconds > 0 {
-            Some(duration_seconds)
+    tauri::async_runtime::spawn_blocking(move || {
+        let kind = parse_provider(Some(&provider));
+        let mut hist = HistoryManager::new();
+        if let Some(existing) = hist
+            .get_item(
+                kind.cache_key(),
+                &subject_id,
+                season,
+                episode,
+                title.as_deref(),
+            )
+            .cloned()
+        {
+            let dur_opt = if duration_seconds > 0 {
+                Some(duration_seconds)
+            } else {
+                existing.duration_seconds
+            };
+            let completed = dur_opt.is_some_and(|d| d > 0 && position_seconds as f64 >= d as f64 * 0.9);
+            hist.update_progress(existing, position_seconds, dur_opt, completed);
+            hist.save();
         } else {
-            existing.duration_seconds
-        };
-        let completed = dur_opt.is_some_and(|d| d > 0 && position_seconds as f64 >= d as f64 * 0.9);
-        hist.update_progress(existing, position_seconds, dur_opt, completed);
-        hist.save();
-    } else {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let dur_opt = if duration_seconds > 0 {
-            Some(duration_seconds)
-        } else {
-            None
-        };
-        let completed = dur_opt.is_some_and(|d| d > 0 && position_seconds as f64 >= d as f64 * 0.9);
-        let entry = WatchHistoryItem {
-            provider: kind.cache_key().to_string(),
-            subject_id: subject_id.clone(),
-            title: title.filter(|t| !t.trim().is_empty()).unwrap_or(subject_id),
-            cover_url: None,
-            stype: if season > 0 || episode > 0 { 2 } else { 1 },
-            release_year: String::new(),
-            season,
-            episode,
-            timestamp: now,
-            duration_seconds: dur_opt,
-            progress_seconds: position_seconds,
-            completed,
-            stream_filename: None,
-        };
-        hist.update_progress(entry, position_seconds, dur_opt, completed);
-        hist.save();
-    }
-    Ok(())
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let dur_opt = if duration_seconds > 0 {
+                Some(duration_seconds)
+            } else {
+                None
+            };
+            let completed = dur_opt.is_some_and(|d| d > 0 && position_seconds as f64 >= d as f64 * 0.9);
+            let entry = WatchHistoryItem {
+                provider: kind.cache_key().to_string(),
+                subject_id: subject_id.clone(),
+                title: title.filter(|t| !t.trim().is_empty()).unwrap_or(subject_id),
+                cover_url: None,
+                stype: if season > 0 || episode > 0 { 2 } else { 1 },
+                release_year: String::new(),
+                season,
+                episode,
+                timestamp: now,
+                duration_seconds: dur_opt,
+                progress_seconds: position_seconds,
+                completed,
+                stream_filename: None,
+            };
+            hist.update_progress(entry, position_seconds, dur_opt, completed);
+            hist.save();
+        }
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3432,48 +3472,52 @@ impl Default for PlayerPrefs {
 }
 
 #[tauri::command]
-fn get_player_prefs() -> Result<PlayerPrefs, String> {
-    let cfg = config::load();
-    Ok(PlayerPrefs {
-        player_quality: cfg.player_quality,
-        captions_enabled: cfg.captions_enabled,
-        caption_theme: cfg.caption_theme,
-        caption_size: cfg.caption_size,
-        // 1.0 was the old default and there is no brightness setting in
-        // the UI, so a saved 1.0 was never user-chosen — it forced every
-        // playback to full brightness. Treat it as system default.
-        player_brightness: if cfg.player_brightness >= 1.0 {
-            -1.0
-        } else {
-            cfg.player_brightness
-        },
-        player_volume: cfg.player_volume,
-        playback_speed: cfg.playback_speed,
-        auto_next: cfg.auto_next,
-        volume_boost_pct: cfg.volume_boost_pct.clamp(100, 200),
-        builtin_player_custom: cfg.builtin_player_custom,
+async fn get_player_prefs() -> Result<PlayerPrefs, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = config::load();
+        PlayerPrefs {
+            player_quality: cfg.player_quality,
+            captions_enabled: cfg.captions_enabled,
+            caption_theme: cfg.caption_theme,
+            caption_size: cfg.caption_size,
+            player_brightness: if cfg.player_brightness >= 1.0 {
+                -1.0
+            } else {
+                cfg.player_brightness
+            },
+            player_volume: cfg.player_volume,
+            playback_speed: cfg.playback_speed,
+            auto_next: cfg.auto_next,
+            volume_boost_pct: cfg.volume_boost_pct.clamp(100, 200),
+            builtin_player_custom: cfg.builtin_player_custom,
+        }
     })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn save_player_prefs(prefs: PlayerPrefs) -> Result<(), String> {
-    config::update(|cfg| {
-        cfg.player_quality = prefs.player_quality;
-        cfg.captions_enabled = prefs.captions_enabled;
-        cfg.caption_theme = prefs.caption_theme;
-        cfg.caption_size = prefs.caption_size.clamp(50, 200);
-        cfg.player_brightness = if prefs.player_brightness < 0.0 {
-            -1.0
-        } else {
-            prefs.player_brightness.clamp(0.02, 1.0)
-        };
-        cfg.player_volume = prefs.player_volume.clamp(0.0, 1.5);
-        cfg.playback_speed = prefs.playback_speed.clamp(0.25, 4.0);
-        cfg.auto_next = prefs.auto_next;
-        cfg.volume_boost_pct = prefs.volume_boost_pct.clamp(100, 200);
-        cfg.builtin_player_custom = prefs.builtin_player_custom;
-    });
-    Ok(())
+async fn save_player_prefs(prefs: PlayerPrefs) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        config::update(|cfg| {
+            cfg.player_quality = prefs.player_quality;
+            cfg.captions_enabled = prefs.captions_enabled;
+            cfg.caption_theme = prefs.caption_theme;
+            cfg.caption_size = prefs.caption_size.clamp(50, 200);
+            cfg.player_brightness = if prefs.player_brightness < 0.0 {
+                -1.0
+            } else {
+                prefs.player_brightness.clamp(0.02, 1.0)
+            };
+            cfg.player_volume = prefs.player_volume.clamp(0.0, 1.5);
+            cfg.playback_speed = prefs.playback_speed.clamp(0.25, 4.0);
+            cfg.auto_next = prefs.auto_next;
+            cfg.volume_boost_pct = prefs.volume_boost_pct.clamp(100, 200);
+            cfg.builtin_player_custom = prefs.builtin_player_custom;
+        });
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 /// Wi-Fi-only gate for in-app torrent streaming (the backend cannot see
@@ -3543,134 +3587,185 @@ pub struct PlayerState {
 }
 
 #[tauri::command]
-fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> PlayerState {
+async fn get_player_state(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PlayerState, String> {
     #[cfg(target_os = "android")]
     {
         let _ = state;
-        let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
-        let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("getPlayerState", ());
-        match res {
-            Ok(v) => PlayerState {
-                position_seconds: v
-                    .get("positionSeconds")
-                    .and_then(|x: &serde_json::Value| x.as_u64())
-                    .unwrap_or(0),
-                duration_seconds: v
-                    .get("durationSeconds")
-                    .and_then(|x: &serde_json::Value| x.as_u64())
-                    .unwrap_or(0),
-                next_requested: v
-                    .get("nextRequested")
-                    .and_then(|x: &serde_json::Value| x.as_bool())
-                    .unwrap_or(false),
-                prev_requested: v
-                    .get("prevRequested")
-                    .and_then(|x: &serde_json::Value| x.as_bool())
-                    .unwrap_or(false),
-                ended: v
-                    .get("ended")
-                    .and_then(|x: &serde_json::Value| x.as_bool())
-                    .unwrap_or(false),
-                closed: v
-                    .get("closed")
-                    .and_then(|x: &serde_json::Value| x.as_bool())
-                    .unwrap_or(false),
-                auto_next_pending: v
-                    .get("autoNextPending")
-                    .and_then(|x: &serde_json::Value| x.as_bool())
-                    .unwrap_or(false),
-            },
-            Err(_) => PlayerState {
-                position_seconds: 0,
-                duration_seconds: 0,
-                next_requested: false,
-                prev_requested: false,
-                ended: false,
-                closed: false,
-                auto_next_pending: false,
-            },
-        }
+        let app_clone = app.clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            let handle = app_clone.state::<AndroidPlayerHandle<tauri::Wry>>();
+            let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("getPlayerState", ());
+            match res {
+                Ok(v) => PlayerState {
+                    position_seconds: v
+                        .get("positionSeconds")
+                        .and_then(|x: &serde_json::Value| x.as_u64())
+                        .unwrap_or(0),
+                    duration_seconds: v
+                        .get("durationSeconds")
+                        .and_then(|x: &serde_json::Value| x.as_u64())
+                        .unwrap_or(0),
+                    next_requested: v
+                        .get("nextRequested")
+                        .and_then(|x: &serde_json::Value| x.as_bool())
+                        .unwrap_or(false),
+                    prev_requested: v
+                        .get("prevRequested")
+                        .and_then(|x: &serde_json::Value| x.as_bool())
+                        .unwrap_or(false),
+                    ended: v
+                        .get("ended")
+                        .and_then(|x: &serde_json::Value| x.as_bool())
+                        .unwrap_or(false),
+                    closed: v
+                        .get("closed")
+                        .and_then(|x: &serde_json::Value| x.as_bool())
+                        .unwrap_or(false),
+                    auto_next_pending: v
+                        .get("autoNextPending")
+                        .and_then(|x: &serde_json::Value| x.as_bool())
+                        .unwrap_or(false),
+                },
+                Err(_) => PlayerState {
+                    position_seconds: 0,
+                    duration_seconds: 0,
+                    next_requested: false,
+                    prev_requested: false,
+                    ended: false,
+                    closed: false,
+                    auto_next_pending: false,
+                },
+            }
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"));
     }
     #[cfg(not(target_os = "android"))]
     {
         let _ = app;
-        let Ok(mut guard) = state.desktop_player.lock() else {
-            return PlayerState {
-                position_seconds: 0,
-                duration_seconds: 0,
-                next_requested: false,
-                prev_requested: false,
-                ended: false,
-                closed: false,
-                auto_next_pending: false,
+        let snapshot_info = {
+            let Ok(mut guard) = state.desktop_player.lock() else {
+                return Ok(PlayerState {
+                    position_seconds: 0,
+                    duration_seconds: 0,
+                    next_requested: false,
+                    prev_requested: false,
+                    ended: false,
+                    closed: false,
+                    auto_next_pending: false,
+                });
             };
-        };
-        let Some(sess) = guard.as_mut() else {
-            return PlayerState {
-                position_seconds: 0,
-                duration_seconds: 0,
-                next_requested: false,
-                prev_requested: false,
-                ended: false,
-                closed: false,
-                auto_next_pending: false,
+            let Some(sess) = guard.as_mut() else {
+                return Ok(PlayerState {
+                    position_seconds: 0,
+                    duration_seconds: 0,
+                    next_requested: false,
+                    prev_requested: false,
+                    ended: false,
+                    closed: false,
+                    auto_next_pending: false,
+                });
             };
+            let next_req = sess.next_requested;
+            sess.next_requested = false;
+            (
+                sess.running,
+                sess.ipc_endpoint.clone(),
+                sess.bundled_mpv,
+                sess.state_file.clone(),
+                sess.last_position,
+                sess.last_duration,
+                next_req,
+                sess.ended,
+            )
         };
-        if sess.running {
-            if let Some(ref endpoint) = sess.ipc_endpoint {
-                if let Ok(snap) = mpv_ipc::snapshot(endpoint, sess.bundled_mpv) {
-                    if snap.position_seconds > 0.0 {
-                        sess.last_position = snap.position_seconds as u64;
-                    }
-                    if snap.duration_seconds > 0.0 {
-                        sess.last_duration = snap.duration_seconds as u64;
-                    }
-                }
-            }
-            if let Some(ref sf) = sess.state_file {
-                if let Ok(raw) = std::fs::read_to_string(sf) {
-                    if let Ok(st) =
-                        serde_json::from_str::<moviebox_tui::history::PendingPlaybackState>(&raw)
-                    {
-                        sess.last_position = st.progress_seconds;
-                        if let Some(d) = st.duration_seconds.filter(|&d| d > 0) {
-                            sess.last_duration = d;
+
+        let (running, ipc_endpoint, bundled_mpv, state_file, mut pos, mut dur, next_requested, ended) =
+            snapshot_info;
+
+        if running {
+            let (new_pos, new_dur) = tauri::async_runtime::spawn_blocking(move || {
+                let mut p = pos;
+                let mut d = dur;
+                if let Some(ref endpoint) = ipc_endpoint {
+                    if let Ok(snap) = mpv_ipc::snapshot(endpoint, bundled_mpv) {
+                        if snap.position_seconds > 0.0 {
+                            p = snap.position_seconds as u64;
+                        }
+                        if snap.duration_seconds > 0.0 {
+                            d = snap.duration_seconds as u64;
                         }
                     }
                 }
+                if let Some(ref sf) = state_file {
+                    if let Ok(raw) = std::fs::read_to_string(sf) {
+                        if let Ok(st) =
+                            serde_json::from_str::<moviebox_tui::history::PendingPlaybackState>(&raw)
+                        {
+                            p = st.progress_seconds;
+                            if let Some(sd) = st.duration_seconds.filter(|&sd| sd > 0) {
+                                d = sd;
+                            }
+                        }
+                    }
+                }
+                (p, d)
+            })
+            .await
+            .map_err(|e| format!("Task failed: {e}"))?;
+
+            pos = new_pos;
+            dur = new_dur;
+            if let Ok(mut guard) = state.desktop_player.lock() {
+                if let Some(sess) = guard.as_mut() {
+                    sess.last_position = pos;
+                    sess.last_duration = dur;
+                }
             }
         }
-        let next_req = sess.next_requested;
-        sess.next_requested = false;
-        PlayerState {
-            position_seconds: sess.last_position,
-            duration_seconds: sess.last_duration,
-            next_requested: next_req,
+
+        Ok(PlayerState {
+            position_seconds: pos,
+            duration_seconds: dur,
+            next_requested,
             prev_requested: false,
-            ended: sess.ended,
+            ended,
             closed: false,
             auto_next_pending: false,
-        }
+        })
     }
 }
 
 /// Desktop embedded-player track list (real mpv track-list via IPC).
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-fn get_desktop_tracks(state: State<'_, AppState>) -> mpv_ipc::DesktopPlayerTracks {
-    let Ok(guard) = state.desktop_player.lock() else {
-        return mpv_ipc::DesktopPlayerTracks::idle(false);
+async fn get_desktop_tracks(
+    state: State<'_, AppState>,
+) -> Result<mpv_ipc::DesktopPlayerTracks, String> {
+    let info = {
+        let Ok(guard) = state.desktop_player.lock() else {
+            return Ok(mpv_ipc::DesktopPlayerTracks::idle(false));
+        };
+        let Some(sess) = guard.as_ref() else {
+            return Ok(mpv_ipc::DesktopPlayerTracks::idle(false));
+        };
+        if !sess.running {
+            return Ok(mpv_ipc::DesktopPlayerTracks::idle(sess.bundled_mpv));
+        }
+        (sess.bundled_mpv, sess.ipc_endpoint.clone())
     };
-    let Some(sess) = guard.as_ref() else {
-        return mpv_ipc::DesktopPlayerTracks::idle(false);
-    };
-    if !sess.running {
-        return mpv_ipc::DesktopPlayerTracks::idle(sess.bundled_mpv);
-    }
-    match sess.ipc_endpoint.as_deref() {
-        Some(endpoint) => mpv_ipc::snapshot(endpoint, sess.bundled_mpv)
-            .unwrap_or_else(|_| mpv_ipc::DesktopPlayerTracks::idle(sess.bundled_mpv)),
-        None => mpv_ipc::DesktopPlayerTracks::idle(sess.bundled_mpv),
+    let (bundled_mpv, endpoint_opt) = info;
+    match endpoint_opt {
+        Some(endpoint) => tauri::async_runtime::spawn_blocking(move || {
+            mpv_ipc::snapshot(&endpoint, bundled_mpv)
+                .unwrap_or_else(|_| mpv_ipc::DesktopPlayerTracks::idle(bundled_mpv))
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}")),
+        None => Ok(mpv_ipc::DesktopPlayerTracks::idle(bundled_mpv)),
     }
 }
 
@@ -3678,13 +3773,13 @@ fn get_desktop_tracks(state: State<'_, AppState>) -> mpv_ipc::DesktopPlayerTrack
 /// mpv IPC module is not compiled into the APK at all.
 #[cfg(target_os = "android")]
 #[tauri::command]
-fn get_desktop_tracks(state: State<'_, AppState>) -> serde_json::Value {
+async fn get_desktop_tracks(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let _ = state;
-    serde_json::json!({
+    Ok(serde_json::json!({
         "running": false, "bundled": false, "audio": [], "subtitles": [],
         "position_seconds": 0.0, "duration_seconds": 0.0,
         "paused": false, "volume": 100.0
-    })
+    }))
 }
 
 /// Drive the desktop mpv over IPC from our UI.
@@ -3693,7 +3788,7 @@ fn get_desktop_tracks(state: State<'_, AppState>) -> serde_json::Value {
 /// "volume" (value = 0-150) | "volume-up" | "volume-down".
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-fn desktop_player_control(
+async fn desktop_player_control(
     state: State<'_, AppState>,
     action: String,
     value: Option<f64>,
@@ -3711,51 +3806,55 @@ fn desktop_player_control(
             .clone()
             .ok_or_else(|| "Player has no IPC channel (VLC)".to_string())?
     };
-    match action.as_str() {
-        "set-audio" => {
-            let id = value.ok_or("track id required")? as i64;
-            mpv_ipc::set_property(&endpoint, "aid", serde_json::json!(id))?;
-        }
-        "set-subtitle" => {
-            let id = value.ok_or("track id required")? as i64;
-            if id < 0 {
-                mpv_ipc::set_property(&endpoint, "sid", serde_json::json!("no"))?;
-            } else {
-                mpv_ipc::set_property(&endpoint, "sid", serde_json::json!(id))?;
-                mpv_ipc::set_property(&endpoint, "sub-visibility", serde_json::json!(true))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        match action.as_str() {
+            "set-audio" => {
+                let id = value.ok_or("track id required")? as i64;
+                mpv_ipc::set_property(&endpoint, "aid", serde_json::json!(id))?;
             }
+            "set-subtitle" => {
+                let id = value.ok_or("track id required")? as i64;
+                if id < 0 {
+                    mpv_ipc::set_property(&endpoint, "sid", serde_json::json!("no"))?;
+                } else {
+                    mpv_ipc::set_property(&endpoint, "sid", serde_json::json!(id))?;
+                    mpv_ipc::set_property(&endpoint, "sub-visibility", serde_json::json!(true))?;
+                }
+            }
+            "toggle-pause" => {
+                mpv_ipc::command(&endpoint, serde_json::json!(["cycle", "pause"]))?;
+            }
+            "seek" => {
+                let secs = value.ok_or("seek seconds required")?;
+                mpv_ipc::command(&endpoint, serde_json::json!(["seek", secs, "relative"]))?;
+            }
+            "volume" => {
+                let vol = value.ok_or("volume required")?.clamp(0.0, 150.0);
+                mpv_ipc::set_property(&endpoint, "volume", serde_json::json!(vol))?;
+            }
+            "volume-up" | "volume-down" => {
+                let delta = if action == "volume-up" { 5.0 } else { -5.0 };
+                let current = mpv_ipc::get_property(&endpoint, "volume")
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(100.0);
+                mpv_ipc::set_property(
+                    &endpoint,
+                    "volume",
+                    serde_json::json!((current + delta).clamp(0.0, 150.0)),
+                )?;
+            }
+            other => return Err(format!("Unknown desktop player action: {other}")),
         }
-        "toggle-pause" => {
-            mpv_ipc::command(&endpoint, serde_json::json!(["cycle", "pause"]))?;
-        }
-        "seek" => {
-            let secs = value.ok_or("seek seconds required")?;
-            mpv_ipc::command(&endpoint, serde_json::json!(["seek", secs, "relative"]))?;
-        }
-        "volume" => {
-            let vol = value.ok_or("volume required")?.clamp(0.0, 150.0);
-            mpv_ipc::set_property(&endpoint, "volume", serde_json::json!(vol))?;
-        }
-        "volume-up" | "volume-down" => {
-            let delta = if action == "volume-up" { 5.0 } else { -5.0 };
-            let current = mpv_ipc::get_property(&endpoint, "volume")
-                .ok()
-                .and_then(|v| v.as_f64())
-                .unwrap_or(100.0);
-            mpv_ipc::set_property(
-                &endpoint,
-                "volume",
-                serde_json::json!((current + delta).clamp(0.0, 150.0)),
-            )?;
-        }
-        other => return Err(format!("Unknown desktop player action: {other}")),
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[cfg(target_os = "android")]
 #[tauri::command]
-fn desktop_player_control(
+async fn desktop_player_control(
     state: State<'_, AppState>,
     action: String,
     value: Option<f64>,

@@ -128,23 +128,31 @@ pub struct UpdateSettings {
 }
 
 #[tauri::command]
-pub fn get_update_settings() -> UpdateSettings {
-    let cfg = config::load();
-    UpdateSettings {
-        auto_update: cfg.auto_update,
-        last_update_check: cfg.last_update_check,
-    }
+pub async fn get_update_settings() -> Result<UpdateSettings, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = config::load();
+        UpdateSettings {
+            auto_update: cfg.auto_update,
+            last_update_check: cfg.last_update_check,
+        }
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-pub fn save_update_settings(auto_update: bool) -> Result<UpdateSettings, String> {
-    let cfg = config::update(|cfg| {
-        cfg.auto_update = auto_update;
-    });
-    Ok(UpdateSettings {
-        auto_update: cfg.auto_update,
-        last_update_check: cfg.last_update_check,
+pub async fn save_update_settings(auto_update: bool) -> Result<UpdateSettings, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = config::update(|cfg| {
+            cfg.auto_update = auto_update;
+        });
+        UpdateSettings {
+            auto_update: cfg.auto_update,
+            last_update_check: cfg.last_update_check,
+        }
     })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 pub(crate) fn github_client() -> Result<reqwest::Client, String> {
