@@ -155,8 +155,8 @@ export type GlassOptics = {
 
 export type GlassLayerProps = {
   /**
-   * `clear`: transparent glass that bends the page behind it (default).
-   * `tinted`: glass painted in the host's own CSS background colour, with light and shadow.
+   * `clear`: transparent glass that bends the page behind it.
+   * `tinted`: glass painted in the host's own CSS background colour, with light and shadow (default).
    */
   material?: GlassMaterial
   /**
@@ -513,7 +513,7 @@ export function GlassStyles() {
 }
 
 export function GlassLayer({
-  material = 'clear',
+  material = 'tinted',
   droplet = 'none',
   tint = 0.6,
   blur = 0,

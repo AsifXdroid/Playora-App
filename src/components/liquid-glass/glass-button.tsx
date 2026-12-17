@@ -29,7 +29,7 @@ export type GlassButtonSize = 'sm' | 'md' | 'lg' | 'xl'
 
 export type GlassButtonProps = {
   children?: ReactNode
-  /** Glass look. Default `clear`. */
+  /** Glass look. Default `tinted` (solid colour, no page snapshot); `clear` bends the page behind it. */
   material?: GlassMaterial
   size?: GlassButtonSize
   /** An icon element (e.g. a Hugeicons icon). */
@@ -53,17 +53,18 @@ const sizes: Record<GlassButtonSize, string> = {
   xl: 'h-16 gap-2.5 px-8 text-lg [&_svg]:size-5',
 }
 
-// The look before the glass draws (first paint, and the permanent look without WebGL2).
+// The look before the glass draws (first paint, and the permanent look without WebGL2):
+// a semi-opaque solid tint, never a live backdrop blur (that is what hung phones).
 const fallback: Record<GlassMaterial, string> = {
   // Text follows the glass's own tone once it draws, so it reads on any backdrop.
   clear:
-    'border border-black/10 bg-white/60 text-neutral-900 shadow-sm backdrop-blur-md dark:border-white/15 dark:bg-white/10 dark:text-white data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900',
+    'border border-black/10 bg-white/75 text-neutral-900 shadow-sm dark:border-white/15 dark:bg-neutral-900/70 dark:text-white data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900',
   tinted: '',
 }
 
 export function GlassButton({
   children,
-  material = 'clear',
+  material = 'tinted',
   size = 'md',
   icon,
   iconPosition = 'end',
@@ -79,7 +80,12 @@ export function GlassButton({
   // (the stylesheet's order, not the class order, would otherwise decide which one wins).
   const own = asChild ? `${(Children.only(children) as ReactElement<{ className?: string }>).props.className ?? ''} ${className}` : className
   const corners = /(^|\s)!?rounded-/.test(own) ? '' : 'rounded-full'
-  const classes = `inline-flex shrink-0 cursor-pointer items-center justify-center ${corners} font-semibold whitespace-nowrap select-none outline-none focus-visible:ring-2 focus-visible:ring-[#3291FF] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 aria-disabled:opacity-40 [&_svg]:shrink-0 ${sizes[size]} ${fallback[material]}`
+  // Tinted glass is painted in the host's own background colour; with no
+  // `bg-*` class of your own it gets a solid dark body (the group's rule,
+  // dark instead of white for this app's surfaces) so the label stays
+  // readable before the glass draws and without WebGL2.
+  const solid = material === 'tinted' && !/(^|\s)!?bg-/.test(own) ? 'bg-neutral-900 text-white' : ''
+  const classes = `inline-flex shrink-0 cursor-pointer items-center justify-center ${corners} font-semibold whitespace-nowrap select-none outline-none focus-visible:ring-2 focus-visible:ring-[#3291FF] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 aria-disabled:opacity-40 [&_svg]:shrink-0 ${sizes[size]} ${fallback[material]} ${solid}`
   // The glass layer must be the host's first child.
   const content = (label: ReactNode) => (
     <>

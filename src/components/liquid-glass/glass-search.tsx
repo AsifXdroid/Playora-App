@@ -91,7 +91,7 @@ export type GlassSearchProps = {
   empty?: ReactNode
   /** The most results listed at once. Default 50. */
   limit?: number
-  /** Glass look. Default `clear`: frosts and bends what is behind. `tinted` takes the field's own `bg-*` class. */
+  /** Glass look. Default `tinted`: solid colour, no page snapshot. `clear` frosts and bends what is behind. */
   material?: GlassMaterial
   /** Clear glass: how much tint covers the backdrop (0–1, default 0.74). */
   tint?: number
@@ -197,11 +197,13 @@ const OPTICS: GlassOptics = {
 }
 
 // The look before the glass draws (first paint, and the permanent look without WebGL2).
+// The look before the glass draws (first paint, and the permanent look without WebGL2):
+// a semi-opaque solid tint, never a live backdrop blur (that is what hung phones).
 const fallback: Record<GlassMaterial, string> = {
   // Text follows the glass's own tone once it draws, so it reads on any backdrop.
   clear:
-    'border border-black/10 bg-white/70 text-neutral-900 shadow-sm backdrop-blur-md dark:border-white/15 dark:bg-neutral-900/70 dark:text-white data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900',
-  tinted: '',
+    'border border-black/10 bg-white/80 text-neutral-900 shadow-sm dark:border-white/15 dark:bg-neutral-900/70 dark:text-white data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900',
+  tinted: 'border border-black/10 bg-white/85 text-neutral-900 shadow-sm dark:border-white/15 dark:bg-neutral-900/85 dark:text-white',
 }
 
 const svg = { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true } as const
@@ -245,7 +247,7 @@ export function GlassSearch({
   arrive = false,
   empty = 'No results',
   limit = 50,
-  material = 'clear',
+  material = 'tinted',
   tint = 0.74,
   blur = 3.5,
   optics,
@@ -674,7 +676,7 @@ export function GlassSearch({
             // Without the glass nothing tells the button where it is: it is simply shown or not.
             className={`absolute top-0 grid size-12 cursor-pointer place-items-center rounded-full outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3291FF] [&_svg]:size-5 ${apart ? '' : 'pointer-events-none [[data-glass-host]:not([data-glass-ready])_&]:opacity-0'}`}
           >
-            <span aria-hidden data-glass-fallback="" className="absolute inset-0 -z-10 rounded-full border border-black/10 bg-white/70 backdrop-blur-md dark:border-white/15 dark:bg-neutral-900/70" />
+            <span aria-hidden data-glass-fallback="" className="absolute inset-0 -z-10 rounded-full border border-black/10 bg-white/80 dark:border-white/15 dark:bg-neutral-900/80" />
             <span aria-hidden className="grid place-items-center" style={{ opacity: `clamp(0, ${focus}, 1)`, scale: `calc(${SEARCH.iconScale} + ${1 - SEARCH.iconScale} * clamp(0, ${focus}, 1))`, filter: `blur(calc((1 - clamp(0, ${focus}, 1)) * ${SEARCH.iconBlur}px))` }}>
               {l.icon}
             </span>

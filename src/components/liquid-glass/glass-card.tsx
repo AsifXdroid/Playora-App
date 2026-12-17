@@ -19,7 +19,7 @@ import { GlassLayer, type GlassMaterial, type GlassOptics } from './glass-layer'
 
 export type GlassCardProps = {
   children?: ReactNode
-  /** Glass look. Default `clear`: frosts and bends what is behind. `tinted` takes the card's own background colour. */
+  /** Glass look. Default `tinted`: takes the card's own background colour, no page snapshot. `clear` frosts and bends what is behind. */
   material?: GlassMaterial
   /** Clear glass: how much tint covers the backdrop (0–1). Default: 0.85 of white on a light page, 0.62 of a dark grey on a dark one; yours applies to both. */
   tint?: number
@@ -70,18 +70,27 @@ const DARK = { tintColor: '#282828', tint: 0.62, borderColor: '#ffffff', borderA
 const BLUR = 3
 
 // The look before the glass draws (first paint, and the permanent look without WebGL2):
-// the same tint, frost and line in CSS, through --glass-card-tint (-dark) and --glass-card-blur.
+// the same tint and line in CSS, through --glass-card-tint (-dark) — a semi-opaque solid,
+// never a live backdrop blur (that is what hung phones).
 const fallback: Record<GlassMaterial, string> = {
   // Text follows the glass's own tone once it draws, so it reads on any backdrop.
   clear:
-    'border border-transparent bg-white/(--glass-card-tint) text-neutral-900 backdrop-blur-(--glass-card-blur) backdrop-saturate-150 dark:border-white/45 dark:bg-[#282828]/(--glass-card-tint-dark) dark:text-white data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900',
+    'border border-transparent bg-white/(--glass-card-tint) text-neutral-900 dark:border-white/45 dark:bg-[#282828]/(--glass-card-tint-dark) dark:text-white data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900',
   tinted: '',
 }
 
-export function GlassCard({ children, material = 'clear', tint, blur = BLUR, live = false, optics, className = '', style, ...rest }: GlassCardProps) {
+export function GlassCard({ children, material = 'tinted', tint, blur = BLUR, live = false, optics, className = '', style, ...rest }: GlassCardProps) {
   // Rounded unless you bring your own corners: any `rounded-*` class replaces the default
   // (the stylesheet's order, not the class order, would otherwise decide which one wins).
   const corners = /(^|\s)!?rounded-/.test(className) ? '' : 'rounded-[28px]'
+  // Tinted glass is painted in the host's own background colour; with no
+  // `bg-*` class of your own it gets the card's solid tint body (the clear
+  // fallback's colours, minus the blur) so content stays readable before
+  // the glass draws and without WebGL2.
+  const solid =
+    material === 'tinted' && !/(^|\s)!?bg-/.test(className)
+      ? 'bg-white/85 text-neutral-900 dark:bg-[#282828]/80 dark:text-white'
+      : ''
   const look = {
     '--glass-card-tint': `${Math.min(1, Math.max(0, tint ?? TINT)) * 100}%`,
     '--glass-card-tint-dark': `${Math.min(1, Math.max(0, tint ?? DARK.tint)) * 100}%`,
@@ -106,7 +115,7 @@ export function GlassCard({ children, material = 'clear', tint, blur = BLUR, liv
     [optics, tint],
   )
   return (
-    <div data-glass-host="" className={`${corners} ${fallback[material]} ${className}`} style={{ ...look, ...style }} {...rest}>
+    <div data-glass-host="" className={`${corners} ${fallback[material]} ${solid} ${className}`} style={{ ...look, ...style }} {...rest}>
       {/* The glass layer must be the host's first child. */}
       <GlassLayer material={material} tint={tint ?? TINT} blur={blur} live={live} swell={false} optics={glass} />
       {/* The drop shadow, under the glass: an outer box-shadow never paints inside its own box. */}
