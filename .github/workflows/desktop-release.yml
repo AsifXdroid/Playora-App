@@ -220,13 +220,20 @@ jobs:
           # must be refreshed from
           # https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z.sha256
           FFMPEG_URL: https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z
+          # Mirror of the exact same pinned file (same SHA256) on this
+          # repo's build-deps pre-release. gyan.dev 503s GitHub runner
+          # IPs for hours under load (desktop #10/#11/#12); the mirror
+          # is the fallback so builds never depend on that one host.
+          FFMPEG_FALLBACK_URL: https://github.com/AsifXdroid/Playora-App/releases/download/build-deps/ffmpeg-9.1-essentials_build.7z
           FFMPEG_SHA256: 835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c
         run: |
-          function Get-Pinned($Uri, $OutFile, $Sha256) {
-            # Download hosts can 503 under load — desktop #10/#11 died
-            # on gyan.dev 503s fetching FFmpeg. Use the cached copy
-            # when it verifies, retry transient failures with backoff
-            # otherwise, and always verify SHA256 before use.
+          function Get-Pinned($Uri, $OutFile, $Sha256, $FallbackUri) {
+            # Download hosts can 503 under load — desktop #10/#11/#12
+            # died on gyan.dev 503s fetching FFmpeg. Use the cached
+            # copy when it verifies; otherwise try the primary URL,
+            # then the mirror fallback, each with backoff retries.
+            # SHA256 is always verified before use, whichever source
+            # served the file.
             if (Test-Path $OutFile) {
               $existing = (Get-FileHash $OutFile -Algorithm SHA256).Hash.ToLower()
               if ($existing -eq $Sha256) {
@@ -236,17 +243,24 @@ jobs:
               Write-Host "$OutFile cached copy failed sha256, re-downloading"
               Remove-Item $OutFile -Force
             }
-            for ($attempt = 1; $attempt -le 6; $attempt++) {
-              try {
-                Invoke-WebRequest -Uri $Uri -OutFile $OutFile
-                break
-              } catch {
-                if ($attempt -eq 6) { throw }
-                $wait = @(20, 40, 60, 90, 120)[$attempt - 1]
-                Write-Host "Download failed (attempt $attempt/6): $($_.Exception.Message). Retrying in ${wait}s..."
-                Start-Sleep -Seconds $wait
+            $urls = @($Uri)
+            if ($FallbackUri) { $urls += $FallbackUri }
+            $downloaded = $false
+            foreach ($url in $urls) {
+              for ($attempt = 1; $attempt -le 3; $attempt++) {
+                try {
+                  Invoke-WebRequest -Uri $url -OutFile $OutFile
+                  $downloaded = $true
+                  break
+                } catch {
+                  Write-Host "Download failed from $url (attempt $attempt/3): $($_.Exception.Message)"
+                  if ($attempt -lt 3) { Start-Sleep -Seconds (15 * $attempt) }
+                }
               }
+              if ($downloaded) { break }
+              Write-Host "Giving up on $url, trying next source if any"
             }
+            if (-not $downloaded) { throw "Could not download $OutFile from any source" }
             $hash = (Get-FileHash $OutFile -Algorithm SHA256).Hash.ToLower()
             if ($hash -ne $Sha256) { throw "sha256 mismatch for ${OutFile}: $hash" }
           }
@@ -263,7 +277,7 @@ jobs:
           # essentials build next to mpv.exe. The essentials build is
           # self-contained (no extra DLLs), but copy any bin DLLs if
           # a future build ships them.
-          Get-Pinned $env:FFMPEG_URL ffmpeg.7z $env:FFMPEG_SHA256
+          Get-Pinned $env:FFMPEG_URL ffmpeg.7z $env:FFMPEG_SHA256 $env:FFMPEG_FALLBACK_URL
           7z x ffmpeg.7z -offmpeg-extract | Out-Null
           Copy-Item ffmpeg-extract/*/bin/ffmpeg.exe "$dest/ffmpeg.exe"
           Copy-Item ffmpeg-extract/*/bin/ffprobe.exe "$dest/ffprobe.exe"
