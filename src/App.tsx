@@ -2012,23 +2012,23 @@ export default function App() {
   const [downloadLang, setDownloadLang] = useState<string | null>(null)
   const [downloadShowAll, setDownloadShowAll] = useState(false)
   const [downloadShowBlocked, setDownloadShowBlocked] = useState(false)
-  // Batch episode download (user, 2026-12-17): select episodes on a
-  // series, pick quality/language once in the same options sheet,
-  // then every selected episode queues through startDownload — the
-  // same path single downloads use. Selection keys are
-  // "season:episode"; selectSeason is the season being browsed in
-  // select mode (browsing must not reload the playing episode's
-  // streams). downloadBatchEps is the snapshot the open sheet will
-  // download (null = single download); batchProgress is the visible
-  // checking/queueing state inside the sheet.
-  const [episodeSelectMode, setEpisodeSelectMode] = useState(false)
+  // Batch episode download (user, 2026-12-17): tick episodes and
+  // download them together instead of one by one. Placement moved
+  // inside the download options sheet the same evening (his words:
+  // open Download and get providers/quality/language AND the
+  // episodes in that one menu, not outside it). Selection keys are
+  // "season:episode"; selectSeason is the season being browsed
+  // inside the sheet (browsing must not reload the playing
+  // episode's streams). downloadRetrySelection holds episodes a
+  // batch skipped, pre-ticked next time the sheet opens on this
+  // title; batchProgress is the visible checking/queueing state.
   const [downloadEpisodeSelection, setDownloadEpisodeSelection] = useState<Set<string>>(
     new Set(),
   )
+  const [downloadRetrySelection, setDownloadRetrySelection] = useState<Set<string>>(
+    new Set(),
+  )
   const [selectSeason, setSelectSeason] = useState<number | null>(null)
-  const [downloadBatchEps, setDownloadBatchEps] = useState<
-    { season: number; episode: number }[] | null
-  >(null)
   const [batchProgress, setBatchProgress] = useState<{
     done: number
     total: number
@@ -3150,10 +3150,9 @@ export default function App() {
     setDrawerAltLoading(false)
     setPinnedProvider(null)
     // Batch-download selection belongs to the title being closed.
-    setEpisodeSelectMode(false)
     setDownloadEpisodeSelection(new Set())
+    setDownloadRetrySelection(new Set())
     setSelectSeason(null)
-    setDownloadBatchEps(null)
     setEpisodesOpen(false)
   }
 
@@ -3379,10 +3378,9 @@ export default function App() {
     setDetailParked(false)
     setDescExpanded(false)
     // A fresh title starts with no batch-download selection.
-    setEpisodeSelectMode(false)
     setDownloadEpisodeSelection(new Set())
+    setDownloadRetrySelection(new Set())
     setSelectSeason(null)
-    setDownloadBatchEps(null)
     setDetails(null)
     setReleases([])
     setSubtitles([])
@@ -5375,12 +5373,12 @@ export default function App() {
 
   const activeSeasons = details?.seasons ?? []
   const currentSeasonObj = activeSeasons.find((s) => s.number === selectedSeason) ?? activeSeasons[0]
-  // Season shown in the episodes sheet: in batch-select mode the
-  // user browses seasons without changing the playing episode.
-  const sheetSeasonObj = episodeSelectMode
-    ? (activeSeasons.find((s) => s.number === (selectSeason ?? selectedSeason)) ??
-      currentSeasonObj)
-    : currentSeasonObj
+  // Season browsed inside the download sheet's episode picker:
+  // ticking episodes from another season must not change the
+  // playing episode or reload its streams.
+  const downloadSeasonObj =
+    activeSeasons.find((s) => s.number === (selectSeason ?? selectedSeason)) ??
+    currentSeasonObj
 
   // Detail-page picker rows (provider / quality / audio / captions).
   // Provider options: the serving provider plus every alternative found
@@ -5495,18 +5493,47 @@ export default function App() {
     ),
   ]
 
-  const openDownloadSheet = (batchEps?: { season: number; episode: number }[]) => {
+  // Episodes ticked inside the download sheet (series only). The
+  // default tick is the current episode alone, so a plain single
+  // download behaves exactly as before; ticking more episodes (or
+  // one different episode) switches the slide to the batch queue.
+  const downloadTotalEps = activeSeasons.reduce((n, s) => n + s.episodes.length, 0)
+  const showEpisodePicker = downloadTotalEps > 1
+  const downloadEps = [...downloadEpisodeSelection]
+    .map((k) => {
+      const [season, episode] = k.split(':').map(Number)
+      return { season, episode }
+    })
+    .sort((a, b) => a.season - b.season || a.episode - b.episode)
+  const downloadEpCount = downloadEps.length
+  const downloadSingleCurrent =
+    downloadEpCount === 1 &&
+    downloadEps[0].season === selectedSeason &&
+    downloadEps[0].episode === selectedEpisode
+  const downloadIsBatch =
+    (details?.seasons.length ?? 0) > 0 && downloadEpCount > 0 && !downloadSingleCurrent
+  // Header count freezes while a batch queues (selection itself is
+  // only re-initialised on the next open).
+  const sheetEpCount = batchProgress?.total ?? downloadEpCount
+
+  const openDownloadSheet = () => {
     if (!details) {
       showToast('Select a stream source first')
       return
     }
-    // Guard: two callers pass this straight to onClick, which would
-    // hand us a mouse event — only a real episode list means batch.
-    const batch = Array.isArray(batchEps) && batchEps.length > 0 ? batchEps : null
-    setDownloadBatchEps(batch)
+    // Pre-tick episodes inside the sheet: leftovers a batch skipped
+    // (retry), else just the current episode.
+    if (details.seasons.length > 0) {
+      setDownloadEpisodeSelection(
+        downloadRetrySelection.size > 0
+          ? new Set(downloadRetrySelection)
+          : new Set([`${selectedSeason}:${selectedEpisode}`]),
+      )
+      setSelectSeason(selectedSeason)
+    }
     // Best downloadable source preselected; blocked ones never are.
-    // In batch mode this pick is the preference (provider / quality
-    // / language) applied to every selected episode.
+    // With several episodes ticked this pick is the preference
+    // (provider / quality / language) applied to each of them.
     const best = downloadableOptions[0] ?? null
     setDownloadPick(best ? { key: best.key, cand: best.cand, rel: best.rel } : null)
     setDownloadLang(null)
@@ -5659,12 +5686,16 @@ export default function App() {
     const remaining = eps.length - checked
     setBatchProgress(null)
     setDownloadSheetOpen(false)
-    setDownloadBatchEps(null)
-    // Started / already-downloaded episodes leave the selection;
-    // skipped and unreached ones stay ticked so they can be retried.
-    if (detailSeqRef.current === seqAtStart && doneKeys.size > 0) {
-      setDownloadEpisodeSelection(
-        (prev) => new Set([...prev].filter((k) => !doneKeys.has(k))),
+    // Skipped and unreached episodes stay ticked for a retry: they
+    // are pre-ticked next time the download sheet opens on this
+    // title. Started / already-downloaded ones drop out.
+    if (detailSeqRef.current === seqAtStart) {
+      setDownloadRetrySelection(
+        new Set(
+          eps
+            .map((e) => `${e.season}:${e.episode}`)
+            .filter((k) => !doneKeys.has(k)),
+        ),
       )
     }
     void getDownloads().then(setDownloads).catch(() => {})
@@ -5708,16 +5739,21 @@ export default function App() {
   }
 
   const confirmDownloadPick = () => {
-    if (downloadBatchEps) {
+    if (downloadIsBatch) {
       // Batch: the sheet stays open with visible progress while
       // episodes are checked and queued one by one. A null pick is
       // allowed here — the current episode may have no downloadable
       // source while others do; each is checked on its own.
       if (downloadPick && downloadBlockReason(downloadPick.rel, isAndroid) !== null) return
-      void runBatchDownload(downloadBatchEps, downloadPick)
+      void runBatchDownload(downloadEps, downloadPick)
       return
     }
+    // Every episode unticked: nothing to download (the slide is
+    // hidden in that state; this is belt-and-braces).
+    if (showEpisodePicker && downloadEpCount === 0) return
     if (!downloadPick) return
+    // A started single download consumes any leftover retry ticks.
+    setDownloadRetrySelection(new Set())
     const { cand, rel } = downloadPick
     if (downloadBlockReason(rel, isAndroid) !== null) return
     // Post-1.1.0 fix: the slide's tick needs ~0.47s to draw, but
@@ -6039,10 +6075,7 @@ export default function App() {
                     {activeSeasons.length > 0 && (
                       <div className="mt-5 flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                         <button
-                          onClick={() => {
-                            setEpisodeSelectMode(false)
-                            setEpisodesOpen(true)
-                          }}
+                          onClick={() => setEpisodesOpen(true)}
                           className="w-fit max-w-full min-w-0 bg-neutral-900 text-white rounded-[14px] border border-white/12 px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-white/8 transition-colors"
                         >
                           <span className="flex items-center gap-2 min-w-0">
@@ -6057,31 +6090,6 @@ export default function App() {
                           </span>
                           <ChevronDown className="w-4 h-4 shrink-0 text-[#8A8F98]" />
                         </button>
-                        {/* Batch download entry (2026-12-17): tick
-                            episodes and download them together
-                            instead of one by one. Only worth showing
-                            when there is more than one episode. */}
-                        {activeSeasons.reduce((n, s) => n + s.episodes.length, 0) > 1 && (
-                          <button
-                            onClick={() => {
-                              setSelectSeason(selectedSeason)
-                              setEpisodeSelectMode(true)
-                              setEpisodesOpen(true)
-                            }}
-                            className={`w-fit max-w-full min-w-0 rounded-[14px] border px-4 py-2.5 flex items-center gap-2 transition-colors ${
-                              downloadEpisodeSelection.size > 0
-                                ? 'bg-white text-[#08090A] border-white font-medium'
-                                : 'bg-neutral-900 text-white border-white/12 hover:bg-white/8'
-                            }`}
-                          >
-                            <Download className="w-3.5 h-3.5 shrink-0" />
-                            <span className="text-xs truncate">
-                              {downloadEpisodeSelection.size > 0
-                                ? `${downloadEpisodeSelection.size} episode${downloadEpisodeSelection.size === 1 ? '' : 's'} selected to download`
-                                : 'Select episodes to download'}
-                            </span>
-                          </button>
-                        )}
                       </div>
                     )}
 
@@ -8542,9 +8550,7 @@ export default function App() {
               <GlassCard className="h-full p-5 flex flex-col rounded-[30px]">
                 <div className="flex flex-col h-full min-h-0">
                   <div className="flex items-center justify-between pb-3 border-b border-white/8">
-                    <span className="text-xs font-medium text-white">
-                      {episodeSelectMode ? 'Select episodes to download' : 'Episodes'}
-                    </span>
+                    <span className="text-xs font-medium text-white">Episodes</span>
                     <button
                       onClick={() => setEpisodesOpen(false)}
                       aria-label="Close episodes"
@@ -8553,11 +8559,6 @@ export default function App() {
                       <X className="w-4 h-4" />
                     </button>
                   </div>
-                  {episodeSelectMode && (
-                    <p className="pt-3 text-[11px] text-[#8A8F98] leading-relaxed">
-                      Tap episodes to tick them, then download them all together.
-                    </p>
-                  )}
 
                   <div className="flex-1 min-h-0 overflow-y-auto py-4 space-y-5">
                     <div>
@@ -8565,84 +8566,49 @@ export default function App() {
                         Season
                       </p>
                       <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">
-                        {activeSeasons.map((s) => {
-                          const shownSeason = sheetSeasonObj?.number ?? selectedSeason
-                          const tickedInSeason = s.episodes.filter((ep) =>
-                            downloadEpisodeSelection.has(`${s.number}:${ep.number}`),
-                          ).length
-                          return (
-                            <button
-                              key={s.number}
-                              onClick={() => {
-                                if (episodeSelectMode) {
-                                  // Browsing seasons to tick episodes
-                                  // must not change the playing episode.
-                                  setSelectSeason(s.number)
-                                } else {
-                                  handleEpisodeSelect(s.number, s.episodes[0]?.number ?? 1)
-                                }
-                              }}
-                              className={`px-3 py-1 rounded-full text-xs font-mono transition-colors ${
-                                shownSeason === s.number
-                                  ? 'bg-white text-[#08090A] font-medium'
-                                  : 'bg-white/6 text-[#8A8F98] hover:text-white'
-                              }`}
-                            >
-                              S{String(s.number).padStart(2, '0')}
-                              {episodeSelectMode && tickedInSeason > 0
-                                ? ` · ${tickedInSeason}✓`
-                                : ''}
-                            </button>
-                          )
-                        })}
+                        {activeSeasons.map((s) => (
+                          <button
+                            key={s.number}
+                            onClick={() =>
+                              handleEpisodeSelect(s.number, s.episodes[0]?.number ?? 1)
+                            }
+                            className={`px-3 py-1 rounded-full text-xs font-mono transition-colors ${
+                              selectedSeason === s.number
+                                ? 'bg-white text-[#08090A] font-medium'
+                                : 'bg-white/6 text-[#8A8F98] hover:text-white'
+                            }`}
+                          >
+                            S{String(s.number).padStart(2, '0')}
+                          </button>
+                        ))}
                       </div>
                     </div>
 
-                    {sheetSeasonObj && (
+                    {currentSeasonObj && (
                       <div>
                         <p className="font-mono text-[10px] uppercase tracking-wider text-[#8A8F98] mb-2">
-                          S{String(sheetSeasonObj.number).padStart(2, '0')} ·{' '}
-                          {sheetSeasonObj.episodes.length} episodes
-                          {episodeSelectMode
-                            ? ` · ${sheetSeasonObj.episodes.filter((ep) => downloadEpisodeSelection.has(`${sheetSeasonObj.number}:${ep.number}`)).length} selected`
-                            : ''}
+                          S{String(currentSeasonObj.number).padStart(2, '0')} ·{' '}
+                          {currentSeasonObj.episodes.length} episodes
                         </p>
                         <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">
-                          {sheetSeasonObj.episodes.map((ep) => {
-                            const key = `${sheetSeasonObj.number}:${ep.number}`
-                            const ticked = downloadEpisodeSelection.has(key)
+                          {currentSeasonObj.episodes.map((ep) => {
                             const isCurrent =
-                              selectedSeason === sheetSeasonObj.number &&
+                              selectedSeason === currentSeasonObj.number &&
                               selectedEpisode === ep.number
                             return (
                               <button
                                 key={ep.number}
                                 onClick={() => {
-                                  if (episodeSelectMode) {
-                                    setDownloadEpisodeSelection((prev) => {
-                                      const next = new Set(prev)
-                                      if (next.has(key)) next.delete(key)
-                                      else next.add(key)
-                                      return next
-                                    })
-                                  } else {
-                                    handleEpisodeSelect(sheetSeasonObj.number, ep.number)
-                                    setEpisodesOpen(false)
-                                  }
+                                  handleEpisodeSelect(currentSeasonObj.number, ep.number)
+                                  setEpisodesOpen(false)
                                 }}
-                                aria-pressed={episodeSelectMode ? ticked : undefined}
                                 title={ep.title ?? `Episode ${ep.number}`}
                                 className={`px-2.5 py-1 rounded-[10px] text-[11px] font-mono transition-colors inline-flex items-center gap-1 ${
-                                  episodeSelectMode && ticked
-                                    ? 'bg-white text-[#08090A] font-semibold border border-white'
-                                    : isCurrent
-                                      ? 'bg-white/20 text-white border border-white/[0.28]'
-                                      : 'bg-white/4 text-[#8A8F98] hover:text-white border border-transparent'
+                                  isCurrent
+                                    ? 'bg-white/20 text-white border border-white/[0.28]'
+                                    : 'bg-white/4 text-[#8A8F98] hover:text-white border border-transparent'
                                 }`}
                               >
-                                {episodeSelectMode && ticked && (
-                                  <Check className="w-3 h-3 shrink-0" />
-                                )}
                                 E{String(ep.number).padStart(2, '0')}
                               </button>
                             )
@@ -8651,88 +8617,6 @@ export default function App() {
                       </div>
                     )}
                   </div>
-
-                  {episodeSelectMode ? (
-                    <div className="pt-3 border-t border-white/8 space-y-2.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          onClick={() => {
-                            if (!sheetSeasonObj) return
-                            setDownloadEpisodeSelection((prev) => {
-                              const next = new Set(prev)
-                              for (const ep of sheetSeasonObj.episodes) {
-                                next.add(`${sheetSeasonObj.number}:${ep.number}`)
-                              }
-                              return next
-                            })
-                          }}
-                          className="h-8 px-3 rounded-full bg-white/6 border border-white/10 text-[11px] text-zinc-200 hover:bg-white/10 transition-colors"
-                        >
-                          Select season
-                        </button>
-                        {activeSeasons.length > 1 && (
-                          <button
-                            onClick={() =>
-                              setDownloadEpisodeSelection(
-                                new Set(
-                                  activeSeasons.flatMap((s) =>
-                                    s.episodes.map((ep) => `${s.number}:${ep.number}`),
-                                  ),
-                                ),
-                              )
-                            }
-                            className="h-8 px-3 rounded-full bg-white/6 border border-white/10 text-[11px] text-zinc-200 hover:bg-white/10 transition-colors"
-                          >
-                            Select all seasons
-                          </button>
-                        )}
-                        <button
-                          onClick={() => setDownloadEpisodeSelection(new Set())}
-                          disabled={downloadEpisodeSelection.size === 0}
-                          className="h-8 px-3 rounded-full bg-white/6 border border-white/10 text-[11px] text-zinc-200 hover:bg-white/10 transition-colors disabled:opacity-40"
-                        >
-                          Clear
-                        </button>
-                        <span className="ml-auto text-[11px] text-[#8A8F98]">
-                          {downloadEpisodeSelection.size} selected
-                        </span>
-                      </div>
-                      <button
-                        onClick={() => {
-                          const eps = [...downloadEpisodeSelection]
-                            .map((k) => {
-                              const [season, episode] = k.split(':').map(Number)
-                              return { season, episode }
-                            })
-                            .sort((a, b) => a.season - b.season || a.episode - b.episode)
-                          setEpisodesOpen(false)
-                          openDownloadSheet(eps)
-                        }}
-                        disabled={downloadEpisodeSelection.size === 0}
-                        className="w-full h-11 rounded-full bg-white text-[#08090A] text-sm font-semibold flex items-center justify-center gap-2 transition-opacity disabled:opacity-40"
-                      >
-                        <Download className="w-4 h-4" />
-                        {downloadEpisodeSelection.size > 0
-                          ? `Download ${downloadEpisodeSelection.size} episode${downloadEpisodeSelection.size === 1 ? '' : 's'}`
-                          : 'Select episodes first'}
-                      </button>
-                    </div>
-                  ) : (
-                    activeSeasons.reduce((n, s) => n + s.episodes.length, 0) > 1 && (
-                      <div className="pt-3 border-t border-white/8">
-                        <button
-                          onClick={() => {
-                            setSelectSeason(selectedSeason)
-                            setEpisodeSelectMode(true)
-                          }}
-                          className="w-full h-10 rounded-full bg-white/6 border border-white/10 text-xs text-white flex items-center justify-center gap-2 hover:bg-white/10 transition-colors"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          Select episodes to download
-                        </button>
-                      </div>
-                    )
-                  )}
                 </div>
               </GlassCard>
             </motion.div>
@@ -9089,8 +8973,10 @@ export default function App() {
 
       {/* Download options: nothing starts until the user picks
           provider / quality / language / size / captions here and
-          taps the big Download button. Blocked sources are folded
-          and disabled with their reason — never selectable. */}
+          slides to download. On a series the episodes to download
+          are ticked in this same sheet (default: current episode
+          only). Blocked sources are folded and disabled with their
+          reason — never selectable. */}
       <AnimatePresence>
         {downloadSheetOpen && details && (
           <motion.div
@@ -9117,17 +9003,17 @@ export default function App() {
               <div className="px-5 pt-5 pb-3 flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <p className="text-base font-semibold text-white">
-                    {downloadBatchEps
-                      ? `Download ${downloadBatchEps.length} episode${downloadBatchEps.length === 1 ? '' : 's'}`
-                      : 'Download'}
+                    {sheetEpCount > 1 ? `Download ${sheetEpCount} episodes` : 'Download'}
                   </p>
                   <p className="text-xs text-[#8A8F98] truncate mt-0.5">
                     {details.title}
-                    {downloadBatchEps
+                    {downloadEpCount > 1
                       ? ' · quality and language below are used for each episode'
-                      : details.seasons.length > 0
-                        ? ` · S${selectedSeason} E${selectedEpisode}`
-                        : ''}
+                      : downloadEpCount === 1
+                        ? ` · S${downloadEps[0].season} E${downloadEps[0].episode}`
+                        : details.seasons.length > 0
+                          ? ` · S${selectedSeason} E${selectedEpisode}`
+                          : ''}
                   </p>
                 </div>
                 <button
@@ -9174,13 +9060,15 @@ export default function App() {
               >
                 {downloadableOptions.length === 0 ? (
                   <p className="px-2 py-4 text-sm text-zinc-200 leading-relaxed">
-                    {downloadBatchEps
+                    {downloadIsBatch
                       ? 'No downloadable source for the current episode. Each selected episode will be checked on its own — episodes with no downloadable source will be skipped.'
-                      : `Download not available for this title right now.${
-                          blockedOptions.length > 0
-                            ? ' The sources found can only be streamed — see why below.'
-                            : ' No sources were found yet.'
-                        }`}
+                      : showEpisodePicker
+                        ? 'No downloadable source for this episode. Tick other episodes below — each will be checked on its own, and ones with no downloadable source will be skipped.'
+                        : `Download not available for this title right now.${
+                            blockedOptions.length > 0
+                              ? ' The sources found can only be streamed — see why below.'
+                              : ' No sources were found yet.'
+                          }`}
                   </p>
                 ) : (
                   (() => {
@@ -9295,6 +9183,132 @@ export default function App() {
                   </p>
                 )}
 
+                {/* Episodes to download, ticked in this same sheet
+                    (user, 2026-12-17 evening — inside the download
+                    menu, not outside it). Default tick is the
+                    current episode only. The chip grid caps its own
+                    height and scrolls, so the slide below stays
+                    pinned and reachable however many episodes the
+                    season has. Browsing seasons here never changes
+                    the playing episode. */}
+                {showEpisodePicker && (
+                  <div className="mt-4 px-2">
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <p className="font-mono text-[10px] uppercase tracking-wider text-[#8A8F98]">
+                        Episodes
+                      </p>
+                      <span className="text-[11px] text-[#8A8F98]">
+                        {downloadEpCount} selected
+                      </span>
+                    </div>
+                    {activeSeasons.length > 1 && (
+                      <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full mb-2.5">
+                        {activeSeasons.map((s) => {
+                          const tickedInSeason = s.episodes.filter((ep) =>
+                            downloadEpisodeSelection.has(`${s.number}:${ep.number}`),
+                          ).length
+                          return (
+                            <button
+                              key={s.number}
+                              onClick={() => setSelectSeason(s.number)}
+                              className={`px-3 py-1 rounded-full text-xs font-mono transition-colors ${
+                                downloadSeasonObj?.number === s.number
+                                  ? 'bg-white text-[#08090A] font-medium'
+                                  : 'bg-white/6 text-[#8A8F98] hover:text-white'
+                              }`}
+                            >
+                              S{String(s.number).padStart(2, '0')}
+                              {tickedInSeason > 0 ? ` · ${tickedInSeason}✓` : ''}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                    {downloadSeasonObj && (
+                      <>
+                        <p className="font-mono text-[10px] uppercase tracking-wider text-[#8A8F98] mb-2">
+                          S{String(downloadSeasonObj.number).padStart(2, '0')} ·{' '}
+                          {downloadSeasonObj.episodes.length} episodes
+                        </p>
+                        <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full max-h-36 overflow-y-auto pr-0.5">
+                          {downloadSeasonObj.episodes.map((ep) => {
+                            const key = `${downloadSeasonObj.number}:${ep.number}`
+                            const ticked = downloadEpisodeSelection.has(key)
+                            const isCurrent =
+                              selectedSeason === downloadSeasonObj.number &&
+                              selectedEpisode === ep.number
+                            return (
+                              <button
+                                key={ep.number}
+                                onClick={() =>
+                                  setDownloadEpisodeSelection((prev) => {
+                                    const next = new Set(prev)
+                                    if (next.has(key)) next.delete(key)
+                                    else next.add(key)
+                                    return next
+                                  })
+                                }
+                                aria-pressed={ticked}
+                                title={ep.title ?? `Episode ${ep.number}`}
+                                className={`px-2.5 py-1 rounded-[10px] text-[11px] font-mono transition-colors inline-flex items-center gap-1 ${
+                                  ticked
+                                    ? 'bg-white text-[#08090A] font-semibold border border-white'
+                                    : isCurrent
+                                      ? 'bg-white/20 text-white border border-white/[0.28]'
+                                      : 'bg-white/4 text-[#8A8F98] hover:text-white border border-transparent'
+                                }`}
+                              >
+                                {ticked && <Check className="w-3 h-3 shrink-0" />}
+                                E{String(ep.number).padStart(2, '0')}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </>
+                    )}
+                    <div className="flex flex-wrap items-center gap-1.5 mt-2.5">
+                      <button
+                        onClick={() => {
+                          if (!downloadSeasonObj) return
+                          setDownloadEpisodeSelection((prev) => {
+                            const next = new Set(prev)
+                            for (const ep of downloadSeasonObj.episodes) {
+                              next.add(`${downloadSeasonObj.number}:${ep.number}`)
+                            }
+                            return next
+                          })
+                        }}
+                        className="h-8 px-3 rounded-full bg-white/6 border border-white/10 text-[11px] text-zinc-200 hover:bg-white/10 transition-colors"
+                      >
+                        Select season
+                      </button>
+                      {activeSeasons.length > 1 && (
+                        <button
+                          onClick={() =>
+                            setDownloadEpisodeSelection(
+                              new Set(
+                                activeSeasons.flatMap((s) =>
+                                  s.episodes.map((ep) => `${s.number}:${ep.number}`),
+                                ),
+                              ),
+                            )
+                          }
+                          className="h-8 px-3 rounded-full bg-white/6 border border-white/10 text-[11px] text-zinc-200 hover:bg-white/10 transition-colors"
+                        >
+                          Select all seasons
+                        </button>
+                      )}
+                      <button
+                        onClick={() => setDownloadEpisodeSelection(new Set())}
+                        disabled={downloadEpCount === 0}
+                        className="h-8 px-3 rounded-full bg-white/6 border border-white/10 text-[11px] text-zinc-200 hover:bg-white/10 transition-colors disabled:opacity-40"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {blockedOptions.length > 0 && (
                   <div className="mt-2">
                     <button
@@ -9345,7 +9359,7 @@ export default function App() {
                     {providerLabel(downloadPick.cand?.provider ?? servedBy)} ·{' '}
                     {downloadPick.rel.quality ?? 'Auto'} ·{' '}
                     {downloadPick.rel.size_bytes
-                      ? downloadBatchEps
+                      ? downloadEpCount > 1
                         ? `${formatBytes(downloadPick.rel.size_bytes)} per episode`
                         : formatBytes(downloadPick.rel.size_bytes)
                       : 'Size unknown'}
@@ -9354,7 +9368,7 @@ export default function App() {
                       : ''}
                   </p>
                 )}
-                {downloadBatchEps && !batchProgress && (
+                {downloadEpCount > 1 && !batchProgress && (
                   <p className="text-[11px] text-[#8A8F98] text-center leading-relaxed mb-2.5">
                     Episodes with no downloadable source are skipped and named
                     at the end.
@@ -9382,13 +9396,17 @@ export default function App() {
                         : ''}
                     </p>
                   </div>
-                ) : downloadPick || downloadBatchEps ? (
+                ) : showEpisodePicker && downloadEpCount === 0 ? (
+                  <p className="text-[11px] text-[#8A8F98] text-center">
+                    Select at least one episode to download.
+                  </p>
+                ) : downloadPick || downloadIsBatch ? (
                   <div ref={slideDownloadRef} className="flex justify-center">
                     <SlideConfirm
                       width={340}
                       label={
-                        downloadBatchEps
-                          ? `Slide to download ${downloadBatchEps.length} episode${downloadBatchEps.length === 1 ? '' : 's'}`
+                        downloadEpCount > 1
+                          ? `Slide to download ${downloadEpCount} episodes`
                           : 'Slide to download'
                       }
                       doneLabel="Downloading"
