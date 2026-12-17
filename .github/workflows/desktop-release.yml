@@ -193,6 +193,19 @@ jobs:
             --workdir /tmp/moviebox-mpv-smoke \
             --http --screenshot
 
+      - name: Cache bundled mpv/ffmpeg downloads (Windows)
+        if: matrix.platform == 'windows-latest'
+        uses: actions/cache@v4
+        with:
+          path: |
+            mpv.7z
+            ffmpeg.7z
+          # Key carries the pinned builds; bump it whenever the
+          # MPV_URL / FFMPEG_URL pins change. gyan.dev 503s under
+          # load killed desktop #10/#11 — once cached, builds stop
+          # depending on the download hosts at all.
+          key: windows-mpv-afd3864-ffmpeg-9.1-835b9a7
+
       - name: Stage bundled mpv (Windows, pinned shinchiro build)
         if: matrix.platform == 'windows-latest'
         shell: pwsh
@@ -209,26 +222,35 @@ jobs:
           FFMPEG_URL: https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z
           FFMPEG_SHA256: 835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c
         run: |
-          function Get-WithRetry($Uri, $OutFile) {
-            # Download hosts can 503 under load — desktop #10 died on
-            # a gyan.dev 503 fetching FFmpeg. Retry transient failures
-            # instead of failing the whole build; the SHA256 check
-            # after each download still guards integrity.
-            for ($attempt = 1; $attempt -le 5; $attempt++) {
+          function Get-Pinned($Uri, $OutFile, $Sha256) {
+            # Download hosts can 503 under load — desktop #10/#11 died
+            # on gyan.dev 503s fetching FFmpeg. Use the cached copy
+            # when it verifies, retry transient failures with backoff
+            # otherwise, and always verify SHA256 before use.
+            if (Test-Path $OutFile) {
+              $existing = (Get-FileHash $OutFile -Algorithm SHA256).Hash.ToLower()
+              if ($existing -eq $Sha256) {
+                Write-Host "$OutFile from cache, sha256 ok"
+                return
+              }
+              Write-Host "$OutFile cached copy failed sha256, re-downloading"
+              Remove-Item $OutFile -Force
+            }
+            for ($attempt = 1; $attempt -le 6; $attempt++) {
               try {
                 Invoke-WebRequest -Uri $Uri -OutFile $OutFile
-                return
+                break
               } catch {
-                if ($attempt -eq 5) { throw }
-                $wait = 15 * $attempt
-                Write-Host "Download failed (attempt $attempt/5): $($_.Exception.Message). Retrying in ${wait}s..."
+                if ($attempt -eq 6) { throw }
+                $wait = @(20, 40, 60, 90, 120)[$attempt - 1]
+                Write-Host "Download failed (attempt $attempt/6): $($_.Exception.Message). Retrying in ${wait}s..."
                 Start-Sleep -Seconds $wait
               }
             }
+            $hash = (Get-FileHash $OutFile -Algorithm SHA256).Hash.ToLower()
+            if ($hash -ne $Sha256) { throw "sha256 mismatch for ${OutFile}: $hash" }
           }
-          Get-WithRetry $env:MPV_URL mpv.7z
-          $hash = (Get-FileHash mpv.7z -Algorithm SHA256).Hash.ToLower()
-          if ($hash -ne $env:MPV_SHA256) { throw "mpv sha256 mismatch: $hash" }
+          Get-Pinned $env:MPV_URL mpv.7z $env:MPV_SHA256
           7z x mpv.7z -ompv-extract | Out-Null
           $dest = "src-tauri/resources/mpv"
           New-Item -ItemType Directory -Force "$dest/licenses" | Out-Null
@@ -241,9 +263,7 @@ jobs:
           # essentials build next to mpv.exe. The essentials build is
           # self-contained (no extra DLLs), but copy any bin DLLs if
           # a future build ships them.
-          Get-WithRetry $env:FFMPEG_URL ffmpeg.7z
-          $fhash = (Get-FileHash ffmpeg.7z -Algorithm SHA256).Hash.ToLower()
-          if ($fhash -ne $env:FFMPEG_SHA256) { throw "ffmpeg sha256 mismatch: $fhash" }
+          Get-Pinned $env:FFMPEG_URL ffmpeg.7z $env:FFMPEG_SHA256
           7z x ffmpeg.7z -offmpeg-extract | Out-Null
           Copy-Item ffmpeg-extract/*/bin/ffmpeg.exe "$dest/ffmpeg.exe"
           Copy-Item ffmpeg-extract/*/bin/ffprobe.exe "$dest/ffprobe.exe"
