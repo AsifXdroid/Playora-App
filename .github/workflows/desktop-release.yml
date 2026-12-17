@@ -209,7 +209,24 @@ jobs:
           FFMPEG_URL: https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z
           FFMPEG_SHA256: 835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c
         run: |
-          Invoke-WebRequest -Uri $env:MPV_URL -OutFile mpv.7z
+          function Get-WithRetry($Uri, $OutFile) {
+            # Download hosts can 503 under load — desktop #10 died on
+            # a gyan.dev 503 fetching FFmpeg. Retry transient failures
+            # instead of failing the whole build; the SHA256 check
+            # after each download still guards integrity.
+            for ($attempt = 1; $attempt -le 5; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $Uri -OutFile $OutFile
+                return
+              } catch {
+                if ($attempt -eq 5) { throw }
+                $wait = 15 * $attempt
+                Write-Host "Download failed (attempt $attempt/5): $($_.Exception.Message). Retrying in ${wait}s..."
+                Start-Sleep -Seconds $wait
+              }
+            }
+          }
+          Get-WithRetry $env:MPV_URL mpv.7z
           $hash = (Get-FileHash mpv.7z -Algorithm SHA256).Hash.ToLower()
           if ($hash -ne $env:MPV_SHA256) { throw "mpv sha256 mismatch: $hash" }
           7z x mpv.7z -ompv-extract | Out-Null
@@ -224,7 +241,7 @@ jobs:
           # essentials build next to mpv.exe. The essentials build is
           # self-contained (no extra DLLs), but copy any bin DLLs if
           # a future build ships them.
-          Invoke-WebRequest -Uri $env:FFMPEG_URL -OutFile ffmpeg.7z
+          Get-WithRetry $env:FFMPEG_URL ffmpeg.7z
           $fhash = (Get-FileHash ffmpeg.7z -Algorithm SHA256).Hash.ToLower()
           if ($fhash -ne $env:FFMPEG_SHA256) { throw "ffmpeg sha256 mismatch: $fhash" }
           7z x ffmpeg.7z -offmpeg-extract | Out-Null
