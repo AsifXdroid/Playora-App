@@ -164,7 +164,8 @@ type BrowseFilter = 'all' | 'movie' | 'series' | 'anime' | 'favorites'
 const SPRING_SOFT = { type: 'spring' as const, stiffness: 360, damping: 32, mass: 0.85 }
 const SPRING_SNAPPY = { type: 'spring' as const, stiffness: 460, damping: 34, mass: 0.75 }
 // transitions.dev 08 page side-by-side tokens (src/index.css): the list ↔
-// detail navigation slides with a 3px cross-blur over 250ms, same ease.
+// detail navigation slides + fades over 250ms, same ease. No cross-blur:
+// a whole-page filter blur re-rasterizes every frame and hangs phones.
 // Direction-aware (item 8): forward slides in from the right and out to
 // the left; back slides in from the left and out to the right.
 // AnimatePresence passes `custom` (navDir) to the exiting view too, so
@@ -552,6 +553,67 @@ function DownloadTile({ coverUrl, title }: { coverUrl?: string | null; title: st
   )
 }
 
+// Per-card ••• menu with lazy glass. Idle cards mount NO glass host —
+// just a plain solid pill — because dozens of idle glass hosts/canvases
+// inside scrolling lists is what hung phones. Tapping the pill mounts
+// the real glass menu (the GlassButtonGroup anchor brings the colour,
+// so the menu grows out of the button exactly as before) and opens it;
+// once the close animation completes it unmounts back to the pill.
+// Same size as the group it replaces (sm group: p-0.5 + h-7 item = 32px).
+function CardGlassMenu({ label, children }: { label: string; children: React.ReactNode }) {
+  const [mounted, setMounted] = useState(false)
+  const [open, setOpen] = useState(false)
+  const pillRef = useRef<HTMLButtonElement>(null)
+  if (!mounted) {
+    return (
+      <button
+        ref={pillRef}
+        type="button"
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-expanded={false}
+        className="liquid-glass-pill flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-white outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+        onClick={() => {
+          setMounted(true)
+          // One frame for the anchor to mount and register before the
+          // menu morphs out of it.
+          requestAnimationFrame(() => setOpen(true))
+        }}
+      >
+        <MoreHorizontal className="w-4 h-4" />
+      </button>
+    )
+  }
+  return (
+    <GlassDropdownMenu
+      over="center"
+      tempo="quick"
+      open={open}
+      onOpenChange={setOpen}
+      onOpenChangeComplete={(o) => {
+        if (o) return
+        setMounted(false)
+        // The trigger unmounted with the menu; put focus back on the
+        // pill unless the user already moved it somewhere else.
+        requestAnimationFrame(() => {
+          if (document.activeElement === document.body) {
+            pillRef.current?.focus({ preventScroll: true })
+          }
+        })
+      }}
+    >
+      <GlassButtonGroup size="sm" className="bg-neutral-900 text-white">
+        <GlassDropdownMenuTrigger asChild>
+          <GlassButtonGroupItem aria-label={label} className="px-0">
+            <MoreHorizontal className="w-4 h-4" />
+          </GlassButtonGroupItem>
+        </GlassDropdownMenuTrigger>
+      </GlassButtonGroup>
+      <GlassDropdownMenuContent>{children}</GlassDropdownMenuContent>
+    </GlassDropdownMenu>
+  )
+}
+
 function HistoryCard({
   item,
   index,
@@ -755,28 +817,16 @@ function HistoryCard({
             onPointerDown={(e) => e.stopPropagation()}
             onContextMenu={(e) => e.stopPropagation()}
           >
-            <GlassDropdownMenu over="center" tempo="quick">
-              <GlassButtonGroup size="sm" className="bg-neutral-900 text-white">
-                <GlassDropdownMenuTrigger asChild>
-                  <GlassButtonGroupItem
-                    aria-label={`More options for ${item.title}`}
-                    className="px-0"
-                  >
-                    <MoreHorizontal className="w-4 h-4" />
-                  </GlassButtonGroupItem>
-                </GlassDropdownMenuTrigger>
-              </GlassButtonGroup>
-              <GlassDropdownMenuContent>
-                <GlassDropdownMenuItem onSelect={onPlay}>
-                  <Play className="w-4 h-4" />
-                  Play
-                </GlassDropdownMenuItem>
-                <GlassDropdownMenuItem destructive onSelect={onSwipeDelete}>
-                  <Trash2 className="w-4 h-4" />
-                  Remove from history
-                </GlassDropdownMenuItem>
-              </GlassDropdownMenuContent>
-            </GlassDropdownMenu>
+            <CardGlassMenu label={`More options for ${item.title}`}>
+              <GlassDropdownMenuItem onSelect={onPlay}>
+                <Play className="w-4 h-4" />
+                Play
+              </GlassDropdownMenuItem>
+              <GlassDropdownMenuItem destructive onSelect={onSwipeDelete}>
+                <Trash2 className="w-4 h-4" />
+                Remove from history
+              </GlassDropdownMenuItem>
+            </CardGlassMenu>
           </div>
         )}
       </div>
@@ -5135,18 +5185,7 @@ export default function App() {
             className="absolute bottom-2.5 right-2.5 z-10"
             onClick={(e) => e.stopPropagation()}
           >
-            <GlassDropdownMenu over="center" tempo="quick">
-              <GlassButtonGroup size="sm" className="bg-neutral-900 text-white">
-                <GlassDropdownMenuTrigger asChild>
-                  <GlassButtonGroupItem
-                    aria-label={`More options for ${item.title}`}
-                    className="px-0"
-                  >
-                    <MoreHorizontal className="w-4 h-4" />
-                  </GlassButtonGroupItem>
-                </GlassDropdownMenuTrigger>
-              </GlassButtonGroup>
-              <GlassDropdownMenuContent>
+            <CardGlassMenu label={`More options for ${item.title}`}>
                 <GlassDropdownMenuItem
                   onSelect={() => void openDetailRef.current(item, undefined, undefined, 'play')}
                 >
@@ -5180,8 +5219,7 @@ export default function App() {
                     ? 'Remove from favourites'
                     : 'Add to favourites'}
                 </GlassDropdownMenuItem>
-              </GlassDropdownMenuContent>
-            </GlassDropdownMenu>
+            </CardGlassMenu>
           </div>
         </motion.button>
       )),
@@ -5831,7 +5869,7 @@ export default function App() {
               icon: item.icon,
               'aria-label': item.label,
             }))}
-            className="bg-[#0B0D12]/65! backdrop-blur-md border border-white/16 shadow-[0_14px_40px_rgba(0,0,0,0.55)] max-w-full"
+            className="bg-[#0B0D12]/65! border border-white/16 shadow-[0_14px_40px_rgba(0,0,0,0.55)] max-w-full"
           />
           {/* beUI magnetic button: pulls toward the cursor on desktop
               (off on touch / reduced motion), spring press on tap. */}
