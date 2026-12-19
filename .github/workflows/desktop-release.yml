@@ -75,12 +75,22 @@ jobs:
       - name: Stage bundled mpv (Linux)
         if: matrix.platform == 'ubuntu-22.04'
         run: |
-          sudo apt-get install -y mpv ffmpeg
+          sudo apt-get install -y mpv libmpv1 ffmpeg
           mpv --version | head -1
           ffmpeg -version | head -1
           DEST=src-tauri/resources/mpv
           mkdir -p "$DEST/lib" "$DEST/licenses"
           cp -L "$(command -v mpv)" "$DEST/mpv"
+          # Bundle libmpv itself so the in-window libmpv + GLArea player
+          # (mpv_embed.rs) never has to dlopen the host's libmpv against the
+          # AppImage's older Ubuntu 22.04 libraries (which fails with e.g.
+          # "libavutil.so.61: undefined symbol: vaMapBuffer2" on CachyOS/Arch
+          # and forces a crashy fallback to HTML5 WebKitGTK video).
+          for libmpv_path in $(find /usr/lib/x86_64-linux-gnu /usr/lib -maxdepth 2 -name 'libmpv.so*' 2>/dev/null | sort -u); do
+            base=$(basename "$libmpv_path")
+            cp -L "$libmpv_path" "$DEST/lib/$base"
+            echo "bundled libmpv: $base"
+          done
           # The WebView built-in player falls back to ffmpeg for formats
           # WebKitGTK cannot decode (remux/transcode), so bundle the
           # same ffmpeg/ffprobe the host package provides alongside
@@ -130,6 +140,13 @@ jobs:
             [ "$after" = "$before" ] && break
           done
           strip "$DEST/mpv" "$DEST/ffmpeg" "$DEST/ffprobe" "$DEST"/lib/*.so* 2>/dev/null || true
+          # Ensure every bundled .so resolves its sibling Ubuntu 22.04 deps
+          # from $DEST/lib first (RPATH=$ORIGIN), keeping libmpv isolated from
+          # both host rolling-distro libs and linuxdeploy's usr/lib dir.
+          for obj in "$DEST"/lib/*.so*; do
+            [ -f "$obj" ] && [ ! -L "$obj" ] || continue
+            patchelf --set-rpath '$ORIGIN' "$obj" 2>/dev/null || true
+          done
           chmod +x "$DEST/mpv" "$DEST/ffmpeg" "$DEST/ffprobe"
           cp /usr/share/doc/mpv/copyright "$DEST/licenses/mpv-copyright.txt" || true
           cp /usr/share/doc/ffmpeg/copyright "$DEST/licenses/ffmpeg-copyright.txt" || true
@@ -181,6 +198,17 @@ jobs:
               missing=1
             fi
           done
+          # Confirm libmpv itself is bundled and dlopen-able without LD_LIBRARY_PATH.
+          libmpv_file=""
+          for cand in "$DEST/lib/libmpv.so.2" "$DEST/lib/libmpv.so.1"; do
+            if [ -f "$cand" ]; then libmpv_file="$cand"; break; fi
+          done
+          if [ -z "$libmpv_file" ]; then
+            echo "::error::No libmpv.so.2 or libmpv.so.1 found in $DEST/lib"
+            missing=1
+          else
+            env -u LD_LIBRARY_PATH python3 -c "import ctypes, sys; ctypes.CDLL(sys.argv[1]); print('dlopen ok:', sys.argv[1])" "$libmpv_file" || missing=1
+          fi
           [ "$missing" = 0 ] || exit 1
           echo "All bundled-mpv dependencies resolve."
 
