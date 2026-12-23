@@ -1,5 +1,11 @@
+import {
+  torrentProgressStore,
+  TorrentActiveSummary,
+  TorrentModalProgress,
+  TorrentPillProgress,
+} from './components/TorrentStatusWidgets'
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
-import { AnimatePresence, animate, motion, useMotionValue } from 'framer-motion'
+import { AnimatePresence, MotionConfig, animate, motion, useMotionValue } from 'framer-motion'
 import { listen } from '@tauri-apps/api/event'
 import {
   AlertTriangle,
@@ -158,7 +164,8 @@ type BrowseFilter = 'all' | 'movie' | 'series' | 'anime' | 'favorites'
 const SPRING_SOFT = { type: 'spring' as const, stiffness: 360, damping: 32, mass: 0.85 }
 const SPRING_SNAPPY = { type: 'spring' as const, stiffness: 460, damping: 34, mass: 0.75 }
 // transitions.dev 08 page side-by-side tokens (src/index.css): the list ↔
-// detail navigation slides with a 3px cross-blur over 250ms, same ease.
+// detail navigation slides + fades over 250ms, same ease. No cross-blur:
+// a whole-page filter blur re-rasterizes every frame and hangs phones.
 // Direction-aware (item 8): forward slides in from the right and out to
 // the left; back slides in from the left and out to the right.
 // AnimatePresence passes `custom` (navDir) to the exiting view too, so
@@ -546,6 +553,67 @@ function DownloadTile({ coverUrl, title }: { coverUrl?: string | null; title: st
   )
 }
 
+// Per-card ••• menu with lazy glass. Idle cards mount NO glass host —
+// just a plain solid pill — because dozens of idle glass hosts/canvases
+// inside scrolling lists is what hung phones. Tapping the pill mounts
+// the real glass menu (the GlassButtonGroup anchor brings the colour,
+// so the menu grows out of the button exactly as before) and opens it;
+// once the close animation completes it unmounts back to the pill.
+// Same size as the group it replaces (sm group: p-0.5 + h-7 item = 32px).
+function CardGlassMenu({ label, children }: { label: string; children: React.ReactNode }) {
+  const [mounted, setMounted] = useState(false)
+  const [open, setOpen] = useState(false)
+  const pillRef = useRef<HTMLButtonElement>(null)
+  if (!mounted) {
+    return (
+      <button
+        ref={pillRef}
+        type="button"
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-expanded={false}
+        className="liquid-glass-pill flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-white outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+        onClick={() => {
+          setMounted(true)
+          // One frame for the anchor to mount and register before the
+          // menu morphs out of it.
+          requestAnimationFrame(() => setOpen(true))
+        }}
+      >
+        <MoreHorizontal className="w-4 h-4" />
+      </button>
+    )
+  }
+  return (
+    <GlassDropdownMenu
+      over="center"
+      tempo="quick"
+      open={open}
+      onOpenChange={setOpen}
+      onOpenChangeComplete={(o) => {
+        if (o) return
+        setMounted(false)
+        // The trigger unmounted with the menu; put focus back on the
+        // pill unless the user already moved it somewhere else.
+        requestAnimationFrame(() => {
+          if (document.activeElement === document.body) {
+            pillRef.current?.focus({ preventScroll: true })
+          }
+        })
+      }}
+    >
+      <GlassButtonGroup size="sm" className="bg-neutral-900 text-white">
+        <GlassDropdownMenuTrigger asChild>
+          <GlassButtonGroupItem aria-label={label} className="px-0">
+            <MoreHorizontal className="w-4 h-4" />
+          </GlassButtonGroupItem>
+        </GlassDropdownMenuTrigger>
+      </GlassButtonGroup>
+      <GlassDropdownMenuContent>{children}</GlassDropdownMenuContent>
+    </GlassDropdownMenu>
+  )
+}
+
 function HistoryCard({
   item,
   index,
@@ -749,28 +817,16 @@ function HistoryCard({
             onPointerDown={(e) => e.stopPropagation()}
             onContextMenu={(e) => e.stopPropagation()}
           >
-            <GlassDropdownMenu over="center" tempo="quick">
-              <GlassButtonGroup size="sm" className="bg-neutral-900 text-white">
-                <GlassDropdownMenuTrigger asChild>
-                  <GlassButtonGroupItem
-                    aria-label={`More options for ${item.title}`}
-                    className="px-0"
-                  >
-                    <MoreHorizontal className="w-4 h-4" />
-                  </GlassButtonGroupItem>
-                </GlassDropdownMenuTrigger>
-              </GlassButtonGroup>
-              <GlassDropdownMenuContent>
-                <GlassDropdownMenuItem onSelect={onPlay}>
-                  <Play className="w-4 h-4" />
-                  Play
-                </GlassDropdownMenuItem>
-                <GlassDropdownMenuItem destructive onSelect={onSwipeDelete}>
-                  <Trash2 className="w-4 h-4" />
-                  Remove from history
-                </GlassDropdownMenuItem>
-              </GlassDropdownMenuContent>
-            </GlassDropdownMenu>
+            <CardGlassMenu label={`More options for ${item.title}`}>
+              <GlassDropdownMenuItem onSelect={onPlay}>
+                <Play className="w-4 h-4" />
+                Play
+              </GlassDropdownMenuItem>
+              <GlassDropdownMenuItem destructive onSelect={onSwipeDelete}>
+                <Trash2 className="w-4 h-4" />
+                Remove from history
+              </GlassDropdownMenuItem>
+            </CardGlassMenu>
           </div>
         )}
       </div>
@@ -1378,6 +1434,105 @@ const DISMISSED_UPDATE_KEY = 'moviebox.dismissed_update_version'
 const UPDATE_NOTIFICATIONS_KEY = 'moviebox.update_notifications'
 const INSTALLED_PREVIEW_KEY = 'moviebox.installed_preview_run'
 
+// Anonymous install counter — one +1 per install, so the total is roughly
+// "how many people opened Playora". Free, no account, no key: the endpoint
+// is countapi.mileshilliard.com, the open-source successor to countapi.xyz
+// (countapi.xyz itself is dead since 2024; counterapi.dev v1 returns 410
+// and v2 needs an API key — both checked live 2026-12-15). Nothing
+// personal is sent: no device id, no user data, just a GET that bumps the
+// public key below. Read the total any time (no login) at
+// https://countapi.mileshilliard.com/api/v1/get/playora-installs — the key
+// is public, so anyone who knows its name could bump it: treat the number
+// as approximate and cross-check it against GitHub release download counts.
+const INSTALL_COUNTED_KEY = 'moviebox.install_counted_v1'
+const INSTALL_COUNTER_URL = 'https://countapi.mileshilliard.com/api/v1/hit/playora-installs'
+
+// Titles proven unplayable on every provider — dropped from the
+// lists so a dead card never shows again (the user's rule: if a
+// title is unavailable it must not show in the list). One timestamp
+// covers the whole list; entries older than 7 days are forgotten, so
+// a title can be re-checked later instead of staying hidden forever
+// on the strength of one bad day.
+const DEAD_TITLES_KEY = 'moviebox.dead_titles_v1'
+const DEAD_TITLES_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const DEAD_TITLES_MAX = 200
+
+function loadDeadTitles(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(DEAD_TITLES_KEY)
+    if (!raw) return new Set()
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return new Set()
+    const { at, keys } = parsed as { at?: unknown; keys?: unknown }
+    if (typeof at !== 'number' || Date.now() - at > DEAD_TITLES_TTL_MS) {
+      window.localStorage.removeItem(DEAD_TITLES_KEY)
+      return new Set()
+    }
+    if (!Array.isArray(keys)) return new Set()
+    return new Set(keys.filter((k): k is string => typeof k === 'string'))
+  } catch {
+    return new Set()
+  }
+}
+
+function saveDeadTitles(titles: Set<string>) {
+  try {
+    window.localStorage.setItem(
+      DEAD_TITLES_KEY,
+      JSON.stringify({ at: Date.now(), keys: [...titles].slice(0, DEAD_TITLES_MAX) }),
+    )
+  } catch {
+    // ignore — the in-memory set still filters this session
+  }
+}
+
+const deadTitleKey = (item: CatalogItem) => `${item.id.provider}:${item.id.value}`
+
+// Poster-wall snapshot (preview: instant open). Last browse/anime
+// lists are saved to localStorage and seeded on launch so the first
+// frame already shows posters; the normal fetch still runs behind
+// them (stale-while-revalidate) because loaded refs stay unset.
+const BROWSE_SNAPSHOT_KEY = 'moviebox.browse_snapshot_v1'
+const ANIME_SNAPSHOT_KEY = 'moviebox.anime_snapshot_v1'
+const SNAPSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+
+function loadCatalogSnapshot(key: string): CatalogItem[] {
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return []
+    const { at, items } = parsed as { at?: unknown; items?: unknown }
+    if (typeof at !== 'number' || Date.now() - at > SNAPSHOT_MAX_AGE_MS) return []
+    if (!Array.isArray(items)) return []
+    const dead = loadDeadTitles()
+    return items.filter(
+      (i): i is CatalogItem =>
+        !!i &&
+        typeof i === 'object' &&
+        typeof (i as CatalogItem).title === 'string' &&
+        !!(i as CatalogItem).id &&
+        typeof (i as CatalogItem).id.provider === 'string' &&
+        typeof (i as CatalogItem).id.value === 'string' &&
+        !dead.has(deadTitleKey(i as CatalogItem)),
+    )
+  } catch {
+    return []
+  }
+}
+
+function saveCatalogSnapshot(key: string, items: CatalogItem[]) {
+  try {
+    if (items.length === 0) return
+    window.localStorage.setItem(
+      key,
+      JSON.stringify({ at: Date.now(), items: items.slice(0, 60) }),
+    )
+  } catch {
+    // ignore — snapshot is a speed bonus, never required
+  }
+}
+
 // localStorage key for the smooth-scrolling mode (Track 1, Advanced).
 // Persisted locally because the native set_refresh_rate command (Kotlin
 // track) may not exist yet — a failed apply falls back to 'auto'.
@@ -1519,7 +1674,9 @@ export default function App() {
   )
 
   // Catalog & Search
-  const [browseItems, setBrowseItems] = useState<CatalogItem[]>([])
+  const [browseItems, setBrowseItems] = useState<CatalogItem[]>(() =>
+    loadCatalogSnapshot(BROWSE_SNAPSHOT_KEY),
+  )
   const [browseLoading, setBrowseLoading] = useState(false)
   // Browse pagination (MovieBox tab '2' only — the only paged catalog; the
   // 4KHDHub latest list and the Stremio top catalog are single-page).
@@ -1532,7 +1689,9 @@ export default function App() {
   // Anime section: its own merged feed (Dramachi + 4KHDHub + Stremio
   // Animation + MovieBox genre-verified), cached so swiping back to
   // it is instant instead of a reload.
-  const [animeItems, setAnimeItems] = useState<CatalogItem[]>([])
+  const [animeItems, setAnimeItems] = useState<CatalogItem[]>(() =>
+    loadCatalogSnapshot(ANIME_SNAPSHOT_KEY),
+  )
   const [animeLoading, setAnimeLoading] = useState(false)
   const [animeLoaded, setAnimeLoaded] = useState(false)
   const [animePage, setAnimePage] = useState(1)
@@ -1546,6 +1705,16 @@ export default function App() {
   const browseLoadedAtRef = useRef(0)
   const animeLoadedAtRef = useRef(0)
   const browseScrollRef = useRef<Partial<Record<BrowseFilter, number>>>({})
+  // Floating nav hides while scrolling down (content gets the full
+  // screen), returns on scroll up / at top. Boolean only flips, so
+  // scrolling never re-renders per frame.
+  const [navHidden, setNavHidden] = useState(false)
+  const lastMainScrollYRef = useRef(0)
+  // Touch-down detail prefetch: started ~90ms after a poster press
+  // (cancelled if the gesture becomes a scroll), consumed by
+  // openDetail so the detail page opens with data already coming.
+  const detailPrefetchRef = useRef<Map<string, Promise<MediaDetails>>>(new Map())
+  const detailPrefetchTimerRef = useRef<number | null>(null)
   const [showSwipeHint, setShowSwipeHint] = useState(false)
   const dismissSwipeHint = () => {
     setShowSwipeHint(false)
@@ -1811,11 +1980,11 @@ export default function App() {
   // player. The ref mirrors the state for the polling interval, which
   // must not restart every time the status updates.
   const [torrentActive, setTorrentActive] = useState(false)
-  const [torrentStatus, setTorrentStatus] = useState<TorrentStreamStatus | null>(null)
+  const setTorrentStatus = (st: TorrentStreamStatus | null) => torrentProgressStore.setStatus(st)
   const torrentActiveRef = useRef(false)
   // Torrent start: clean 15 s countdown plate (no peers/speed numbers).
   const [torrentStarting, setTorrentStarting] = useState(false)
-  const [torrentStartElapsed, setTorrentStartElapsed] = useState(0)
+  const setTorrentStartElapsed = (elapsed: number) => torrentProgressStore.setElapsed(elapsed)
   const torrentStartCancelledRef = useRef(false)
   // Generation tokens: Cancel bumps both, so a late async result from
   // the cancelled start is ignored and can never clear/kill a newer
@@ -1902,6 +2071,30 @@ export default function App() {
   const [downloadLang, setDownloadLang] = useState<string | null>(null)
   const [downloadShowAll, setDownloadShowAll] = useState(false)
   const [downloadShowBlocked, setDownloadShowBlocked] = useState(false)
+  // Batch episode download (user, 2026-12-17): tick episodes and
+  // download them together instead of one by one. Placement moved
+  // inside the download options sheet the same evening (his words:
+  // open Download and get providers/quality/language AND the
+  // episodes in that one menu, not outside it). Selection keys are
+  // "season:episode"; selectSeason is the season being browsed
+  // inside the sheet (browsing must not reload the playing
+  // episode's streams). downloadRetrySelection holds episodes a
+  // batch skipped, pre-ticked next time the sheet opens on this
+  // title; batchProgress is the visible checking/queueing state.
+  const [downloadEpisodeSelection, setDownloadEpisodeSelection] = useState<Set<string>>(
+    new Set(),
+  )
+  const [downloadRetrySelection, setDownloadRetrySelection] = useState<Set<string>>(
+    new Set(),
+  )
+  const [selectSeason, setSelectSeason] = useState<number | null>(null)
+  const [batchProgress, setBatchProgress] = useState<{
+    done: number
+    total: number
+    started: number
+    skipped: number
+  } | null>(null)
+  const batchCancelRef = useRef(false)
   const [confirmAction, setConfirmAction] = useState<{
     title: string
     body: string
@@ -2192,6 +2385,30 @@ export default function App() {
       .catch(() => {})
   }, [inTauri])
 
+  // Anonymous install counter: ping once per install, on first launch.
+  // The flag is set BEFORE the fetch, so a failed/offline ping never
+  // retries and never shows an error — the count just misses that one
+  // install. Fire-and-forget with a 5 s cap; counting must never slow
+  // down or break startup.
+  useEffect(() => {
+    if (!inTauri) return
+    try {
+      if (window.localStorage.getItem(INSTALL_COUNTED_KEY)) return
+      window.localStorage.setItem(INSTALL_COUNTED_KEY, '1')
+    } catch {
+      return
+    }
+    try {
+      const ctrl = new AbortController()
+      const timer = window.setTimeout(() => ctrl.abort(), 5000)
+      fetch(INSTALL_COUNTER_URL, { signal: ctrl.signal })
+        .catch(() => {})
+        .finally(() => window.clearTimeout(timer))
+    } catch {
+      // ignore — counting must never break startup
+    }
+  }, [inTauri])
+
   // All sources, eagerly — but searched ONCE per opened title/episode
   // and saved in alternativesCacheRef. Switching source/provider must
   // never re-search: this effect re-runs when streamsLoading toggles
@@ -2215,6 +2432,11 @@ export default function App() {
       setDrawerAltLoading(false)
       return
     }
+    // Lazy Sources (preview): the all-provider search runs only when
+    // the Sources drawer or download sheet is open — opening a title
+    // no longer pays for it. Cache paint above stays ungated so a
+    // previous episode's candidates never leak into this one.
+    if (!drawerOpen && !downloadSheetOpen) return
     if (streamsLoading || alternativesInFlightRef.current.has(key)) return
     alternativesInFlightRef.current.add(key)
     const gen = alternativesGenRef.current
@@ -2255,6 +2477,8 @@ export default function App() {
     selectedEpisode,
     streamsLoading,
     inTauri,
+    drawerOpen,
+    downloadSheetOpen,
   ])
 
   // While a torrent starts, poll live peer/buffer status and only surface the
@@ -2691,7 +2915,9 @@ export default function App() {
       getMergedBrowseCatalog(1, true)
         .then((items) => {
           if (cancelled) return
-          setAnimeItems(items)
+          const freshAnime = withoutDeadTitles(items)
+          setAnimeItems(freshAnime)
+          saveCatalogSnapshot(ANIME_SNAPSHOT_KEY, freshAnime)
           setAnimePage(1)
           setAnimeHasMore(items.length > 0)
           setAnimeLoaded(true)
@@ -2699,7 +2925,9 @@ export default function App() {
         })
         .catch((e) => {
           if (cancelled) return
-          setAnimeItems([])
+          // Keep the snapshot/previous posters on error — a failed
+          // refresh must not blank a wall that was already showing.
+          setAnimeItems((prev) => prev)
           setAnimeHasMore(false)
           setAnimeLoaded(true)
           setAnimeNotice(String(e))
@@ -2717,7 +2945,9 @@ export default function App() {
       getMergedBrowseCatalog(1, false)
         .then((items) => {
           if (cancelled) return
-          setBrowseItems(items)
+          const freshBrowse = withoutDeadTitles(items)
+          setBrowseItems(freshBrowse)
+          saveCatalogSnapshot(BROWSE_SNAPSHOT_KEY, freshBrowse)
           setBrowsePage(1)
           setBrowseHasMore(items.length > 0)
           browseLoadedAtRef.current = Date.now()
@@ -2725,7 +2955,7 @@ export default function App() {
         .catch((e) => {
           if (cancelled) return
           browseLoadedRef.current = false
-          setBrowseItems([])
+          setBrowseItems((prev) => prev)
           setBrowseHasMore(false)
           setBrowseNotice(String(e))
         })
@@ -2770,7 +3000,7 @@ export default function App() {
           const seen = new Set(
             prev.map((i) => `${i.id.provider}:${i.id.value}:${i.title.toLowerCase()}`),
           )
-          const fresh = items.filter(
+          const fresh = withoutDeadTitles(items).filter(
             (i) => !seen.has(`${i.id.provider}:${i.id.value}:${i.title.toLowerCase()}`),
           )
           if (fresh.length === 0) setHasMore(false)
@@ -2869,7 +3099,7 @@ export default function App() {
     setHomeSearching(true)
     searchMedia(q, searchProvider === 'all' ? undefined : searchProvider)
       .then((res) => {
-        if (seq === homeSearchSeqRef.current) setHomeResults(res)
+        if (seq === homeSearchSeqRef.current) setHomeResults(withoutDeadTitles(res))
       })
       .catch((e) => {
         if (seq === homeSearchSeqRef.current) showToast(String(e))
@@ -2898,7 +3128,8 @@ export default function App() {
     }
     // Same unified search as Browse — no local-catalog shortcut, or the
     // two pages would show different results for the same query.
-    setHomeResults([])
+    // Keep previous results under the new query until fresh ones
+    // land — clearing on every keystroke made search feel broken.
     setHomeSearching(true)
     homeDebounceRef.current = window.setTimeout(() => {
       homeDebounceRef.current = null
@@ -2938,12 +3169,12 @@ export default function App() {
       return
     }
     const seq = ++browseSearchSeqRef.current
-    setBrowseSearchResults([])
     setBrowseSearching(true)
     const timer = window.setTimeout(() => {
       searchMedia(q, searchProvider === 'all' ? undefined : searchProvider)
         .then((res) => {
-          if (seq === browseSearchSeqRef.current) setBrowseSearchResults(res)
+          if (seq === browseSearchSeqRef.current)
+            setBrowseSearchResults(withoutDeadTitles(res))
         })
         .catch((e) => {
           if (seq === browseSearchSeqRef.current) showToast(String(e))
@@ -2990,6 +3221,11 @@ export default function App() {
     setDrawerAlternatives([])
     setDrawerAltLoading(false)
     setPinnedProvider(null)
+    // Batch-download selection belongs to the title being closed.
+    setDownloadEpisodeSelection(new Set())
+    setDownloadRetrySelection(new Set())
+    setSelectSeason(null)
+    setEpisodesOpen(false)
   }
 
   // Apply one getEpisodeStreams response to stream state: releases,
@@ -3161,6 +3397,36 @@ export default function App() {
     }
   }
 
+  // Titles proven unplayable on every provider (see DEAD_TITLES_KEY
+  // above). The ref is the live set; every list load filters through
+  // it, and markTitleDead drops a card from all four lists at once.
+  const deadTitlesRef = useRef<Set<string> | null>(null)
+  const deadTitles = () => {
+    if (!deadTitlesRef.current) deadTitlesRef.current = loadDeadTitles()
+    return deadTitlesRef.current
+  }
+  const withoutDeadTitles = (items: CatalogItem[]) => {
+    const dead = deadTitles()
+    return dead.size === 0 ? items : items.filter((i) => !dead.has(deadTitleKey(i)))
+  }
+  const markTitleDead = (item: CatalogItem) => {
+    const dead = deadTitles()
+    dead.add(deadTitleKey(item))
+    // Cap the list: drop the oldest entries first (Sets keep
+    // insertion order).
+    while (dead.size > DEAD_TITLES_MAX) {
+      const first = dead.values().next().value
+      if (first === undefined) break
+      dead.delete(first)
+    }
+    saveDeadTitles(dead)
+    const drop = (list: CatalogItem[]) => list.filter((i) => !dead.has(deadTitleKey(i)))
+    setBrowseItems((prev) => drop(prev))
+    setAnimeItems((prev) => drop(prev))
+    setBrowseSearchResults((prev) => drop(prev))
+    setHomeResults((prev) => drop(prev))
+  }
+
   const openDetail = async (
     item: CatalogItem,
     initialSeason?: number,
@@ -3183,6 +3449,10 @@ export default function App() {
     setDetailOrigin(page)
     setDetailParked(false)
     setDescExpanded(false)
+    // A fresh title starts with no batch-download selection.
+    setDownloadEpisodeSelection(new Set())
+    setDownloadRetrySelection(new Set())
+    setSelectSeason(null)
     setDetails(null)
     setReleases([])
     setSubtitles([])
@@ -3289,7 +3559,11 @@ export default function App() {
 
     setDetailsLoading(true)
     try {
-      const d = await getMediaDetails(item.id.provider, item.id.value)
+      const prefetchKey = `${item.id.provider}:${item.id.value}`
+      const prefetched = detailPrefetchRef.current.get(prefetchKey)
+      detailPrefetchRef.current.delete(prefetchKey)
+      const d = await (prefetched ??
+        getMediaDetails(item.id.provider, item.id.value))
       if (detailSeq !== detailSeqRef.current) return
       setDetails(d)
       const isSeries = d.media_type === 'series' || d.seasons.length > 0
@@ -3317,7 +3591,64 @@ export default function App() {
         mediaType: d.media_type,
       })
     } catch (e) {
-      if (detailSeq === detailSeqRef.current) showToast(String(e))
+      if (detailSeq !== detailSeqRef.current) return
+      // Offline: nothing can be checked, and nothing may be marked
+      // dead on the strength of a dead connection.
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        showToast('You seem to be offline — try reopening this title when you are back online')
+        return
+      }
+      // Details failed (parse error, timeout, not found) — the title
+      // may still play from another provider. findAlternatives
+      // returns full details per match, so a hit makes the page
+      // playable from there instead of a dead card.
+      try {
+        const isSeriesCard = item.media_type === 'series'
+        const found = await findAlternatives(
+          item.title,
+          item.year,
+          item.media_type,
+          isSeriesCard ? 1 : 0,
+          isSeriesCard ? 1 : 0,
+        )
+        if (detailSeq !== detailSeqRef.current) return
+        const full =
+          found.find(
+            (c) => c.confidence >= 0.9 && c.releases.some((r) => !isPreviewRelease(r)),
+          ) ?? found.find((c) => c.releases.some((r) => !isPreviewRelease(r)))
+        if (full) {
+          const d2 = full.details
+          setDetails(d2)
+          const se2 = d2.media_type === 'series' ? (d2.seasons[0]?.number ?? 1) : 0
+          const ep2 =
+            d2.media_type === 'series' ? (d2.seasons[0]?.episodes[0]?.number ?? 1) : 0
+          setSelectedSeason(se2)
+          setSelectedEpisode(ep2)
+          const siblings2 = d2.dubs.map((x) => x.subject_id)
+          showToast(
+            `Found it on ${providerLabel(full.provider)} — ${providerLabel(item.id.provider)} couldn't load this title`,
+          )
+          loadStreams(full.provider, full.details.id.value, se2, ep2, siblings2, {
+            title: d2.title,
+            year: d2.year,
+            mediaType: d2.media_type,
+            autoSwitch: false,
+          })
+          return
+        }
+      } catch {
+        // Fall through to the dead-card path below.
+      }
+      // No provider has it. A transient failure (timeout, unreachable,
+      // rate limit) must not hide a good title — only a definitive
+      // miss drops the card from the lists.
+      const msg = String(e)
+      if (/cannot reach|timed out|rate limited|unavailable/i.test(msg)) {
+        showToast(msg)
+        return
+      }
+      markTitleDead(item)
+      showToast(`Couldn't load "${item.title}" on any provider — removed from the list`)
     } finally {
       if (detailSeq === detailSeqRef.current) setDetailsLoading(false)
     }
@@ -4081,7 +4412,10 @@ export default function App() {
     y: number
     tx: number
     ty: number
-    title: string
+    // Toast shown when the icon lands (single: "Download started:
+    // <title>"; batch: the plain summary, e.g. "Downloading 10
+    // episodes · 2 skipped — no downloadable source").
+    toast: string
     key: number
   } | null>(null)
 
@@ -4089,14 +4423,14 @@ export default function App() {
   // bottom nav (or the top nav on desktop) — the toast follows when
   // it lands. Declared before handleDownload, which calls it for
   // quiet (hold-to-download) starts.
-  const flyDownloadIcon = (title: string) => {
+  const flyDownloadIcon = (toast: string) => {
     // TEMP-DEBUG (post-1.1.0 fly fix): prove on-device whether the
     // fly fires at all and where it is aimed. Remove once confirmed.
     const target = document
       .querySelector('[aria-label="Downloads"]')
       ?.getBoundingClientRect()
     console.log('[fly-debug] flyDownloadIcon', {
-      title,
+      toast,
       targetFound: !!target,
       from: holdPointRef.current,
     })
@@ -4106,7 +4440,7 @@ export default function App() {
       x: window.innerWidth / 2,
       y: window.innerHeight / 2,
     }
-    setFlyIcon({ x: from.x, y: from.y, tx, ty, title, key: Date.now() })
+    setFlyIcon({ x: from.x, y: from.y, tx, ty, toast, key: Date.now() })
   }
 
   const handleDownload = async (
@@ -4151,7 +4485,7 @@ export default function App() {
           // Slide-to-download (item 2): no toast and no jump to the
           // Downloads page yet — the icon flies to the nav first and
           // the toast pops when it lands.
-          flyDownloadIcon(details.title)
+          flyDownloadIcon(`Download started: ${details.title}`)
         } else {
           showToast(`Download started: ${item.title}`)
         }
@@ -4804,7 +5138,10 @@ export default function App() {
         return
       }
       if (e.key === 'Escape') {
-        if (downloadSheetOpen) setDownloadSheetOpen(false)
+        if (downloadSheetOpen) {
+          batchCancelRef.current = true
+          setDownloadSheetOpen(false)
+        }
       else if (confirmAction) { confirmAction.onCancel?.(); setConfirmAction(null) }
         else if (magnetNoApp) setMagnetNoApp(false)
         else if (drawerOpen) setDrawerOpen(false)
@@ -4876,6 +5213,29 @@ export default function App() {
 
   const openDetailRef = useRef(openDetail)
   openDetailRef.current = openDetail
+  const prefetchDetailRef = useRef((item: CatalogItem) => {
+    if (detailPrefetchTimerRef.current !== null) {
+      window.clearTimeout(detailPrefetchTimerRef.current)
+    }
+    detailPrefetchTimerRef.current = window.setTimeout(() => {
+      detailPrefetchTimerRef.current = null
+      const key = `${item.id.provider}:${item.id.value}`
+      if (!detailPrefetchRef.current.has(key)) {
+        const req = getMediaDetails(item.id.provider, item.id.value)
+        // A failed prefetch must never surface; openDetail re-fetches
+        // fresh if the consumed promise rejects... it cannot, so drop
+        // the entry on failure instead of caching the rejection.
+        req.catch(() => detailPrefetchRef.current.delete(key))
+        detailPrefetchRef.current.set(key, req)
+      }
+    }, 90)
+  })
+  const cancelPrefetchRef = useRef(() => {
+    if (detailPrefetchTimerRef.current !== null) {
+      window.clearTimeout(detailPrefetchTimerRef.current)
+      detailPrefetchTimerRef.current = null
+    }
+  })
   const handleToggleFavItemRef = useRef(handleToggleFavoriteItem)
   handleToggleFavItemRef.current = handleToggleFavoriteItem
   const isFavItemRef = useRef(isFavoriteItem)
@@ -4894,6 +5254,9 @@ export default function App() {
           whileHover={{ y: -5, scale: 1.02 }}
           whileTap={{ scale: 0.98 }}
           onClick={() => openDetailRef.current(item)}
+          onPointerDown={() => prefetchDetailRef.current(item)}
+          onPointerCancel={() => cancelPrefetchRef.current()}
+          onPointerLeave={() => cancelPrefetchRef.current()}
           className="group row-card poster-specular-frame relative aspect-2/3 rounded-[22px] overflow-hidden text-left shadow-2xl"
         >
           <PosterArt
@@ -4921,19 +5284,9 @@ export default function App() {
           <div
             className="absolute bottom-2.5 right-2.5 z-10"
             onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
           >
-            <GlassDropdownMenu over="center" tempo="quick">
-              <GlassButtonGroup size="sm" className="bg-neutral-900 text-white">
-                <GlassDropdownMenuTrigger asChild>
-                  <GlassButtonGroupItem
-                    aria-label={`More options for ${item.title}`}
-                    className="px-0"
-                  >
-                    <MoreHorizontal className="w-4 h-4" />
-                  </GlassButtonGroupItem>
-                </GlassDropdownMenuTrigger>
-              </GlassButtonGroup>
-              <GlassDropdownMenuContent>
+            <CardGlassMenu label={`More options for ${item.title}`}>
                 <GlassDropdownMenuItem
                   onSelect={() => void openDetailRef.current(item, undefined, undefined, 'play')}
                 >
@@ -4967,8 +5320,7 @@ export default function App() {
                     ? 'Remove from favourites'
                     : 'Add to favourites'}
                 </GlassDropdownMenuItem>
-              </GlassDropdownMenuContent>
-            </GlassDropdownMenu>
+            </CardGlassMenu>
           </div>
         </motion.button>
       )),
@@ -4981,6 +5333,7 @@ export default function App() {
   )
 
   const navigateTo = (target: Page) => {
+    setNavHidden(false)
     if (selectedCatalog) {
       if (detailParked) {
         // Parked on another tab: returning to the origin tab unparks
@@ -5124,6 +5477,12 @@ export default function App() {
 
   const activeSeasons = details?.seasons ?? []
   const currentSeasonObj = activeSeasons.find((s) => s.number === selectedSeason) ?? activeSeasons[0]
+  // Season browsed inside the download sheet's episode picker:
+  // ticking episodes from another season must not change the
+  // playing episode or reload its streams.
+  const downloadSeasonObj =
+    activeSeasons.find((s) => s.number === (selectSeason ?? selectedSeason)) ??
+    currentSeasonObj
 
   // Detail-page picker rows (provider / quality / audio / captions).
   // Provider options: the serving provider plus every alternative found
@@ -5238,12 +5597,47 @@ export default function App() {
     ),
   ]
 
+  // Episodes ticked inside the download sheet (series only). The
+  // default tick is the current episode alone, so a plain single
+  // download behaves exactly as before; ticking more episodes (or
+  // one different episode) switches the slide to the batch queue.
+  const downloadTotalEps = activeSeasons.reduce((n, s) => n + s.episodes.length, 0)
+  const showEpisodePicker = downloadTotalEps > 1
+  const downloadEps = [...downloadEpisodeSelection]
+    .map((k) => {
+      const [season, episode] = k.split(':').map(Number)
+      return { season, episode }
+    })
+    .sort((a, b) => a.season - b.season || a.episode - b.episode)
+  const downloadEpCount = downloadEps.length
+  const downloadSingleCurrent =
+    downloadEpCount === 1 &&
+    downloadEps[0].season === selectedSeason &&
+    downloadEps[0].episode === selectedEpisode
+  const downloadIsBatch =
+    (details?.seasons.length ?? 0) > 0 && downloadEpCount > 0 && !downloadSingleCurrent
+  // Header count freezes while a batch queues (selection itself is
+  // only re-initialised on the next open).
+  const sheetEpCount = batchProgress?.total ?? downloadEpCount
+
   const openDownloadSheet = () => {
     if (!details) {
       showToast('Select a stream source first')
       return
     }
+    // Pre-tick episodes inside the sheet: leftovers a batch skipped
+    // (retry), else just the current episode.
+    if (details.seasons.length > 0) {
+      setDownloadEpisodeSelection(
+        downloadRetrySelection.size > 0
+          ? new Set(downloadRetrySelection)
+          : new Set([`${selectedSeason}:${selectedEpisode}`]),
+      )
+      setSelectSeason(selectedSeason)
+    }
     // Best downloadable source preselected; blocked ones never are.
+    // With several episodes ticked this pick is the preference
+    // (provider / quality / language) applied to each of them.
     const best = downloadableOptions[0] ?? null
     setDownloadPick(best ? { key: best.key, cand: best.cand, rel: best.rel } : null)
     setDownloadLang(null)
@@ -5252,8 +5646,218 @@ export default function App() {
     setDownloadSheetOpen(true)
   }
 
+  // Batch download: check each selected episode one by one (never a
+  // burst of provider calls — that is what earns a 429), pick the
+  // downloadable source closest to the sheet choice, and queue it
+  // through startDownload, the same command/queue single downloads
+  // use. Episodes with no downloadable source are skipped and named
+  // in the summary — the batch never fails silently as a whole.
+  const runBatchDownload = async (
+    eps: { season: number; episode: number }[],
+    pick: { cand: SwitchCandidate | null; rel: Release } | null,
+  ) => {
+    if (!details || batchProgress) return
+    if (!inTauri) {
+      showToast('Launch via Tauri to download media')
+      return
+    }
+    batchCancelRef.current = false
+    const seqAtStart = detailSeqRef.current
+    const title = details.title
+    const poster = details.poster_url ?? null
+    const siblings = details.dubs.map((x) => x.subject_id)
+    const prefProvider = pick ? (pick.cand?.provider ?? servedBy) : null
+    const prefQuality = pick?.rel.quality ?? null
+    // An explicitly tapped language chip is a requirement; the
+    // preselected source's language is only a preference.
+    const requiredLanguage = downloadLang
+    const prefLanguage = downloadLang ?? pick?.rel.language ?? null
+    const currentPool: { provider: string; rel: Release }[] = [
+      ...releases.map((rel) => ({ provider: servedBy as string, rel })),
+      ...providerOptions.flatMap((cand) =>
+        cand.releases.map((rel) => ({ provider: cand.provider as string, rel })),
+      ),
+    ]
+    const epLabel = (se: number, ep: number) =>
+      `S${String(se).padStart(2, '0')}E${String(ep).padStart(2, '0')}`
+    let started = 0
+    let already = 0
+    let checked = 0
+    let totalBytes = 0
+    let sizesKnown = 0
+    const skippedNoSource: string[] = []
+    const failedToStart: string[] = []
+    const doneKeys = new Set<string>()
+    setBatchProgress({ done: 0, total: eps.length, started: 0, skipped: 0 })
+    for (const { season, episode } of eps) {
+      if (batchCancelRef.current) break
+      let pool: { provider: string; rel: Release }[] = []
+      try {
+        if (season === selectedSeason && episode === selectedEpisode) {
+          pool = currentPool
+        } else {
+          // Same fetch an episode tap makes, auto-switch included,
+          // so an episode that is preview-only on one provider can
+          // still come from another.
+          const res = await getEpisodeStreams(
+            details.id.provider,
+            details.id.value,
+            season,
+            episode,
+            siblings,
+            {
+              title: details.title,
+              year: details.year,
+              mediaType: details.media_type,
+              autoSwitch,
+            },
+          )
+          pool = [
+            ...res.releases.map((rel) => ({ provider: res.served_by as string, rel })),
+            ...(res.alternatives ?? []).flatMap((cand) =>
+              cand.releases.map((rel) => ({ provider: cand.provider as string, rel })),
+            ),
+          ]
+        }
+      } catch {
+        pool = []
+      }
+      const seen = new Set<string>()
+      const candidates = pool
+        .filter((o) => downloadBlockReason(o.rel, isAndroid) === null)
+        .filter((o) => !requiredLanguage || o.rel.language === requiredLanguage)
+        .filter((o) => {
+          const key = `${o.rel.mirrors[0]?.resolver_url ?? ''}|${o.rel.filename}`
+          if (seen.has(key)) return false
+          seen.add(key)
+          return true
+        })
+        .sort((a, b) => {
+          const match = (o: { provider: string; rel: Release }) =>
+            (prefProvider && o.provider === prefProvider ? 4 : 0) +
+            (prefLanguage && o.rel.language === prefLanguage ? 2 : 0) +
+            (prefQuality && o.rel.quality === prefQuality ? 1 : 0)
+          return match(b) - match(a) || sourceScore(b.rel) - sourceScore(a.rel)
+        })
+      if (candidates.length === 0) {
+        skippedNoSource.push(epLabel(season, episode))
+      } else {
+        // Try the best source, then the next ones — one dead mirror
+        // must not lose the episode (same idea as single download's
+        // recovery, without its dialogs).
+        let queued = false
+        for (const cand of candidates.slice(0, 3)) {
+          if (batchCancelRef.current) break
+          try {
+            const item = await startDownload({
+              provider: cand.provider,
+              title,
+              is_series: true,
+              season,
+              episode,
+              release: cand.rel,
+              cover_url: poster,
+            })
+            if (item.status === 'Completed') already += 1
+            else {
+              started += 1
+              if (cand.rel.size_bytes) {
+                totalBytes += cand.rel.size_bytes
+                sizesKnown += 1
+              }
+            }
+            doneKeys.add(`${season}:${episode}`)
+            queued = true
+            break
+          } catch {
+            // fall through to the next candidate
+          }
+        }
+        if (!queued && !batchCancelRef.current) {
+          failedToStart.push(epLabel(season, episode))
+        }
+      }
+      checked += 1
+      setBatchProgress({
+        done: checked,
+        total: eps.length,
+        started,
+        skipped: skippedNoSource.length + failedToStart.length,
+      })
+      // Badge count grows as episodes queue, even with the sheet up.
+      void getDownloads().then(setDownloads).catch(() => {})
+    }
+    const remaining = eps.length - checked
+    setBatchProgress(null)
+    setDownloadSheetOpen(false)
+    // Skipped and unreached episodes stay ticked for a retry: they
+    // are pre-ticked next time the download sheet opens on this
+    // title. Started / already-downloaded ones drop out.
+    if (detailSeqRef.current === seqAtStart) {
+      setDownloadRetrySelection(
+        new Set(
+          eps
+            .map((e) => `${e.season}:${e.episode}`)
+            .filter((k) => !doneKeys.has(k)),
+        ),
+      )
+    }
+    void getDownloads().then(setDownloads).catch(() => {})
+    const parts: string[] = []
+    if (started > 0) {
+      parts.push(
+        `Downloading ${started} episode${started === 1 ? '' : 's'}` +
+          // Total size only when every started episode reported a
+          // real size — never an invented number.
+          (sizesKnown === started && totalBytes > 0
+            ? ` · ${formatBytes(totalBytes)} total`
+            : ''),
+      )
+    }
+    if (already > 0) parts.push(`${already} already downloaded`)
+    if (skippedNoSource.length > 0) {
+      parts.push(
+        skippedNoSource.length <= 4
+          ? `Skipped ${skippedNoSource.join(', ')} — no downloadable source`
+          : `${skippedNoSource.length} skipped — no downloadable source`,
+      )
+    }
+    if (failedToStart.length > 0) {
+      parts.push(
+        failedToStart.length <= 4
+          ? `Couldn't start ${failedToStart.join(', ')}`
+          : `${failedToStart.length} episodes couldn't start`,
+      )
+    }
+    if (remaining > 0) parts.push(`Stopped before ${remaining} episode${remaining === 1 ? '' : 's'}`)
+    const summary =
+      parts.length > 0 ? parts.join(' · ') : 'No episodes were downloaded'
+    if (started > 0) {
+      flyDownloadIcon(summary)
+      if (sizesKnown === started && totalBytes > 0) {
+        notifyLargeOnMobileData(totalBytes)
+      }
+    } else {
+      showToast(summary)
+    }
+  }
+
   const confirmDownloadPick = () => {
+    if (downloadIsBatch) {
+      // Batch: the sheet stays open with visible progress while
+      // episodes are checked and queued one by one. A null pick is
+      // allowed here — the current episode may have no downloadable
+      // source while others do; each is checked on its own.
+      if (downloadPick && downloadBlockReason(downloadPick.rel, isAndroid) !== null) return
+      void runBatchDownload(downloadEps, downloadPick)
+      return
+    }
+    // Every episode unticked: nothing to download (the slide is
+    // hidden in that state; this is belt-and-braces).
+    if (showEpisodePicker && downloadEpCount === 0) return
     if (!downloadPick) return
+    // A started single download consumes any leftover retry ticks.
+    setDownloadRetrySelection(new Set())
     const { cand, rel } = downloadPick
     if (downloadBlockReason(rel, isAndroid) !== null) return
     // Post-1.1.0 fix: the slide's tick needs ~0.47s to draw, but
@@ -5320,6 +5924,7 @@ export default function App() {
   }
 
   return (
+    <MotionConfig reducedMotion="user">
     <div
       style={visualViewportHeight ? { height: `${visualViewportHeight}px` } : undefined}
       className="h-dvh w-full flex flex-col linear-canvas text-[#F7F8F8] overflow-hidden select-none relative"
@@ -5393,7 +5998,11 @@ export default function App() {
           keyboardOpen ? 'hidden sm:flex' : 'flex'
         }`}
       >
-        <div className="pointer-events-auto flex items-center gap-2">
+        <div
+          className={`pointer-events-auto flex items-center gap-2 transition-transform duration-200 ${
+            navHidden ? 'translate-y-[140%] sm:translate-y-0 pointer-events-none sm:pointer-events-auto' : ''
+          }`}
+        >
           <GlassTabs
             aria-label="Main navigation"
             size="lg"
@@ -5405,7 +6014,7 @@ export default function App() {
               icon: item.icon,
               'aria-label': item.label,
             }))}
-            className="bg-[#0B0D12]/65! backdrop-blur-md border border-white/16 shadow-[0_14px_40px_rgba(0,0,0,0.55)] max-w-full"
+            className="bg-[#0B0D12]/65! border border-white/16 shadow-[0_14px_40px_rgba(0,0,0,0.55)] max-w-full"
           />
           {/* beUI magnetic button: pulls toward the cursor on desktop
               (off on touch / reduced motion), spring press on tap. */}
@@ -5425,9 +6034,19 @@ export default function App() {
       {/* Main Content Area */}
       <main
         onScroll={(e) => {
+          const y = e.currentTarget.scrollTop
           if (page === 'browse' && !selectedCatalog) {
-            browseScrollRef.current[browseFilter] = e.currentTarget.scrollTop
+            browseScrollRef.current[browseFilter] = y
           }
+          const last = lastMainScrollYRef.current
+          if (y < 80) {
+            if (navHidden) setNavHidden(false)
+          } else if (y > last + 24 && y > 160) {
+            if (!navHidden) setNavHidden(true)
+          } else if (y < last - 24) {
+            if (navHidden) setNavHidden(false)
+          }
+          lastMainScrollYRef.current = y
         }}
         className={`flex-1 overflow-y-auto overflow-x-clip px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] sm:pt-0 relative z-10 ${
           mobileSearchActive ? 'pb-3 sm:pb-10' : 'pb-[calc(8.5rem+env(safe-area-inset-bottom))] sm:pb-10'
@@ -5465,7 +6084,7 @@ export default function App() {
                   <GlassButton
                     material="tinted"
                     size="lg"
-                    onClick={openDownloadSheet}
+                    onClick={() => openDownloadSheet()}
                     aria-label="Download options"
                     className="w-12 !px-0 bg-neutral-900 text-white"
                   >
@@ -5573,22 +6192,24 @@ export default function App() {
                         popup (same sheet style as the source picker),
                         so a long series no longer eats the page. */}
                     {activeSeasons.length > 0 && (
-                      <button
-                        onClick={() => setEpisodesOpen(true)}
-                        className="mt-5 w-fit max-w-full min-w-0 bg-neutral-900 text-white rounded-[14px] border border-white/12 px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-white/8 transition-colors"
-                      >
-                        <span className="flex items-center gap-2 min-w-0">
-                          <span className="text-xs font-medium shrink-0">Episodes</span>
-                          <span className="text-xs text-[#8A8F98] truncate">
-                            · S{String(selectedSeason).padStart(2, '0')} · E
-                            {String(selectedEpisode).padStart(2, '0')}
-                            {currentSeasonObj
-                              ? ` · ${currentSeasonObj.episodes.length} episodes`
-                              : ''}
+                      <div className="mt-5 flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+                        <button
+                          onClick={() => setEpisodesOpen(true)}
+                          className="w-fit max-w-full min-w-0 bg-neutral-900 text-white rounded-[14px] border border-white/12 px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-white/8 transition-colors"
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <span className="text-xs font-medium shrink-0">Episodes</span>
+                            <span className="text-xs text-[#8A8F98] truncate">
+                              · S{String(selectedSeason).padStart(2, '0')} · E
+                              {String(selectedEpisode).padStart(2, '0')}
+                              {currentSeasonObj
+                                ? ` · ${currentSeasonObj.episodes.length} episodes`
+                                : ''}
+                            </span>
                           </span>
-                        </span>
-                        <ChevronDown className="w-4 h-4 shrink-0 text-[#8A8F98]" />
-                      </button>
+                          <ChevronDown className="w-4 h-4 shrink-0 text-[#8A8F98]" />
+                        </button>
+                      </div>
                     )}
 
                     {/* Best suggestion, ABOVE Play: which provider and
@@ -5699,11 +6320,17 @@ export default function App() {
                       <MoreHorizontal className="w-4 h-4 shrink-0" />
                       <span className="truncate">
                         Sources
-                        <span className="font-normal text-[#8A8F98]">
-                          {' '}
-                          · {providerLabel(servedBy)}
-                          {currentAudio ? ` · ${currentAudio}` : ''}
-                        </span>
+                        {/* The provider is shown only once details
+                            loaded — before that it is just the card's
+                            provider, unverified, and the pill must not
+                            claim a source that was never confirmed. */}
+                        {details && (
+                          <span className="font-normal text-[#8A8F98]">
+                            {' '}
+                            · {providerLabel(servedBy)}
+                            {currentAudio ? ` · ${currentAudio}` : ''}
+                          </span>
+                        )}
                       </span>
                       {/* Chevron: it must read at a glance as "change
                           the source here" (final item 8 guardrail) —
@@ -5758,21 +6385,7 @@ export default function App() {
                     {torrentActive && (
                       <div className="mt-4 rounded-[14px] border border-white/12 bg-white/4 px-4 py-3 flex flex-wrap items-center gap-3">
                         <PillLoader />
-                        <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
-                          Torrent stream active
-                          {torrentStatus?.file_name ? ` — ${torrentStatus.file_name}` : ''}
-                          {torrentStatus?.file_size_bytes
-                            ? ` · ${formatBytes(torrentStatus.downloaded_bytes)} of ${formatBytes(torrentStatus.file_size_bytes)}`
-                            : torrentStatus
-                              ? ` · ${formatBytes(torrentStatus.downloaded_bytes)} downloaded`
-                              : ''}
-                          {torrentStatus && torrentStatus.download_speed_bps > 0
-                            ? ` · ${formatBytes(torrentStatus.download_speed_bps)}/s`
-                            : ''}
-                          {torrentStatus && torrentStatus.peers_connected > 0
-                            ? ` · ${torrentStatus.peers_connected} peers`
-                            : ''}
-                        </p>
+                        <TorrentActiveSummary formatBytes={formatBytes} />
                         <GlassButton
                           size="sm"
                           material="tinted"
@@ -6088,7 +6701,7 @@ export default function App() {
                           </p>
                         )}
                         {selectedRelease && !isPreviewRelease(selectedRelease) && (
-                          <GlassButton size="sm" onClick={openDownloadSheet}>
+                          <GlassButton size="sm" onClick={() => openDownloadSheet()}>
                             Download full {selectedRelease.quality ?? 'copy'}
                           </GlassButton>
                         )}
@@ -6680,7 +7293,9 @@ export default function App() {
                 animate={{ opacity: 1, x: 0 }}
                 transition={SPRING_SOFT}
               >
-              {browseLoading || animeLoading || (browseSearching && browseQuery.trim()) ? (
+              {(browseLoading && browseItems.length === 0) ||
+              (animeLoading && animeItems.length === 0) ||
+              (browseSearching && browseQuery.trim() && browseSearchResults.length === 0) ? (
               /* Bug 6: a real loading state — skeleton cards + text, so the
                  page never sits blank while the catalog loads. */
               <div className="space-y-4">
@@ -8059,6 +8674,7 @@ export default function App() {
                     <span className="text-xs font-medium text-white">Episodes</span>
                     <button
                       onClick={() => setEpisodesOpen(false)}
+                      aria-label="Close episodes"
                       className="text-[#8A8F98] hover:text-white transition-colors"
                     >
                       <X className="w-4 h-4" />
@@ -8096,23 +8712,28 @@ export default function App() {
                           {currentSeasonObj.episodes.length} episodes
                         </p>
                         <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">
-                          {currentSeasonObj.episodes.map((ep) => (
-                            <button
-                              key={ep.number}
-                              onClick={() => {
-                                handleEpisodeSelect(currentSeasonObj.number, ep.number)
-                                setEpisodesOpen(false)
-                              }}
-                              title={ep.title ?? `Episode ${ep.number}`}
-                              className={`px-2.5 py-1 rounded-[10px] text-[11px] font-mono transition-colors ${
-                                selectedEpisode === ep.number
-                                  ? 'bg-white/20 text-white border border-white/[0.28]'
-                                  : 'bg-white/4 text-[#8A8F98] hover:text-white'
-                              }`}
-                            >
-                              E{String(ep.number).padStart(2, '0')}
-                            </button>
-                          ))}
+                          {currentSeasonObj.episodes.map((ep) => {
+                            const isCurrent =
+                              selectedSeason === currentSeasonObj.number &&
+                              selectedEpisode === ep.number
+                            return (
+                              <button
+                                key={ep.number}
+                                onClick={() => {
+                                  handleEpisodeSelect(currentSeasonObj.number, ep.number)
+                                  setEpisodesOpen(false)
+                                }}
+                                title={ep.title ?? `Episode ${ep.number}`}
+                                className={`px-2.5 py-1 rounded-[10px] text-[11px] font-mono transition-colors inline-flex items-center gap-1 ${
+                                  isCurrent
+                                    ? 'bg-white/20 text-white border border-white/[0.28]'
+                                    : 'bg-white/4 text-[#8A8F98] hover:text-white border border-transparent'
+                                }`}
+                              >
+                                E{String(ep.number).padStart(2, '0')}
+                              </button>
+                            )
+                          })}
                         </div>
                       </div>
                     )}
@@ -8146,9 +8767,9 @@ export default function App() {
             }}
             transition={{ duration: 0.9, times: [0, 0.25, 0.85, 1], ease: 'easeInOut' }}
             onAnimationComplete={() => {
-              const title = flyIcon.title
+              const toast = flyIcon.toast
               setFlyIcon(null)
-              showToast(`Download started: ${title}`)
+              showToast(toast)
             }}
           >
             <span className="w-11 h-11 rounded-full bg-white text-[#08090A] flex items-center justify-center shadow-2xl">
@@ -8296,21 +8917,7 @@ export default function App() {
                 </>
               ) : (
                 <>
-                  <div className="flex items-center justify-center gap-2">
-                    <span className="inline-block w-3.5 h-3.5 rounded-full border-2 border-white/25 border-t-white animate-spin" />
-                    <p className="text-sm font-medium text-white">
-                      {torrentStatus && (torrentStatus.download_speed_bps > 0 || torrentStatus.downloaded_bytes > 0)
-                        ? 'Buffering stream…'
-                        : torrentStatus && (torrentStatus.peers_connected > 0 || torrentStatus.peers_seen > 0)
-                          ? 'Connecting to peers…'
-                          : 'Finding peers…'}
-                    </p>
-                  </div>
-                  <p className="mt-2 font-mono text-[11px] text-[#8A8F98]">
-                    {torrentStatus && (torrentStatus.peers_connected > 0 || torrentStatus.downloaded_bytes > 0)
-                      ? `${torrentStatus.peers_connected} peer${torrentStatus.peers_connected === 1 ? '' : 's'} · ${formatBytes(torrentStatus.download_speed_bps)}/s · ${formatBytes(torrentStatus.downloaded_bytes)} buffered`
-                      : `Checking trackers & DHT · ${torrentStartElapsed}s`}
-                  </p>
+                  <TorrentModalProgress formatBytes={formatBytes} />
                   <GlassButton
                     size="lg"
                     material="tinted"
@@ -8421,24 +9028,11 @@ export default function App() {
               >
                 <Play className="w-5 h-5 fill-current ml-0.5" />
               </span>
-              <span className="relative z-10 overflow-hidden text-left">
-                <span className="block pl-3 text-sm font-semibold text-white whitespace-nowrap leading-tight">
-                  {torrentReady
-                    ? 'Ready to play'
-                    : torrentStatus && (torrentStatus.download_speed_bps > 0 || torrentStatus.downloaded_bytes > 0)
-                      ? 'Buffering torrent…'
-                      : torrentStatus && (torrentStatus.peers_connected > 0 || torrentStatus.peers_seen > 0)
-                        ? 'Connecting to peers…'
-                        : 'Finding peers…'}
-                </span>
-                <span className="block pl-3 text-xs text-[#A0A5B0] truncate max-w-[180px] leading-tight">
-                  {torrentReady
-                    ? torrentTitle || 'Tap to start playback'
-                    : torrentStatus && (torrentStatus.peers_connected > 0 || torrentStatus.downloaded_bytes > 0)
-                      ? `${torrentStatus.peers_connected} peer${torrentStatus.peers_connected === 1 ? '' : 's'} · ${formatBytes(torrentStatus.download_speed_bps)}/s`
-                      : torrentTitle || 'Tap for options'}
-                </span>
-              </span>
+              <TorrentPillProgress
+                torrentReady={torrentReady}
+                torrentTitle={torrentTitle}
+                formatBytes={formatBytes}
+              />
             </GlassButton>
           </motion.div>
         )}
@@ -8500,8 +9094,10 @@ export default function App() {
 
       {/* Download options: nothing starts until the user picks
           provider / quality / language / size / captions here and
-          taps the big Download button. Blocked sources are folded
-          and disabled with their reason — never selectable. */}
+          slides to download. On a series the episodes to download
+          are ticked in this same sheet (default: current episode
+          only). Blocked sources are folded and disabled with their
+          reason — never selectable. */}
       <AnimatePresence>
         {downloadSheetOpen && details && (
           <motion.div
@@ -8510,7 +9106,12 @@ export default function App() {
             exit={{ opacity: 0 }}
             transition={{ duration: 0.18 }}
             className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 px-3 pb-3 sm:px-4 sm:pb-8"
-            onClick={() => setDownloadSheetOpen(false)}
+            onClick={() => {
+              // Closing mid-batch stops adding more episodes; ones
+              // already queued keep downloading.
+              batchCancelRef.current = true
+              setDownloadSheetOpen(false)
+            }}
           >
             <motion.div
               {...MODAL_TRANSITION}
@@ -8522,16 +9123,25 @@ export default function App() {
               <GlassCard className="w-full max-h-[86dvh] rounded-[26px] flex flex-col">
               <div className="px-5 pt-5 pb-3 flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <p className="text-base font-semibold text-white">Download</p>
+                  <p className="text-base font-semibold text-white">
+                    {sheetEpCount > 1 ? `Download ${sheetEpCount} episodes` : 'Download'}
+                  </p>
                   <p className="text-xs text-[#8A8F98] truncate mt-0.5">
                     {details.title}
-                    {details.seasons.length > 0
-                      ? ` · S${selectedSeason} E${selectedEpisode}`
-                      : ''}
+                    {downloadEpCount > 1
+                      ? ' · quality and language below are used for each episode'
+                      : downloadEpCount === 1
+                        ? ` · S${downloadEps[0].season} E${downloadEps[0].episode}`
+                        : details.seasons.length > 0
+                          ? ` · S${selectedSeason} E${selectedEpisode}`
+                          : ''}
                   </p>
                 </div>
                 <button
-                  onClick={() => setDownloadSheetOpen(false)}
+                  onClick={() => {
+                    batchCancelRef.current = true
+                    setDownloadSheetOpen(false)
+                  }}
                   aria-label="Close download options"
                   className="w-8 h-8 rounded-full bg-white/6 border border-white/10 flex items-center justify-center text-zinc-300 hover:text-white shrink-0"
                 >
@@ -8566,13 +9176,20 @@ export default function App() {
                 </div>
               )}
 
-              <div className="px-3 pb-2 overflow-y-auto min-h-0">
+              <div
+                className={`px-3 pb-2 overflow-y-auto min-h-0 ${batchProgress ? 'pointer-events-none opacity-60' : ''}`}
+              >
                 {downloadableOptions.length === 0 ? (
                   <p className="px-2 py-4 text-sm text-zinc-200 leading-relaxed">
-                    Download not available for this title right now.
-                    {blockedOptions.length > 0
-                      ? ' The sources found can only be streamed — see why below.'
-                      : ' No sources were found yet.'}
+                    {downloadIsBatch
+                      ? 'No downloadable source for the current episode. Each selected episode will be checked on its own — episodes with no downloadable source will be skipped.'
+                      : showEpisodePicker
+                        ? 'No downloadable source for this episode. Tick other episodes below — each will be checked on its own, and ones with no downloadable source will be skipped.'
+                        : `Download not available for this title right now.${
+                            blockedOptions.length > 0
+                              ? ' The sources found can only be streamed — see why below.'
+                              : ' No sources were found yet.'
+                          }`}
                   </p>
                 ) : (
                   (() => {
@@ -8687,6 +9304,132 @@ export default function App() {
                   </p>
                 )}
 
+                {/* Episodes to download, ticked in this same sheet
+                    (user, 2026-12-17 evening — inside the download
+                    menu, not outside it). Default tick is the
+                    current episode only. The chip grid caps its own
+                    height and scrolls, so the slide below stays
+                    pinned and reachable however many episodes the
+                    season has. Browsing seasons here never changes
+                    the playing episode. */}
+                {showEpisodePicker && (
+                  <div className="mt-4 px-2">
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <p className="font-mono text-[10px] uppercase tracking-wider text-[#8A8F98]">
+                        Episodes
+                      </p>
+                      <span className="text-[11px] text-[#8A8F98]">
+                        {downloadEpCount} selected
+                      </span>
+                    </div>
+                    {activeSeasons.length > 1 && (
+                      <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full mb-2.5">
+                        {activeSeasons.map((s) => {
+                          const tickedInSeason = s.episodes.filter((ep) =>
+                            downloadEpisodeSelection.has(`${s.number}:${ep.number}`),
+                          ).length
+                          return (
+                            <button
+                              key={s.number}
+                              onClick={() => setSelectSeason(s.number)}
+                              className={`px-3 py-1 rounded-full text-xs font-mono transition-colors ${
+                                downloadSeasonObj?.number === s.number
+                                  ? 'bg-white text-[#08090A] font-medium'
+                                  : 'bg-white/6 text-[#8A8F98] hover:text-white'
+                              }`}
+                            >
+                              S{String(s.number).padStart(2, '0')}
+                              {tickedInSeason > 0 ? ` · ${tickedInSeason}✓` : ''}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                    {downloadSeasonObj && (
+                      <>
+                        <p className="font-mono text-[10px] uppercase tracking-wider text-[#8A8F98] mb-2">
+                          S{String(downloadSeasonObj.number).padStart(2, '0')} ·{' '}
+                          {downloadSeasonObj.episodes.length} episodes
+                        </p>
+                        <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full max-h-36 overflow-y-auto pr-0.5">
+                          {downloadSeasonObj.episodes.map((ep) => {
+                            const key = `${downloadSeasonObj.number}:${ep.number}`
+                            const ticked = downloadEpisodeSelection.has(key)
+                            const isCurrent =
+                              selectedSeason === downloadSeasonObj.number &&
+                              selectedEpisode === ep.number
+                            return (
+                              <button
+                                key={ep.number}
+                                onClick={() =>
+                                  setDownloadEpisodeSelection((prev) => {
+                                    const next = new Set(prev)
+                                    if (next.has(key)) next.delete(key)
+                                    else next.add(key)
+                                    return next
+                                  })
+                                }
+                                aria-pressed={ticked}
+                                title={ep.title ?? `Episode ${ep.number}`}
+                                className={`px-2.5 py-1 rounded-[10px] text-[11px] font-mono transition-colors inline-flex items-center gap-1 ${
+                                  ticked
+                                    ? 'bg-white text-[#08090A] font-semibold border border-white'
+                                    : isCurrent
+                                      ? 'bg-white/20 text-white border border-white/[0.28]'
+                                      : 'bg-white/4 text-[#8A8F98] hover:text-white border border-transparent'
+                                }`}
+                              >
+                                {ticked && <Check className="w-3 h-3 shrink-0" />}
+                                E{String(ep.number).padStart(2, '0')}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </>
+                    )}
+                    <div className="flex flex-wrap items-center gap-1.5 mt-2.5">
+                      <button
+                        onClick={() => {
+                          if (!downloadSeasonObj) return
+                          setDownloadEpisodeSelection((prev) => {
+                            const next = new Set(prev)
+                            for (const ep of downloadSeasonObj.episodes) {
+                              next.add(`${downloadSeasonObj.number}:${ep.number}`)
+                            }
+                            return next
+                          })
+                        }}
+                        className="h-8 px-3 rounded-full bg-white/6 border border-white/10 text-[11px] text-zinc-200 hover:bg-white/10 transition-colors"
+                      >
+                        Select season
+                      </button>
+                      {activeSeasons.length > 1 && (
+                        <button
+                          onClick={() =>
+                            setDownloadEpisodeSelection(
+                              new Set(
+                                activeSeasons.flatMap((s) =>
+                                  s.episodes.map((ep) => `${s.number}:${ep.number}`),
+                                ),
+                              ),
+                            )
+                          }
+                          className="h-8 px-3 rounded-full bg-white/6 border border-white/10 text-[11px] text-zinc-200 hover:bg-white/10 transition-colors"
+                        >
+                          Select all seasons
+                        </button>
+                      )}
+                      <button
+                        onClick={() => setDownloadEpisodeSelection(new Set())}
+                        disabled={downloadEpCount === 0}
+                        className="h-8 px-3 rounded-full bg-white/6 border border-white/10 text-[11px] text-zinc-200 hover:bg-white/10 transition-colors disabled:opacity-40"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {blockedOptions.length > 0 && (
                   <div className="mt-2">
                     <button
@@ -8737,11 +9480,19 @@ export default function App() {
                     {providerLabel(downloadPick.cand?.provider ?? servedBy)} ·{' '}
                     {downloadPick.rel.quality ?? 'Auto'} ·{' '}
                     {downloadPick.rel.size_bytes
-                      ? formatBytes(downloadPick.rel.size_bytes)
+                      ? downloadEpCount > 1
+                        ? `${formatBytes(downloadPick.rel.size_bytes)} per episode`
+                        : formatBytes(downloadPick.rel.size_bytes)
                       : 'Size unknown'}
                     {downloadPick.rel.language
                       ? ` · ${downloadPick.rel.language}`
                       : ''}
+                  </p>
+                )}
+                {downloadEpCount > 1 && !batchProgress && (
+                  <p className="text-[11px] text-[#8A8F98] text-center leading-relaxed mb-2.5">
+                    Episodes with no downloadable source are skipped and named
+                    at the end.
                   </p>
                 )}
                 {/* beUI magnetic button: the sheet's primary action. */}
@@ -8753,11 +9504,32 @@ export default function App() {
                     the way across, so a stray tap can't start a
                     download. The icon flies from the slide's end to
                     the Downloads nav icon when it lands. */}
-                {downloadPick ? (
+                {batchProgress ? (
+                  <div className="flex flex-col items-center gap-2 py-1">
+                    <PillLoader
+                      inline
+                      label={`Adding episodes… ${batchProgress.done} of ${batchProgress.total} checked`}
+                    />
+                    <p className="text-[11px] text-[#8A8F98] text-center">
+                      {batchProgress.started} started
+                      {batchProgress.skipped > 0
+                        ? ` · ${batchProgress.skipped} skipped`
+                        : ''}
+                    </p>
+                  </div>
+                ) : showEpisodePicker && downloadEpCount === 0 ? (
+                  <p className="text-[11px] text-[#8A8F98] text-center">
+                    Select at least one episode to download.
+                  </p>
+                ) : downloadPick || downloadIsBatch ? (
                   <div ref={slideDownloadRef} className="flex justify-center">
                     <SlideConfirm
                       width={340}
-                      label="Slide to download"
+                      label={
+                        downloadEpCount > 1
+                          ? `Slide to download ${downloadEpCount} episodes`
+                          : 'Slide to download'
+                      }
                       doneLabel="Downloading"
                       onConfirm={() => {
                         const r = slideDownloadRef.current?.getBoundingClientRect()
@@ -8774,10 +9546,13 @@ export default function App() {
                   </p>
                 )}
                 <button
-                  onClick={() => setDownloadSheetOpen(false)}
+                  onClick={() => {
+                    batchCancelRef.current = true
+                    setDownloadSheetOpen(false)
+                  }}
                   className="mt-1.5 w-full h-9 rounded-full text-xs text-[#8A8F98] hover:text-white transition-colors"
                 >
-                  Cancel
+                  {batchProgress ? 'Stop adding episodes' : 'Cancel'}
                 </button>
               </div>
               </GlassCard>
@@ -8902,5 +9677,6 @@ export default function App() {
         </Suspense>
       )}
     </div>
+    </MotionConfig>
   )
 }
