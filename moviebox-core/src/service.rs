@@ -316,7 +316,7 @@ impl MovieBoxService {
         Ok(crate::providers::moviebox::adapt::moviebox_suggest_json_to_strings(&payload))
     }
 
-    pub async fn search_typed(
+    async fn search_typed_live(
         &self,
         provider: ProviderKind,
         query: &str,
@@ -339,6 +339,130 @@ impl MovieBoxService {
             ProviderKind::Addons => Provider::search(&self.addon_client, query, page).await,
             ProviderKind::Dramachi => Provider::search(&self.dramachi_client, query, page).await,
         }
+    }
+
+    /// Cache-first search (preview core fix): the disk cache existed
+    /// but only the TUI used it, so mobile search always waited on
+    /// the network. Hit = instant answer + quiet background refresh
+    /// when the entry is over an hour old. Miss = live fetch, then
+    /// store. BDIX is never cached (unreachable from India anyway).
+    pub async fn search_typed(
+        &self,
+        provider: ProviderKind,
+        query: &str,
+        page: usize,
+    ) -> Result<Vec<CatalogItem>, ProviderError> {
+        if provider.is_bdix() {
+            return self.search_typed_live(provider, query, page).await;
+        }
+        let query_owned = query.to_string();
+        let cached = tokio::task::spawn_blocking(move || {
+            crate::cache::get_provider_search_cache_typed(provider, &query_owned, page)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(items) = cached {
+            let age = crate::cache::provider_search_cache_age(provider, query, page);
+            if age.map(|a| a > Duration::from_secs(60 * 60)).unwrap_or(false) {
+                let svc = self.clone();
+                let q = query.to_string();
+                let _ = tokio::spawn(async move {
+                    if let Ok(fresh) = svc.search_typed_live(provider, &q, page).await {
+                        crate::cache::set_provider_search_cache_typed(
+                            provider, &q, page, &fresh,
+                        );
+                    }
+                });
+            }
+            return Ok(items);
+        }
+        let items = self.search_typed_live(provider, query, page).await?;
+        crate::cache::set_provider_search_cache_typed(provider, query, page, &items);
+        Ok(items)
+    }
+
+    /// Cache-first browse per provider (Addons already catalog-
+    /// cached inside fetch_addon_catalog, so it skips this layer).
+    /// Background refresh when the entry is over 15 minutes old;
+    /// the paint never waits for it.
+    async fn provider_browse_catalog(
+        &self,
+        provider: ProviderKind,
+        page: usize,
+        anime: bool,
+    ) -> Result<Vec<CatalogItem>, ProviderError> {
+        if provider.is_bdix() || provider == ProviderKind::Addons {
+            return self
+                .provider_browse_catalog_live(provider, page, anime)
+                .await;
+        }
+        let cached = tokio::task::spawn_blocking(move || {
+            crate::cache::get_provider_browse_cache_typed(provider, page, anime)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(items) = cached {
+            let age = crate::cache::provider_browse_cache_age(provider, page, anime);
+            if age.map(|a| a > Duration::from_secs(15 * 60)).unwrap_or(false) {
+                let svc = self.clone();
+                let _ = tokio::spawn(async move {
+                    if let Ok(fresh) = svc
+                        .provider_browse_catalog_live(provider, page, anime)
+                        .await
+                    {
+                        crate::cache::set_provider_browse_cache_typed(
+                            provider, page, anime, &fresh,
+                        );
+                    }
+                });
+            }
+            return Ok(items);
+        }
+        let items = self
+            .provider_browse_catalog_live(provider, page, anime)
+            .await?;
+        crate::cache::set_provider_browse_cache_typed(provider, page, anime, &items);
+        Ok(items)
+    }
+
+    /// Cache-first details: reopening a title is instant; a quiet
+    /// background refresh (entry over 6h old) updates the disk copy
+    /// for next time without repainting the page being read.
+    pub async fn details_typed(
+        &self,
+        provider: ProviderKind,
+        subject_id: &str,
+    ) -> Result<MediaDetails, ProviderError> {
+        if provider.is_bdix() {
+            return self.details_typed_live(provider, subject_id).await;
+        }
+        let id_owned = subject_id.to_string();
+        let cached = tokio::task::spawn_blocking(move || {
+            crate::cache::get_provider_details_cache_typed(provider, &id_owned)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(details) = cached {
+            let age = crate::cache::provider_details_cache_age(provider, subject_id);
+            if age.map(|a| a > Duration::from_secs(6 * 60 * 60)).unwrap_or(false) {
+                let svc = self.clone();
+                let id = subject_id.to_string();
+                let _ = tokio::spawn(async move {
+                    if let Ok(fresh) = svc.details_typed_live(provider, &id).await {
+                        crate::cache::set_provider_details_cache_typed(
+                            provider, &id, &fresh,
+                        );
+                    }
+                });
+            }
+            return Ok(details);
+        }
+        let details = self.details_typed_live(provider, subject_id).await?;
+        crate::cache::set_provider_details_cache_typed(provider, subject_id, &details);
+        Ok(details)
     }
 
     /// One search across every enabled non-BDIX provider (MovieBox,
@@ -372,7 +496,7 @@ impl MovieBoxService {
         }
         let searches = providers.iter().copied().map(|provider| async move {
             let result = tokio::time::timeout(
-                Duration::from_secs(6),
+                Duration::from_secs(5),
                 self.search_typed(provider, query, 1),
             )
             .await;
@@ -502,7 +626,7 @@ impl MovieBoxService {
     ///   live; Animation genre, so some western animation is included)
     /// - MovieBox: homepage subjects whose own genre says Animation
     ///   (no verified anime tab; empty when none carry the genre)
-    async fn provider_browse_catalog(
+    async fn provider_browse_catalog_live(
         &self,
         provider: ProviderKind,
         page: usize,
@@ -644,7 +768,7 @@ impl MovieBoxService {
         }
         let fetches = providers.iter().copied().map(|provider| async move {
             let result = tokio::time::timeout(
-                Duration::from_secs(12),
+                Duration::from_secs(6),
                 self.provider_browse_catalog(provider, page, anime),
             )
             .await;
@@ -678,7 +802,7 @@ impl MovieBoxService {
         Ok(merge_browse_results(grouped))
     }
 
-    pub async fn details_typed(
+    async fn details_typed_live(
         &self,
         provider: ProviderKind,
         subject_id: &str,

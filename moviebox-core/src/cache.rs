@@ -435,6 +435,65 @@ pub fn set_provider_search_cache_typed(
     set_typed_cache(&path, CACHE_EXPIRY_SECS, items);
 }
 
+pub fn get_provider_browse_path(provider: ProviderKind, page: usize, anime: bool) -> PathBuf {
+    let mut path = get_provider_cache_dir(provider, "browse");
+    path.push(format!("{}_{}.cache", if anime { "anime" } else { "all" }, page));
+    path
+}
+
+pub fn get_provider_browse_cache_typed(
+    provider: ProviderKind,
+    page: usize,
+    anime: bool,
+) -> Option<Vec<CatalogItem>> {
+    let path = get_provider_browse_path(provider, page, anime);
+    let items: Vec<CatalogItem> = get_typed_cache(&path, HOMEPAGE_CACHE_EXPIRY_SECS)?;
+    (!items.is_empty()).then_some(items)
+}
+
+pub fn set_provider_browse_cache_typed(
+    provider: ProviderKind,
+    page: usize,
+    anime: bool,
+    items: &[CatalogItem],
+) {
+    if items.is_empty() {
+        return;
+    }
+    let path = get_provider_browse_path(provider, page, anime);
+    set_typed_cache(&path, HOMEPAGE_CACHE_EXPIRY_SECS, items);
+}
+
+/// Age of a cache file, for stale-while-revalidate throttling:
+/// refresh in the background only when the entry is old enough that
+/// a refresh is worth a network round-trip (429 discipline).
+pub fn cache_file_age(path: &Path) -> Option<std::time::Duration> {
+    fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()
+}
+
+pub fn provider_search_cache_age(
+    provider: ProviderKind,
+    query: &str,
+    page: usize,
+) -> Option<std::time::Duration> {
+    cache_file_age(&get_provider_search_path(provider, query, page))
+}
+
+pub fn provider_browse_cache_age(
+    provider: ProviderKind,
+    page: usize,
+    anime: bool,
+) -> Option<std::time::Duration> {
+    cache_file_age(&get_provider_browse_path(provider, page, anime))
+}
+
+pub fn provider_details_cache_age(
+    provider: ProviderKind,
+    subject_id: &str,
+) -> Option<std::time::Duration> {
+    cache_file_age(&get_provider_details_path(provider, subject_id))
+}
+
 pub fn get_homepage_path(tab_id: &str, page: usize) -> PathBuf {
     let mut path = get_provider_cache_dir(ProviderKind::MovieBox, "homepage");
     path.push(format!("home_{tab_id}_{page}.cache"));
