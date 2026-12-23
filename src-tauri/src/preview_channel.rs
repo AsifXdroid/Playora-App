@@ -40,7 +40,7 @@ pub const PREVIEW_ARTIFACT_PREFIX: &str = "playora-muse-preview-";
 
 /// File holding the tester's GitHub token, inside the app config dir.
 fn token_path() -> Result<PathBuf, String> {
-    moviebox_tui::config::config_dir()
+    playora_core::config::config_dir()
         .map(|d| d.join("tester_token.txt"))
         .ok_or_else(|| "Could not find the app config folder".to_string())
 }
@@ -275,7 +275,7 @@ pub async fn check_preview_build(token: Option<String>) -> Result<PreviewBuildIn
 }
 
 fn preview_cache_dir() -> Result<PathBuf, String> {
-    let dir = moviebox_tui::config::cache_dir().join("previews");
+    let dir = playora_core::config::cache_dir().join("previews");
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("failed to create preview cache dir: {e}"))?;
     Ok(dir)

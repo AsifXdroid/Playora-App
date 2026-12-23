@@ -20,25 +20,25 @@ use std::sync::OnceLock;
 
 use stream_proxy::{LocalStreamProxy, StreamEntry};
 
-use moviebox_tui::config;
-use moviebox_tui::download::{self, safe_file_stem};
-use moviebox_tui::favorites::{FavoriteItem, FavoritesManager};
-use moviebox_tui::history::{HistoryManager, WatchHistoryItem};
-use moviebox_tui::player;
+use playora_core::config;
+use playora_core::download::{self, safe_file_stem};
+use playora_core::favorites::{FavoriteItem, FavoritesManager};
+use playora_core::history::{HistoryManager, WatchHistoryItem};
+use playora_core::player;
 // PlayerKind is only used by the desktop external-player path
 // (cfg'd out on Android) — gate the import so the Android build
 // does not warn about an unused import.
 #[cfg(not(target_os = "android"))]
-use moviebox_tui::player::PlayerKind;
-use moviebox_tui::providers::addons::client::AddonClient;
-use moviebox_tui::providers::addons::models::{addon_preset, InstalledAddon};
-use moviebox_tui::providers::matcher::{parse_year, pin_key};
-use moviebox_tui::providers::models::{
+use playora_core::player::PlayerKind;
+use playora_core::providers::addons::client::AddonClient;
+use playora_core::providers::addons::models::{addon_preset, InstalledAddon};
+use playora_core::providers::matcher::{parse_year, pin_key};
+use playora_core::providers::models::{
     CatalogItem, MediaDetails, MediaType, NoProviderInfo, ProviderKind, Release, ResolutionIntent,
     SubtitleOption, SwitchCandidate, SwitchOutcome, SwitchReason,
 };
-use moviebox_tui::providers::tv::{Channel, M3UParser};
-use moviebox_tui::service::{MovieBoxService, SwitchProgress, SwitchProgressCallback};
+use playora_core::providers::tv::{Channel, M3UParser};
+use playora_core::service::{PlayoraService, SwitchProgress, SwitchProgressCallback};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 use tokio::sync::Mutex;
@@ -292,7 +292,7 @@ pub struct DesktopPlaybackState {
 }
 
 pub struct AppState {
-    pub service: Arc<MovieBoxService>,
+    pub service: Arc<PlayoraService>,
     pub downloads: Arc<Mutex<Vec<UiDownloadItem>>>,
     pub download_controls: Arc<Mutex<HashMap<String, DownloadControl>>>,
     pub proxy: Arc<Mutex<Option<LocalStreamProxy>>>,
@@ -529,9 +529,17 @@ fn enabled_providers(cfg: &config::Config) -> Vec<ProviderKind> {
 fn parse_media_type(value: Option<&str>) -> Option<MediaType> {
     match value?.trim().to_ascii_lowercase().as_str() {
         "series" | "tv" | "show" => Some(MediaType::Series),
+        "anime" => Some(MediaType::Anime),
         "movie" | "film" => Some(MediaType::Movie),
         _ => None,
     }
+}
+
+#[tauri::command]
+async fn get_source_health(
+    state: State<'_, AppState>,
+) -> Result<Vec<playora_core::router::SourceHealthSnapshot>, String> {
+    Ok(state.service.source_health())
 }
 
 fn switch_reason_str(reason: SwitchReason) -> &'static str {
@@ -696,7 +704,7 @@ async fn get_episode_streams(
                     Some(progress),
                 )
                 .await;
-            return Ok(streams_response_from_outcome(
+            let mut resp = streams_response_from_outcome(
                 &state,
                 outcome,
                 kind,
@@ -705,7 +713,17 @@ async fn get_episode_streams(
                 season,
                 episode,
             )
-            .await);
+            .await;
+            if resp.subtitles.is_empty() && !resp.releases.is_empty() {
+                let wyzie = state
+                    .service
+                    .fetch_wyzie_subtitles(title, year_num, media, season, episode, None)
+                    .await;
+                if !wyzie.is_empty() {
+                    resp.subtitles = wyzie;
+                }
+            }
+            return Ok(resp);
         }
     }
 
@@ -729,6 +747,26 @@ async fn get_episode_streams(
             .await
         {
             subtitles = caps;
+        }
+    }
+
+    if subtitles.is_empty() {
+        if let Some(ref title_val) = title {
+            let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+            let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
+            let wyzie = state
+                .service
+                .fetch_wyzie_subtitles(title_val, year_num, media, season, episode, None)
+                .await;
+            if !wyzie.is_empty() {
+                subtitles = wyzie
+                    .into_iter()
+                    .map(|w| playora_core::providers::models::SubtitleOption {
+                        name: w.name,
+                        url: w.url,
+                    })
+                    .collect();
+            }
         }
     }
 
@@ -953,7 +991,7 @@ async fn open_magnet(app: tauri::AppHandle, magnet_uri: String) -> Result<String
         // Desktop: hand the magnet to the OS handler (the user's torrent
         // client, if one is installed). open::that fails when nothing
         // handles the scheme — that is the graceful "no app" case.
-        moviebox_tui::net::open_external_url(&magnet).map_err(|_| {
+        playora_core::net::open_external_url(&magnet).map_err(|_| {
             "No torrent app installed — install one to play this torrent"
                 .to_string()
         })?;
@@ -983,7 +1021,7 @@ async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), Str
     #[cfg(not(target_os = "android"))]
     {
         let _ = app;
-        moviebox_tui::net::open_external_url(&url).map_err(|e| format!("Could not open link: {e}"))
+        playora_core::net::open_external_url(&url).map_err(|e| format!("Could not open link: {e}"))
     }
 }
 
@@ -1762,7 +1800,7 @@ async fn play_media(
                 if let Some(ref sf) = state_file_wait {
                     if let Ok(raw) = std::fs::read_to_string(sf) {
                         if let Ok(st) = serde_json::from_str::<
-                            moviebox_tui::history::PendingPlaybackState,
+                            playora_core::history::PendingPlaybackState,
                         >(&raw)
                         {
                             mpv_completed = st.completed;
@@ -2030,7 +2068,7 @@ fn migrate_public_download_folder() {
 
 async fn spawn_download_worker(
     app: tauri::AppHandle,
-    service: Arc<MovieBoxService>,
+    service: Arc<PlayoraService>,
     downloads_ref: Arc<Mutex<Vec<UiDownloadItem>>>,
     // Underscore-prefixed: on Android their only uses (the ffmpeg /
     // proxy DASH-download path) are cfg'd out, so without the prefix
@@ -2371,7 +2409,7 @@ async fn spawn_download_worker(
             });
         }
     } else {
-        let mut client_builder = moviebox_tui::net::http_client_builder_base()
+        let mut client_builder = playora_core::net::http_client_builder_base()
             .connect_timeout(std::time::Duration::from_secs(15));
         let mut header_map = reqwest::header::HeaderMap::new();
         for (k, v) in &dl_headers {
@@ -2443,7 +2481,7 @@ async fn spawn_download_worker(
             // Completed, path still points at a real file.
             let completed = matches!(
                 res,
-                Ok(moviebox_tui::download::DownloadOutcome::Completed { .. })
+                Ok(playora_core::download::DownloadOutcome::Completed { .. })
             );
             let public_path = if completed {
                 publish_download_public(&app, &dest).await
@@ -2457,7 +2495,7 @@ async fn spawn_download_worker(
                 if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
                     entry.bytes_per_second = 0.0;
                     match res {
-                        Ok(moviebox_tui::download::DownloadOutcome::Paused { bytes }) => {
+                        Ok(playora_core::download::DownloadOutcome::Paused { bytes }) => {
                             entry.downloaded = bytes;
                             entry.status = "Paused".to_string();
                         }
@@ -2495,7 +2533,7 @@ async fn start_download(
 ) -> Result<UiDownloadItem, String> {
     let cfg = config::load();
     let custom_dir = cfg.download_dir.as_deref().map(PathBuf::from);
-    let base_dir = moviebox_tui::service::resolve_download_dir(custom_dir.as_deref());
+    let base_dir = playora_core::service::resolve_download_dir(custom_dir.as_deref());
     let safe_title = safe_file_stem(&req.title);
     let (target_dir, file_stem) = download::resolve_media_target(
         &base_dir,
@@ -2964,7 +3002,7 @@ async fn get_downloaded_library() -> Result<Vec<LocalMediaFile>, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let cfg = config::load();
         let custom_dir = cfg.download_dir.as_deref().map(PathBuf::from);
-        let base_dir = moviebox_tui::service::resolve_download_dir(custom_dir.as_deref());
+        let base_dir = playora_core::service::resolve_download_dir(custom_dir.as_deref());
         let mut files = Vec::new();
         collect_media_files(&base_dir, &mut files, &base_dir);
         #[cfg(target_os = "android")]
@@ -2996,7 +3034,7 @@ async fn delete_local_file(path: String) -> Result<(), String> {
         let canonical =
             std::fs::canonicalize(&p).map_err(|e| format!("Failed to resolve file path: {e}"))?;
         let cfg = config::load();
-        let dl_dir = moviebox_tui::service::resolve_download_dir(
+        let dl_dir = playora_core::service::resolve_download_dir(
             cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
         );
         let cache_dir = config::cache_dir();
@@ -3308,7 +3346,7 @@ async fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
             players
         };
 
-        let dl_dir = moviebox_tui::service::resolve_download_dir(
+        let dl_dir = playora_core::service::resolve_download_dir(
             cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
         );
         let fallback_player = builtin_player_name();
@@ -3763,7 +3801,7 @@ async fn get_player_state(
                 if let Some(ref sf) = state_file {
                     if let Ok(raw) = std::fs::read_to_string(sf) {
                         if let Ok(st) =
-                            serde_json::from_str::<moviebox_tui::history::PendingPlaybackState>(&raw)
+                            serde_json::from_str::<playora_core::history::PendingPlaybackState>(&raw)
                         {
                             p = st.progress_seconds;
                             if let Some(sd) = st.duration_seconds.filter(|&sd| sd > 0) {
@@ -4032,7 +4070,7 @@ fn init_android_player_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = AppState {
-        service: Arc::new(MovieBoxService::new()),
+        service: Arc::new(PlayoraService::new()),
         downloads: Arc::new(Mutex::new(Vec::new())),
         download_controls: Arc::new(Mutex::new(HashMap::new())),
         proxy: Arc::new(Mutex::new(None)),
@@ -4089,6 +4127,7 @@ pub fn run() {
             get_merged_browse_catalog,
             get_media_details,
             get_episode_streams,
+            get_source_health,
             find_alternatives,
             set_provider_pin,
             clear_provider_pin,

@@ -20,7 +20,7 @@ tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
-moviebox-tui = { path = "../moviebox-core" }
+playora-core = { path = "../playora-core" }
 # Spike A (in-app streaming, librqbit 9.1.0, Apache-2.0 — see
 # src-tauri/src/torrent_stream.rs for the licence note).
 # rust-tls (not default-tls): pure-Rust TLS, no OpenSSL on Android.

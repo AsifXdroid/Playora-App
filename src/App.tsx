@@ -3409,7 +3409,7 @@ export default function App() {
       setDetailsLoading(false)
       const mock = MOCK_MEDIA.find((m) => m.id === item.id.value) ?? MOCK_MEDIA[0]
       const mockSeasons =
-        item.media_type === 'series'
+        item.media_type === 'series' || item.media_type === 'anime'
           ? [
               {
                 number: 1,
@@ -3449,8 +3449,8 @@ export default function App() {
         quality: s.quality,
         codec: s.codec,
         language: 'English',
-        season: item.media_type === 'series' ? 1 : null,
-        episode: item.media_type === 'series' ? 1 : null,
+        season: item.media_type === 'series' || item.media_type === 'anime' ? 1 : null,
+        episode: item.media_type === 'series' || item.media_type === 'anime' ? 1 : null,
         mirrors: [
           {
             label: s.provider,
@@ -3490,7 +3490,7 @@ export default function App() {
       const d = await getMediaDetails(item.id.provider, item.id.value)
       if (detailSeq !== detailSeqRef.current) return
       setDetails(d)
-      const isSeries = d.media_type === 'series' || d.seasons.length > 0
+      const isSeries = d.media_type === 'series' || d.media_type === 'anime' || d.seasons.length > 0
       const matchedSeason =
         isSeries && initialSeason !== undefined
           ? d.seasons.find((s) => s.number === initialSeason)
@@ -3527,7 +3527,7 @@ export default function App() {
       // returns full details per match, so a hit makes the page
       // playable from there instead of a dead card.
       try {
-        const isSeriesCard = item.media_type === 'series'
+        const isSeriesCard = item.media_type === 'series' || item.media_type === 'anime'
         const found = await findAlternatives(
           item.title,
           item.year,
@@ -3543,9 +3543,9 @@ export default function App() {
         if (full) {
           const d2 = full.details
           setDetails(d2)
-          const se2 = d2.media_type === 'series' ? (d2.seasons[0]?.number ?? 1) : 0
+          const se2 = d2.media_type === 'series' || d2.media_type === 'anime' ? (d2.seasons[0]?.number ?? 1) : 0
           const ep2 =
-            d2.media_type === 'series' ? (d2.seasons[0]?.episodes[0]?.number ?? 1) : 0
+            d2.media_type === 'series' || d2.media_type === 'anime' ? (d2.seasons[0]?.episodes[0]?.number ?? 1) : 0
           setSelectedSeason(se2)
           setSelectedEpisode(ep2)
           const siblings2 = d2.dubs.map((x) => x.subject_id)
@@ -3846,8 +3846,8 @@ export default function App() {
       const sampleVideo =
         'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4'
       const activeUrl = rel?.mirrors[0]?.resolver_url || sampleVideo
-      const previewSeason = item.media_type === 'series' ? selectedSeason : 0
-      const previewEpisode = item.media_type === 'series' ? selectedEpisode : 0
+      const previewSeason = item.media_type === 'series' || item.media_type === 'anime' ? selectedSeason : 0
+      const previewEpisode = item.media_type === 'series' || item.media_type === 'anime' ? selectedEpisode : 0
       setBuiltinSession({
         session_id: Date.now(),
         backend: 'html5',
@@ -3855,7 +3855,7 @@ export default function App() {
         subject_id: id,
         title,
         display_title:
-          item.media_type === 'series' && previewSeason > 0 && previewEpisode > 0
+          (item.media_type === 'series' || item.media_type === 'anime') && previewSeason > 0 && previewEpisode > 0
             ? `${title} · S${String(previewSeason).padStart(2, '0')}E${String(previewEpisode).padStart(2, '0')}`
             : title,
         cover_url: details?.poster_url ?? item.poster_url,
@@ -3872,10 +3872,10 @@ export default function App() {
         is_local: false,
         is_live: false,
         resume_seconds: 0,
-        next_season: item.media_type === 'series' ? previewSeason : null,
-        next_episode: item.media_type === 'series' ? previewEpisode + 1 : null,
-        prev_season: item.media_type === 'series' && previewEpisode > 1 ? previewSeason : null,
-        prev_episode: item.media_type === 'series' && previewEpisode > 1 ? previewEpisode - 1 : null,
+        next_season: item.media_type === 'series' || item.media_type === 'anime' ? previewSeason : null,
+        next_episode: item.media_type === 'series' || item.media_type === 'anime' ? previewEpisode + 1 : null,
+        prev_season: (item.media_type === 'series' || item.media_type === 'anime') && previewEpisode > 1 ? previewSeason : null,
+        prev_episode: (item.media_type === 'series' || item.media_type === 'anime') && previewEpisode > 1 ? previewEpisode - 1 : null,
         auto_next: true,
         quality_options: releases.map((r) => ({
           label: r.quality ?? 'Auto',
@@ -4014,7 +4014,7 @@ export default function App() {
         showToast('Only a 15-min preview is available — tap "Play preview anyway" to play it')
         return
       }
-      const isSeries = item?.media_type === 'series' || (item?.seasons?.length ?? 0) > 0
+      const isSeries = item?.media_type === 'series' || item?.media_type === 'anime' || (item?.seasons?.length ?? 0) > 0
       const next = isSeries ? getNextEpisode() : null
       const prev = isSeries ? getPrevEpisode() : null
       const resumeSeconds = computeResumeSeconds(prov, id, selectedSeason, selectedEpisode)
@@ -4388,7 +4388,7 @@ export default function App() {
     // below can never pile up phantom entries.
     const start = async () => {
       try {
-        const isSeries = details.media_type === 'series' || details.seasons.length > 0
+        const isSeries = details.media_type === 'series' || details.media_type === 'anime' || details.seasons.length > 0
         const item = await startDownload({
           provider: opts?.provider ?? servedBy,
           title: details.title,
@@ -5108,6 +5108,7 @@ export default function App() {
       return browseSearchResults.filter((item) => {
         if (browseFilter === 'movie') return item.media_type === 'movie'
         if (browseFilter === 'series') return item.media_type === 'series'
+        if (browseFilter === 'anime') return item.media_type === 'anime' || item.media_type === 'series'
         return true
       })
     }

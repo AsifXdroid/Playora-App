@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
-use moviebox_tui::config;
+use playora_core::config;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "android")]
 use tauri::Manager;
@@ -156,7 +156,7 @@ pub async fn save_update_settings(auto_update: bool) -> Result<UpdateSettings, S
 }
 
 pub(crate) fn github_client() -> Result<reqwest::Client, String> {
-    moviebox_tui::net::http_client_builder_base()
+    playora_core::net::http_client_builder_base()
         .user_agent("Playora")
         .timeout(std::time::Duration::from_secs(30))
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -170,7 +170,7 @@ pub(crate) fn github_client() -> Result<reqwest::Client, String> {
 /// fails a truly stalled connection — 60s with no bytes at all — while
 /// a slow-but-moving download is allowed to finish.
 pub(crate) fn github_download_client() -> Result<reqwest::Client, String> {
-    moviebox_tui::net::http_client_builder_base()
+    playora_core::net::http_client_builder_base()
         .user_agent("Playora")
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(60))
@@ -592,7 +592,7 @@ pub async fn download_app_update(
         let tmp_verify = tmp_path.clone();
         let fname_verify = filename.clone();
         let verify_res = tokio::task::spawn_blocking(move || {
-            moviebox_tui::updater::verify::verify_checksum(&tmp_verify, &sums_text, &fname_verify)
+            playora_core::util::verify_checksum(&tmp_verify, &sums_text, &fname_verify)
         })
         .await
         .map_err(|e| format!("Checksum verification failed: {e}"))?;

@@ -21,7 +21,7 @@ on:
     paths:
       - 'src/**'
       - 'src-tauri/**'
-      - 'moviebox-core/**'
+      - 'playora-core/**'
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/android-preview.yml'

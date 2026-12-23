@@ -13,13 +13,24 @@ export interface ProviderMediaId {
   value: string
 }
 
+export interface CanonicalIds {
+  imdb?: string
+  tmdb?: string
+  tvdb?: string
+  anilist?: string
+  mal?: string
+  kitsu?: string
+  anidb?: string
+}
+
 export interface CatalogItem {
   id: ProviderMediaId
   title: string
-  media_type: 'movie' | 'series'
+  media_type: 'movie' | 'series' | 'anime'
   year: string | null
   poster_url: string | null
   season_count: number | null
+  ids?: CanonicalIds
 }
 
 export interface Episode {
@@ -43,7 +54,7 @@ export interface AudioTrackOption {
 export interface MediaDetails {
   id: ProviderMediaId
   title: string
-  media_type: 'movie' | 'series'
+  media_type: 'movie' | 'series' | 'anime'
   year: string | null
   description: string | null
   tagline: string | null
@@ -57,6 +68,7 @@ export interface MediaDetails {
   genres: string[]
   seasons: Season[]
   dubs: AudioTrackOption[]
+  ids?: CanonicalIds
 }
 
 export interface SourceMirror {
