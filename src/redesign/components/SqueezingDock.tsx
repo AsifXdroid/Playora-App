@@ -1,8 +1,10 @@
-// SqueezingDock — zero-overflow, GPU-smooth left-squeezing bottom dock.
-// Uses ONE fixed-left container with pure transform + clean width transition
-// (NO competing flex-grow spacers or multi-button max-w/gap fights).
+// Bottom navigation — locked layout (2026-12-27):
+// floating pill Home · Library · Settings (left/center) + separate
+// floating circular Search button bottom-right on the same line.
+// Fake glass only (translucent fill + border + highlight, no live blur).
+// Squeezes to a single icon on scroll down; tap to expand.
 
-import { Compass, Home, Library, Play, Search, Settings } from 'lucide-react'
+import { Home, Library, Play, Search, Settings } from 'lucide-react'
 import type { NavTab } from '../types'
 
 interface SqueezingDockProps {
@@ -11,6 +13,8 @@ interface SqueezingDockProps {
   onSelect: (tab: NavTab) => void
   onExpand: () => void
   onOpenSearch: () => void
+  /** Downloads badge count shown on the Library icon. */
+  libraryBadge?: number
   canResume: boolean
   resumeTitle?: string | null
   onResume: () => void
@@ -19,7 +23,6 @@ interface SqueezingDockProps {
 
 const TABS: { id: NavTab; label: string; Icon: typeof Home }[] = [
   { id: 'home', label: 'Home', Icon: Home },
-  { id: 'browse', label: 'Browse', Icon: Compass },
   { id: 'library', label: 'Library', Icon: Library },
   { id: 'settings', label: 'Settings', Icon: Settings },
 ]
@@ -30,6 +33,7 @@ export function SqueezingDock({
   onSelect,
   onExpand,
   onOpenSearch,
+  libraryBadge = 0,
   canResume,
   resumeTitle,
   onResume,
@@ -37,36 +41,12 @@ export function SqueezingDock({
 }: SqueezingDockProps) {
   const activeIdx = Math.max(0, TABS.findIndex((t) => t.id === active))
   const ActiveIcon = TABS[activeIdx].Icon
-
-  // Expanded dock geometry: 4 equal 52px slots + 8px padding = 216px
-  const EXPANDED_W = 216
+  const EXPANDED_W = 164
   const SQUEEZED_W = 50
 
   return (
-    <>
-      {/* Floating Search shortcut — right corner just above the nav line */}
-      <button
-        type="button"
-        onClick={onOpenSearch}
-        aria-label="Search"
-        className={`bc-dock-pill fixed right-3.5 z-40 w-11 h-11 rounded-full flex items-center justify-center text-zinc-100 active:scale-95 transition-[transform,bottom,opacity] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-          hasTorrentPill
-            ? 'bottom-[max(8.4rem,calc(env(safe-area-inset-bottom)+7.6rem))]'
-            : 'bottom-[max(4.65rem,calc(env(safe-area-inset-bottom)+3.95rem))]'
-        }`}
-      >
-        <Search className="w-[18px] h-[18px]" />
-      </button>
-
-      {/* Main Dock — always anchored left, centered via pure GPU translateX when expanded */}
-      <div
-        className="fixed bottom-[max(0.85rem,env(safe-area-inset-bottom))] left-3.5 z-40 flex items-center gap-2 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform"
-        style={{
-          transform: squeezed
-            ? 'translate3d(0, 0, 0)'
-            : `translate3d(calc(50vw - ${(EXPANDED_W + (canResume ? 56 : 0)) / 2}px - 14px), 0, 0)`,
-        }}
-      >
+    <div className="fixed bottom-[max(0.85rem,env(safe-area-inset-bottom))] inset-x-3.5 z-40 flex items-end justify-between pointer-events-none">
+      <div className="flex items-center gap-2 pointer-events-auto">
         <nav
           aria-label="Primary navigation"
           onClick={() => {
@@ -75,13 +55,11 @@ export function SqueezingDock({
           style={{ width: squeezed ? SQUEEZED_W : EXPANDED_W }}
           className="bc-dock-pill relative h-[50px] rounded-full overflow-hidden transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] shrink-0"
         >
-          {/* Expanded 4-tab row */}
           <div
-            className={`absolute inset-0 p-1 grid grid-cols-4 items-center transition-opacity duration-200 ${
+            className={`absolute inset-0 p-1 grid grid-cols-3 items-center transition-opacity duration-200 ${
               squeezed ? 'opacity-0 pointer-events-none' : 'opacity-100'
             }`}
           >
-            {/* Gliding active white indicator pill (pure GPU translateX) */}
             <span
               aria-hidden
               className="absolute top-1 bottom-1 left-1 w-[50px] rounded-full bg-white transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]"
@@ -101,12 +79,15 @@ export function SqueezingDock({
                   }`}
                 >
                   <Icon className="w-[19px] h-[19px]" />
+                  {id === 'library' && libraryBadge > 0 && (
+                    <span className="absolute top-1 right-2 min-w-4 h-4 px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center">
+                      {libraryBadge > 9 ? '9+' : libraryBadge}
+                    </span>
+                  )}
                 </button>
               )
             })}
           </div>
-
-          {/* Squeezed single-icon view (crossfades cleanly in the exact same pill) */}
           <button
             type="button"
             onClick={(e) => {
@@ -115,16 +96,17 @@ export function SqueezingDock({
             }}
             aria-label={`Expand navigation (${TABS[activeIdx].label})`}
             className={`absolute inset-0 flex items-center justify-center text-white transition-all duration-200 ${
-              squeezed
-                ? 'opacity-100 scale-100'
-                : 'opacity-0 scale-75 pointer-events-none'
+              squeezed ? 'opacity-100 scale-100' : 'opacity-0 scale-75 pointer-events-none'
             }`}
           >
             <ActiveIcon className="w-[19px] h-[19px]" />
+            {libraryBadge > 0 && (
+              <span className="absolute top-1.5 right-1.5 min-w-4 h-4 px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center">
+                {libraryBadge > 9 ? '9+' : libraryBadge}
+              </span>
+            )}
           </button>
         </nav>
-
-        {/* Adjacent Resume circle — smoothly shrinks away on squeeze */}
         {canResume && (
           <button
             type="button"
@@ -139,6 +121,16 @@ export function SqueezingDock({
           </button>
         )}
       </div>
-    </>
+      <button
+        type="button"
+        onClick={onOpenSearch}
+        aria-label="Search"
+        className={`bc-dock-pill pointer-events-auto w-[50px] h-[50px] rounded-full flex items-center justify-center text-zinc-100 active:scale-95 transition-transform duration-200 shrink-0 ${
+          hasTorrentPill ? 'mb-16' : ''
+        }`}
+      >
+        <Search className="w-5 h-5" />
+      </button>
+    </div>
   )
 }
