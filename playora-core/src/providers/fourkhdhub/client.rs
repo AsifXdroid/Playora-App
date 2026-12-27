@@ -4,7 +4,8 @@ use crate::providers::models::{
 };
 use reqwest::Url;
 
-const DEFAULT_BASE_URL: &str = "https://4khdhub.one/";
+// Domain moved: 4khdhub.one 302-redirects to 4khdhub.lol (verified 2026-12-28).
+const DEFAULT_BASE_URL: &str = "https://4khdhub.lol/";
 const BROWSER_UA: &str = crate::net::DEFAULT_BROWSER_USER_AGENT;
 
 #[derive(thiserror::Error, Debug)]
@@ -212,6 +213,10 @@ impl FourKHdHubClient {
         let mut seen = std::collections::HashSet::new();
         let mut spawned_preflights = 0usize;
         let mut fallbacks = Vec::new();
+        // Every candidate kept for a retry wave: probing is flaky and a
+        // mirror that fails once often works on the next try (user had
+        // to tap Play 2-3 times). Never fail on the first probe round.
+        let mut all_candidates: Vec<(String, String, Vec<(String, String)>)> = Vec::new();
 
         loop {
             tokio::select! {
@@ -219,7 +224,11 @@ impl FourKHdHubClient {
                     if let Ok(mut cand_list) = resolve_res {
                         cand_list.sort_by_key(|(url, label, _)| hubcloud::score(url, label, intent));
                         for (url, label, headers) in cand_list {
-                            if spawned_preflights >= 6 || !seen.insert(url.clone()) {
+                            if !seen.insert(url.clone()) {
+                                continue;
+                            }
+                            all_candidates.push((url.clone(), label.clone(), headers.clone()));
+                            if spawned_preflights >= 14 {
                                 continue;
                             }
                             spawned_preflights += 1;
@@ -283,6 +292,31 @@ impl FourKHdHubClient {
             return Err(FourKHdHubError::NoPlayableMirror(
                 "no working mirror links extracted".into(),
             ));
+        }
+        if fallbacks.is_empty() && !all_candidates.is_empty() {
+            // Retry wave: re-probe candidates sequentially (transient
+            // failures are common); first playable wins.
+            for (url, label, headers) in all_candidates.iter().take(8) {
+                let mut merged = headers.clone();
+                if !merged.iter().any(|(n, _)| n.eq_ignore_ascii_case("referer")) {
+                    merged.push(("Referer".to_string(), referer.clone()));
+                }
+                if !merged.iter().any(|(n, _)| n.eq_ignore_ascii_case("user-agent")) {
+                    merged.push(("User-Agent".to_string(), BROWSER_UA.to_string()));
+                }
+                if let Ok((playable_url, is_seekable)) =
+                    self.preflight_with_seekable(url, &merged).await
+                {
+                    fallbacks.push((
+                        is_seekable,
+                        hubcloud::score(&playable_url, label, intent),
+                        playable_url,
+                        label.clone(),
+                        merged,
+                    ));
+                    break;
+                }
+            }
         }
         if let Some((_, _, playable_url, label, headers)) = pick_fallback(fallbacks) {
             log::info!(
