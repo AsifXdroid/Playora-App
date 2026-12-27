@@ -1,6 +1,6 @@
 # Batch 3 — UI polish (muse branch)
 
-Applies the 10 UI items on top of the v0.2.1 (`com.moviebox.gui`) code and
+Applies the 10 UI items on top of the v0.2.1 (`com.playora.app`) code and
 the Batch 2 built-in player. References: the Iconly "Video App" floating
 nav image and https://liquidglassdesign.com/ (liquid glass = refraction +
 specular highlights + tint that adapts to what's underneath, reacting per
