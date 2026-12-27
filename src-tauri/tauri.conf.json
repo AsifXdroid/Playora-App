@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Playora",
   "version": "1.1.1",
-  "identifier": "com.moviebox.gui",
+  "identifier": "com.playora.app",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
