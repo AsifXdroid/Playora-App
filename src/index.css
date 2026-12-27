@@ -721,7 +721,7 @@ html[data-player-transparent="true"] .linear-canvas > :not([data-builtin-player=
   --bc-surface-solid: #14161d;
   --bc-border: rgba(255, 255, 255, 0.09);
   --bc-highlight: rgba(255, 255, 255, 0.14);
-  --bc-blur: 14px;
+  --bc-blur: 0px; /* fake glass only: no live blur anywhere */
   --hero-tint: 124, 132, 236;
 }
 
@@ -734,8 +734,6 @@ html[data-player-transparent="true"] .linear-canvas > :not([data-builtin-player=
 [data-perf='low'] *,
 [data-perf='low'] *::before,
 [data-perf='low'] *::after {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
 }
 
 [data-perf='low'] .poster-shimmer {
@@ -754,8 +752,6 @@ html[data-player-transparent="true"] .linear-canvas > :not([data-builtin-player=
   box-shadow:
     inset 0 1px 0 0 rgba(255, 255, 255, 0.1),
     0 10px 28px rgba(0, 0, 0, 0.42);
-  backdrop-filter: blur(var(--bc-blur)) saturate(140%);
-  -webkit-backdrop-filter: blur(var(--bc-blur)) saturate(140%);
 }
 
 [data-perf='low'] .bc-nav-pill {
@@ -780,8 +776,6 @@ html[data-player-transparent="true"] .linear-canvas > :not([data-builtin-player=
 .bc-sticky-bar {
   background: rgba(10, 11, 16, 0.88);
   border-bottom: 1px solid rgba(255, 255, 255, 0.09);
-  backdrop-filter: blur(var(--bc-blur)) saturate(140%);
-  -webkit-backdrop-filter: blur(var(--bc-blur)) saturate(140%);
   transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
 }
 
@@ -814,8 +808,6 @@ html[data-player-transparent="true"] .linear-canvas > :not([data-builtin-player=
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.08),
     0 10px 30px rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(var(--bc-blur)) saturate(140%);
-  -webkit-backdrop-filter: blur(var(--bc-blur)) saturate(140%);
 }
 
 [data-perf='low'] .bc-dock-pill {
@@ -840,4 +832,28 @@ html[data-player-transparent="true"] .linear-canvas > :not([data-builtin-player=
 }
 .no-scrollbar {
   scrollbar-width: none;
+}
+
+/* Fake glass (KWGT-screenshot look, zero extra load): translucent dark
+   fill + 1px light border + soft inner top highlight. Floating surfaces
+   only — pill, search circle, sheets, menus, toasts, torrent pill.
+   Never list items/cards. No backdrop-filter anywhere in the app. */
+.bc-glass {
+  background: rgba(18, 20, 27, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.10),
+    0 18px 44px rgba(0, 0, 0, 0.55);
+}
+
+/* Search pops out of the search circle (grow from bottom-right) */
+@keyframes bc-search-pop {
+  from { opacity: 0; transform: scale(0.92) translateY(14px); transform-origin: 92% 100%; }
+  to { opacity: 1; transform: scale(1) translateY(0); transform-origin: 92% 100%; }
+}
+.bc-search-pop { animation: bc-search-pop 0.24s cubic-bezier(0.22, 1, 0.36, 1); }
+
+@keyframes bc-sheet-up {
+  from { opacity: 0; transform: translateY(18px); }
+  to { opacity: 1; transform: translateY(0); }
 }

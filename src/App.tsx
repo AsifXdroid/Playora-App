@@ -10,10 +10,10 @@
 //   - Low-Spec Mode: auto-detects low-RAM/low-core devices and strips all blurs.
 
 import { listen } from '@tauri-apps/api/event'
+import { Search, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   checkAppUpdate,
-  clearHistory,
   deleteDownload,
   deleteLocalFile,
   downloadAppUpdate,
@@ -49,7 +49,6 @@ import {
   toggleFavorite,
   type AppUpdateInfo,
   type CatalogItem,
-  type Episode,
   type FavoriteItem,
   type LocalMediaFile,
   type MediaDetails,
@@ -76,12 +75,19 @@ import {
   TorrentFloatingPill,
   torrentProgressStore,
 } from './components/TorrentStatusWidgets'
+import { ConfirmDelete, type ConfirmDeleteRequest } from './redesign/components/ConfirmDelete'
+import {
+  DownloadSheet,
+  type DownloadChoice,
+} from './redesign/components/DownloadSheet'
+import { PosterGrid } from './redesign/components/PosterGrid'
 import { SqueezingDock } from './redesign/components/SqueezingDock'
-import { BrowseScreen } from './redesign/screens/BrowseScreen'
 import { DetailScreen } from './redesign/screens/DetailScreen'
 import { HomeScreen } from './redesign/screens/HomeScreen'
 import { LibraryScreen } from './redesign/screens/LibraryScreen'
+import { SavedScreen } from './redesign/screens/SavedScreen'
 import { SettingsScreen } from './redesign/screens/SettingsScreen'
+import { bestRelease } from './redesign/smartPick'
 import {
   ANIME_SNAPSHOT_KEY,
   BROWSE_SNAPSHOT_KEY,
@@ -129,7 +135,7 @@ export default function App() {
 
   // Navigation & scroll-squeeze state
   const [activeTab, setActiveTab] = useState<NavTab>('home')
-  const [libraryTab, setLibraryTab] = useState<LibraryTab>('favorites')
+  const [libraryTab, setLibraryTab] = useState<LibraryTab>('history')
   const [dockSqueezed, setDockSqueezed] = useState(false)
   const [detailScrolled, setDetailScrolled] = useState(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -174,18 +180,20 @@ export default function App() {
   const [searchError, setSearchError] = useState<string | null>(null)
   const searchSeqRef = useRef(0)
 
-  const [browseQuery, setBrowseQuery] = useState('')
-  const [browseSearchOpen, setBrowseSearchOpen] = useState(false)
-  const [browseSearchResults, setBrowseSearchResults] = useState<CatalogItem[]>([])
-  const [browseSearching, setBrowseSearching] = useState(false)
-  const [browseSearchError, setBrowseSearchError] = useState<string | null>(null)
-  const browseSearchSeqRef = useRef(0)
   const [switchNote, setSwitchNote] = useState<string | null>(null)
 
   const [sourceHealth, setSourceHealth] = useState<SourceHealthSnapshot[]>([])
   const backTrapRef = useRef(false)
   const programmaticBackRef = useRef(false)
-  const touchStartRef = useRef<{ x: number; y: number } | null>(null)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [savedOpen, setSavedOpen] = useState(false)
+  const [downloadSheet, setDownloadSheet] = useState<{
+    preselected: Release | null
+    season: number
+    episode: number
+  } | null>(null)
+  const [confirmReq, setConfirmReq] = useState<ConfirmDeleteRequest | null>(null)
+  const torrentGenRef = useRef(0)
 
   // Library & Settings state
   const [favorites, setFavorites] = useState<FavoriteItem[]>([])
@@ -311,12 +319,12 @@ export default function App() {
     void loadBrowse(1, false, false)
   }, [inTauri, loadBrowse])
 
-  // Fetch anime catalog lazily when filter === 'anime'
+  // Anime row lives on Home now — fetch it on launch too
   useEffect(() => {
-    if (!inTauri || browseFilter !== 'anime' || animeFetchedRef.current) return
+    if (!inTauri || animeFetchedRef.current) return
     animeFetchedRef.current = true
     void loadBrowse(1, true, false)
-  }, [inTauri, browseFilter, loadBrowse])
+  }, [inTauri, loadBrowse])
 
   // Debounced global search (keeps previous results visible while fetching)
   useEffect(() => {
@@ -346,34 +354,6 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [query, inTauri])
 
-  // Debounced Browse search (surfaces real errors instead of swallowing them!)
-  useEffect(() => {
-    const q = browseQuery.trim()
-    if (!q) {
-      setBrowseSearchResults([])
-      setBrowseSearchError(null)
-      setBrowseSearching(false)
-      return
-    }
-    if (!inTauri) return
-    const seq = ++browseSearchSeqRef.current
-    setBrowseSearching(true)
-    setBrowseSearchError(null)
-    const timer = window.setTimeout(() => {
-      searchMedia(q)
-        .then((res) => {
-          if (seq === browseSearchSeqRef.current) setBrowseSearchResults(res)
-        })
-        .catch((e) => {
-          if (seq === browseSearchSeqRef.current) setBrowseSearchError(String(e))
-        })
-        .finally(() => {
-          if (seq === browseSearchSeqRef.current) setBrowseSearching(false)
-        })
-    }, 280)
-    return () => window.clearTimeout(timer)
-  }, [browseQuery, inTauri])
-
   // Listen to backend provider-switch events so background source search shows live status
   useEffect(() => {
     if (!inTauri) return
@@ -395,14 +375,59 @@ export default function App() {
     }
   }, [inTauri])
 
-  // Poll downloads while Library → Downloads is visible
+  // Poll downloads while any are active (Library badge) or Downloads is open
+  const hasActiveDownloads = downloads.some((d) =>
+    d.status.toLowerCase().startsWith('download'),
+  )
   useEffect(() => {
-    if (!inTauri || activeTab !== 'library' || libraryTab !== 'downloads') return
+    if (!inTauri) return
+    if (!hasActiveDownloads && !(activeTab === 'library' && libraryTab === 'downloads')) return
     const id = window.setInterval(() => {
       void getDownloads().then(setDownloads).catch(() => {})
     }, 2000)
     return () => window.clearInterval(id)
-  }, [inTauri, activeTab, libraryTab])
+  }, [inTauri, activeTab, libraryTab, hasActiveDownloads])
+
+  // Failed downloads auto-remove after 7 days ignored (first-seen tracked
+  // locally; backend entries carry no timestamp).
+  useEffect(() => {
+    if (!inTauri || downloads.length === 0) return
+    const KEY = 'playora.failed_downloads_seen_v1'
+    let seen: Record<string, number> = {}
+    try {
+      seen = JSON.parse(window.localStorage.getItem(KEY) ?? '{}') as Record<string, number>
+    } catch {
+      seen = {}
+    }
+    const now = Date.now()
+    const failed = downloads.filter((d) => d.status.toLowerCase().startsWith('fail'))
+    let changed = false
+    for (const d of failed) {
+      if (!seen[d.id]) {
+        seen[d.id] = now
+        changed = true
+      } else if (now - seen[d.id] > 7 * 24 * 60 * 60 * 1000) {
+        delete seen[d.id]
+        changed = true
+        void deleteDownload(d.id, true)
+          .then(() => getDownloads().then(setDownloads))
+          .catch(() => {})
+      }
+    }
+    for (const id of Object.keys(seen)) {
+      if (!failed.some((d) => d.id === id)) {
+        delete seen[id]
+        changed = true
+      }
+    }
+    if (changed) {
+      try {
+        window.localStorage.setItem(KEY, JSON.stringify(seen))
+      } catch {
+        // ignore quota errors
+      }
+    }
+  }, [inTauri, downloads])
 
   // Poll torrent stream status into external store (zero full-app re-renders)
   useEffect(() => {
@@ -589,10 +614,20 @@ export default function App() {
     async (pickedRelease?: Release) => {
       if (!selectedItem || !inTauri) return
       let activeStreams = streams
-      let release = pickedRelease ?? activeStreams?.releases[0]
+      let release =
+        pickedRelease ??
+        (activeStreams
+          ? (bestRelease(activeStreams.releases, {
+              hasCaptions: activeStreams.subtitles.length > 0,
+            }) ?? undefined)
+          : undefined)
       if (!release) {
         activeStreams = await loadStreams()
-        release = activeStreams?.releases[0]
+        release = activeStreams
+          ? (bestRelease(activeStreams.releases, {
+              hasCaptions: activeStreams.subtitles.length > 0,
+            }) ?? undefined)
+          : undefined
       }
       if (!release) {
         showToast('No playable stream found')
@@ -643,7 +678,8 @@ export default function App() {
             episode: ep,
             resumeSeconds: tResume,
           })
-          showToast('Finding peers in background…')
+          showToast('Searching in the background…')
+          const gen = ++torrentGenRef.current
           void startTorrentStream(rawUrl, {
             fileIdx: release.file_idx ?? null,
             season: se || null,
@@ -651,6 +687,7 @@ export default function App() {
             resumeSeconds: tResume,
           })
             .then((info) => {
+              if (gen !== torrentGenRef.current) return
               setBgTorrent((cur) =>
                 cur && cur.subjectId === tSubjectId && cur.season === se && cur.episode === ep
                   ? {
@@ -664,6 +701,7 @@ export default function App() {
               showToast('Torrent ready — tap Play')
             })
             .catch((err) => {
+              if (gen !== torrentGenRef.current) return
               setBgTorrent(null)
               torrentProgressStore.setStatus(null)
               showToast(String(err))
@@ -752,79 +790,75 @@ export default function App() {
     }
   }, [details, inTauri, showToast])
 
-  // Single & batch download
-  const handleDownload = useCallback(
-    async (rel: Release, season: number, episode: number) => {
+  // Download confirmed from the options sheet (slide-to-download).
+  // Single episode/movie uses the chosen release; batch re-picks the
+  // smart Best per episode, keeping the chosen quality/language and
+  // Hindi preference, direct files before torrents.
+  const handleDownloadChoice = useCallback(
+    async (choice: DownloadChoice) => {
       if (!selectedItem || !inTauri) return
-      try {
-        await startDownload({
-          provider: rel.provider,
-          title: details?.title ?? selectedItem.title,
-          is_series: season > 0,
-          season,
-          episode,
-          release: rel,
-          cover_url: details?.poster_url ?? selectedItem.poster_url,
-        })
-        showToast('Added to Downloads')
-        void getDownloads().then(setDownloads).catch(() => {})
-      } catch (e) {
-        showToast(String(e))
-      }
-    },
-    [selectedItem, details, inTauri, showToast],
-  )
-
-  const handleBatchDownload = useCallback(
-    async (eps: Episode[], preferredProvider: string, preferredQuality: string) => {
-      if (!selectedItem || !inTauri) return
+      const title = details?.title ?? selectedItem.title
+      const cover = details?.poster_url ?? selectedItem.poster_url
       let started = 0
       let skipped = 0
-      for (const ep of eps) {
+      for (const ep of choice.episodes) {
         try {
-          const res = await getEpisodeStreams(
-            details?.id.provider ?? selectedItem.id.provider,
-            details?.id.value ?? selectedItem.id.value,
-            ep.season,
-            ep.number,
-            [],
-            {
-              title: details?.title ?? selectedItem.title,
-              year: details?.year ?? selectedItem.year,
-              mediaType: details?.media_type ?? selectedItem.media_type,
-              autoSwitch: true,
-            },
-          )
-          const match =
-            res.releases.find(
-              (r) =>
-                r.provider === preferredProvider &&
-                (r.quality ?? '').includes(preferredQuality),
-            ) ??
-            res.releases.find((r) => (r.quality ?? '').includes(preferredQuality)) ??
-            res.releases[0]
-          if (!match) {
+          let rel: Release | null = choice.release
+          const isCurrent =
+            ep.season === (downloadSheet?.season ?? selectedSeason) &&
+            ep.number === (downloadSheet?.episode ?? selectedEpisode)
+          if (!isCurrent || choice.episodes.length > 1) {
+            const res = await getEpisodeStreams(
+              details?.id.provider ?? selectedItem.id.provider,
+              details?.id.value ?? selectedItem.id.value,
+              ep.season,
+              ep.number,
+              details?.dubs?.map((x) => x.subject_id) ?? [],
+              {
+                title,
+                year: details?.year ?? selectedItem.year,
+                mediaType: details?.media_type ?? selectedItem.media_type,
+                autoSwitch: true,
+              },
+            )
+            rel = bestRelease(res.releases, {
+              forDownload: true,
+              preferredQuality: choice.release.quality,
+              preferredLanguage: choice.release.language,
+              hasCaptions: res.subtitles.length > 0,
+            })
+          }
+          if (!rel) {
             skipped++
             continue
           }
           await startDownload({
-            provider: match.provider,
-            title: details?.title ?? selectedItem.title,
-            is_series: true,
+            provider: rel.provider,
+            title,
+            is_series: ep.season > 0,
             season: ep.season,
             episode: ep.number,
-            release: match,
-            cover_url: details?.poster_url ?? selectedItem.poster_url,
+            release: rel,
+            cover_url: cover,
           })
           started++
         } catch {
           skipped++
         }
       }
-      showToast(`Queued ${started} ep${started === 1 ? '' : 's'}${skipped ? ` · ${skipped} skipped` : ''}`)
+      if (started > 0) {
+        showToast(
+          started === 1
+            ? 'Added to Downloads'
+            : `Added ${started} episodes to Downloads${skipped ? ` · ${skipped} skipped` : ''}`,
+        )
+        setLibraryTab('downloads')
+      } else {
+        showToast('Could not start download — try another source')
+      }
       void getDownloads().then(setDownloads).catch(() => {})
     },
-    [selectedItem, details, inTauri, showToast],
+    [selectedItem, details, inTauri, showToast, downloadSheet, selectedSeason, selectedEpisode],
   )
 
   // Scroll handler — drives the signature LEFT-SQUEEZING navbar + collapsing Detail bar
@@ -850,30 +884,24 @@ export default function App() {
     lastScrollYRef.current = y
   }, [selectedItem, detailScrolled, dockSqueezed])
 
-  // Filtered Browse items (supports Browse search + filter pill)
+  // Explore grid items (Home absorbs Browse; filter only, no swipe)
   const displayedBrowseItems = useMemo(() => {
-    const base = browseQuery.trim()
-      ? browseSearchResults
-      : browseFilter === 'anime'
-        ? animeItems
-        : browseItems
+    const base = browseFilter === 'anime' ? animeItems : browseItems
     if (browseFilter === 'movie') return base.filter((i) => i.media_type === 'movie')
     if (browseFilter === 'series') return base.filter((i) => i.media_type === 'series')
-    if (browseFilter === 'anime' && browseQuery.trim()) {
-      return base.filter((i) => i.media_type === 'anime')
-    }
     return base
-  }, [browseQuery, browseSearchResults, browseFilter, browseItems, animeItems])
+  }, [browseFilter, browseItems, animeItems])
 
-  // Bulletproof Android hardware Back button trap (matches proven previous App.tsx pattern):
-  // Sources Sheet -> Detail -> Browse/Library/Settings -> Home -> exit app.
+  // Android hardware Back: confirm > download sheet > sources > search >
+  // saved > detail > tab > home > exit.
   useEffect(() => {
     const trapped =
+      Boolean(confirmReq) ||
+      Boolean(downloadSheet) ||
       sourcesSheetOpen ||
+      searchOpen ||
+      savedOpen ||
       Boolean(selectedItem) ||
-      browseSearchOpen ||
-      Boolean(query.trim()) ||
-      Boolean(browseQuery.trim()) ||
       activeTab !== 'home'
     if (trapped && !backTrapRef.current) {
       window.history.pushState({ playoraTrap: true }, '')
@@ -883,7 +911,7 @@ export default function App() {
       programmaticBackRef.current = true
       window.history.back()
     }
-  }, [sourcesSheetOpen, selectedItem, browseSearchOpen, query, browseQuery, activeTab])
+  }, [confirmReq, downloadSheet, sourcesSheetOpen, searchOpen, savedOpen, selectedItem, activeTab])
 
   useEffect(() => {
     const onPop = () => {
@@ -893,15 +921,19 @@ export default function App() {
         return
       }
       backTrapRef.current = false
-      if (sourcesSheetOpen) {
+      if (confirmReq) {
+        setConfirmReq(null)
+      } else if (downloadSheet) {
+        setDownloadSheet(null)
+      } else if (sourcesSheetOpen) {
         setSourcesSheetOpen(false)
+      } else if (searchOpen) {
+        setSearchOpen(false)
+        setQuery('')
+      } else if (savedOpen) {
+        setSavedOpen(false)
       } else if (selectedItem) {
         closeDetail()
-      } else if (browseSearchOpen || browseQuery.trim()) {
-        setBrowseQuery('')
-        setBrowseSearchOpen(false)
-      } else if (query.trim()) {
-        setQuery('')
       } else if (activeTab !== 'home') {
         setActiveTab('home')
         setDockSqueezed(false)
@@ -910,39 +942,13 @@ export default function App() {
     }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
-  }, [sourcesSheetOpen, selectedItem, browseSearchOpen, query, browseQuery, activeTab, closeDetail])
-
-  // Horizontal swipe gesture between top-level tabs (slide left/right)
-  const handleTouchStart = useCallback((e: React.TouchEvent) => {
-    if (selectedItem || sourcesSheetOpen) return
-    const t = e.touches[0]
-    touchStartRef.current = { x: t.clientX, y: t.clientY }
-  }, [selectedItem, sourcesSheetOpen])
-
-  const handleTouchEnd = useCallback((e: React.TouchEvent) => {
-    if (selectedItem || sourcesSheetOpen || !touchStartRef.current) return
-    const t = e.changedTouches[0]
-    const dx = t.clientX - touchStartRef.current.x
-    const dy = t.clientY - touchStartRef.current.y
-    touchStartRef.current = null
-    if (Math.abs(dx) < 75 || Math.abs(dx) < Math.abs(dy) * 1.6) return
-    const order: NavTab[] = ['home', 'browse', 'library', 'settings']
-    const idx = order.indexOf(activeTab)
-    const next = idx + (dx < 0 ? 1 : -1)
-    if (next >= 0 && next < order.length) {
-      setActiveTab(order[next])
-      setDockSqueezed(false)
-      if (scrollRef.current) scrollRef.current.scrollTop = 0
-    }
-  }, [selectedItem, sourcesSheetOpen, activeTab])
+  }, [confirmReq, downloadSheet, sourcesSheetOpen, searchOpen, savedOpen, selectedItem, activeTab, closeDetail])
 
   return (
     <div className="h-dvh w-full bg-[#07080b] text-[#f4f4f6] flex flex-col overflow-hidden">
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        onTouchStart={handleTouchStart}
-        onTouchEnd={handleTouchEnd}
         className="flex-1 overflow-y-auto overflow-x-clip overscroll-y-contain scroll-smooth"
       >
         {selectedItem ? (
@@ -976,8 +982,12 @@ export default function App() {
             onBack={closeDetail}
             onLoadStreams={() => void loadStreams(undefined, undefined, undefined, undefined, true)}
             onPlay={(rel) => void handlePlay(rel)}
-            onDownload={(rel, se, ep) => void handleDownload(rel, se, ep)}
-            onBatchDownload={handleBatchDownload}
+            onOpenDownload={(preselected, se, ep) => {
+              setSelectedSeason(se)
+              setSelectedEpisode(ep)
+              setDownloadSheet({ preselected, season: se, episode: ep })
+              if (!streams) void loadStreams(selectedItem, details, se, ep, true)
+            }}
             onSwitchCandidate={(cand) => {
               setDetails(cand.details)
               setStreams({
@@ -994,51 +1004,30 @@ export default function App() {
             sourcesSheetOpen={sourcesSheetOpen}
             onCloseSourcesSheet={() => setSourcesSheetOpen(false)}
           />
-        ) : activeTab === 'home' ? (
-          <HomeScreen
-            query={query}
-            onQueryChange={setQuery}
-            searchResults={searchResults}
-            searching={searching}
-            searchError={searchError}
-            history={history}
-            featured={browseItems}
-            featuredLoading={browseLoading}
-            isHeroSaved={Boolean(
-              browseItems[0] && favorites.some((f) => f.subject_id === browseItems[0].id.value),
-            )}
-            onToggleHeroSave={(heroItem) => {
+        ) : savedOpen ? (
+          <SavedScreen
+            favorites={favorites}
+            onBack={() => setSavedOpen(false)}
+            onOpenItem={(item) => void openDetail(item)}
+            onRemoveSaved={(fav) => {
               if (!inTauri) return
-              void getMediaDetails(heroItem.id.provider, heroItem.id.value)
+              void getMediaDetails(fav.provider as ProviderKind, fav.subject_id)
                 .then((d) => toggleFavorite(d.id.provider, d))
-                .then((added) =>
-                  getFavorites().then((favs) => {
-                    setFavorites(favs)
-                    showToast(added ? 'Saved to Library' : 'Removed from Library')
-                  }),
-                )
+                .then(() => getFavorites().then(setFavorites))
+                .then(() => showToast('Removed from Saved'))
                 .catch((e) => showToast(String(e)))
             }}
-            onOpenItem={(item) => void openDetail(item)}
-            onPrefetchItem={handlePrefetch}
-            onCancelPrefetch={handleCancelPrefetch}
-            onResumeHistory={handleResumeHistory}
+            requestConfirm={setConfirmReq}
           />
-        ) : activeTab === 'browse' ? (
-          <BrowseScreen
-            items={displayedBrowseItems}
-            query={browseQuery}
-            onQueryChange={setBrowseQuery}
-            searchOpen={browseSearchOpen}
-            onSearchOpenChange={setBrowseSearchOpen}
-            searching={browseSearching}
-            searchError={browseSearchError}
+        ) : activeTab === 'home' ? (
+          <HomeScreen
+            history={history}
+            featured={browseItems}
+            anime={animeItems}
+            exploreItems={displayedBrowseItems}
             filter={browseFilter}
-            onFilterChange={(next) => {
-              setBrowseFilter(next)
-              if (scrollRef.current) scrollRef.current.scrollTop = 0
-            }}
-            loading={browseLoading}
+            onFilterChange={setBrowseFilter}
+            featuredLoading={browseLoading}
             loadingMore={browseLoadingMore}
             hasMore={browseHasMore}
             notice={browseNotice}
@@ -1050,20 +1039,37 @@ export default function App() {
                 true,
               )
             }
+            isHeroSaved={Boolean(
+              browseItems[0] && favorites.some((f) => f.subject_id === browseItems[0].id.value),
+            )}
+            onToggleHeroSave={(heroItem) => {
+              if (!inTauri) return
+              void getMediaDetails(heroItem.id.provider, heroItem.id.value)
+                .then((d) => toggleFavorite(d.id.provider, d))
+                .then((added) =>
+                  getFavorites().then((favs) => {
+                    setFavorites(favs)
+                    showToast(added ? 'Saved' : 'Removed from Saved')
+                  }),
+                )
+                .catch((e) => showToast(String(e)))
+            }}
+            onOpenSaved={() => setSavedOpen(true)}
+            savedCount={favorites.length}
             onOpenItem={(item) => void openDetail(item)}
             onPrefetchItem={handlePrefetch}
             onCancelPrefetch={handleCancelPrefetch}
+            onResumeHistory={handleResumeHistory}
           />
         ) : activeTab === 'library' ? (
           <LibraryScreen
             tab={libraryTab}
             onTabChange={setLibraryTab}
-            favorites={favorites}
             history={history}
             downloads={downloads}
             localFiles={localFiles}
-            onOpenItem={(item) => void openDetail(item)}
             onResumeHistory={handleResumeHistory}
+            requestConfirm={setConfirmReq}
             onRemoveHistory={(h) => {
               void removeHistoryItem(h.provider, h.subject_id, h.season, h.episode)
                 .then(() => getHistory().then(setHistory))
@@ -1149,15 +1155,6 @@ export default function App() {
               setRefreshMode(mode)
               void setRefreshRate(mode).catch((e) => showToast(String(e)))
             }}
-            onClearHistory={() => {
-              if (!inTauri) return
-              void clearHistory()
-                .then(() => {
-                  setHistory([])
-                  showToast('History cleared')
-                })
-                .catch((e) => showToast(String(e)))
-            }}
             updateInfo={updateInfo}
             checkingUpdate={checkingUpdate}
             onCheckUpdate={() => {
@@ -1182,8 +1179,8 @@ export default function App() {
         )}
       </div>
 
-      {/* Signature Left-Squeezing Adaptive Bottom Dock (hidden inside Detail / Sources sheet) */}
-      {!selectedItem && !sourcesSheetOpen && (
+      {/* Bottom pill Home · Library · Settings + search circle (hidden on Detail) */}
+      {!selectedItem && !sourcesSheetOpen && !searchOpen && (
         <SqueezingDock
           active={activeTab}
           squeezed={dockSqueezed}
@@ -1193,12 +1190,10 @@ export default function App() {
             if (scrollRef.current) scrollRef.current.scrollTop = 0
           }}
           onExpand={() => setDockSqueezed(false)}
-          onOpenSearch={() => {
-            setActiveTab('browse')
-            setBrowseSearchOpen(true)
-            setDockSqueezed(false)
-            if (scrollRef.current) scrollRef.current.scrollTop = 0
-          }}
+          onOpenSearch={() => setSearchOpen(true)}
+          libraryBadge={
+            downloads.filter((d) => d.status.toLowerCase().startsWith('download')).length
+          }
           canResume={history.length > 0}
           resumeTitle={history[0]?.title}
           hasTorrentPill={Boolean(bgTorrent)}
@@ -1251,6 +1246,7 @@ export default function App() {
               .catch((e) => showToast(String(e)))
           }}
           onStop={() => {
+            torrentGenRef.current++
             setBgTorrent(null)
             torrentProgressStore.setStatus(null)
             void stopTorrentStream().catch(() => {})
@@ -1259,13 +1255,57 @@ export default function App() {
         />
       )}
 
-      {/* Minimal Dark Toast */}
+      {/* Search — full-screen, pops out of the search circle */}
+      {searchOpen && (
+        <SearchOverlay
+          query={query}
+          onQueryChange={setQuery}
+          results={searchResults}
+          searching={searching}
+          error={searchError}
+          onClose={() => {
+            setSearchOpen(false)
+            setQuery('')
+          }}
+          onOpenItem={(item) => {
+            setSearchOpen(false)
+            setQuery('')
+            void openDetail(item)
+          }}
+          onPrefetchItem={handlePrefetch}
+          onCancelPrefetch={handleCancelPrefetch}
+        />
+      )}
+
+      {/* Download options sheet — never starts on tap */}
+      {downloadSheet && selectedItem && (
+        <DownloadSheet
+          title={details?.title ?? selectedItem.title}
+          isSeries={(details?.seasons.length ?? 0) > 0}
+          seasons={details?.seasons ?? []}
+          initialSeason={downloadSheet.season}
+          initialEpisode={downloadSheet.episode}
+          releases={streams?.releases ?? []}
+          releasesLoading={streamsLoading}
+          captionsAvailable={(streams?.subtitles.length ?? 0) > 0}
+          preselected={downloadSheet.preselected}
+          onClose={() => setDownloadSheet(null)}
+          onConfirm={handleDownloadChoice}
+        />
+      )}
+
+      {confirmReq && (
+        <ConfirmDelete request={confirmReq} onCancel={() => setConfirmReq(null)} />
+      )}
+
+      {/* Top toast — never eats taps */}
+
       {toast && (
         <div
           role="status"
           className="fixed top-[max(1rem,env(safe-area-inset-top))] inset-x-4 z-50 flex justify-center pointer-events-none"
         >
-          <div className="bc-dock-pill px-4 py-2 rounded-full text-xs font-medium text-white max-w-full truncate">
+          <div className="bc-glass px-4 py-2 rounded-full text-xs font-medium text-white max-w-full truncate">
             {toast}
           </div>
         </div>
@@ -1285,4 +1325,87 @@ function dedupeCatalog(items: CatalogItem[]): CatalogItem[] {
     }
   }
   return out
+}
+
+function SearchOverlay({
+  query,
+  onQueryChange,
+  results,
+  searching,
+  error,
+  onClose,
+  onOpenItem,
+  onPrefetchItem,
+  onCancelPrefetch,
+}: {
+  query: string
+  onQueryChange: (q: string) => void
+  results: CatalogItem[]
+  searching: boolean
+  error: string | null
+  onClose: () => void
+  onOpenItem: (item: CatalogItem) => void
+  onPrefetchItem: (item: CatalogItem) => void
+  onCancelPrefetch: () => void
+}) {
+  const hasQuery = query.trim().length > 0
+  return (
+    <div className="bc-search-pop fixed inset-0 z-[55] bg-[#07080b] overflow-y-auto">
+      <div className="px-3.5 pt-[max(1rem,env(safe-area-inset-top))] pb-16 space-y-4 max-w-5xl mx-auto">
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              autoFocus
+              type="search"
+              value={query}
+              onChange={(e) => onQueryChange(e.target.value)}
+              placeholder="Search movies, series, anime…"
+              className="w-full h-11 pl-10 pr-9 rounded-full bg-[#14161d] border border-white/12 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
+            />
+            {hasQuery && (
+              <button
+                type="button"
+                onClick={() => onQueryChange('')}
+                aria-label="Clear search"
+                className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full flex items-center justify-center text-zinc-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-11 px-3 text-xs font-medium text-zinc-300 hover:text-white shrink-0"
+          >
+            Cancel
+          </button>
+        </div>
+        {error && <p className="text-xs text-rose-300 px-1">{error}</p>}
+        {hasQuery ? (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between px-0.5">
+              <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-400">
+                {searching ? 'Searching…' : 'Results'}
+              </h2>
+              {!searching && <span className="text-xs text-zinc-500">{results.length}</span>}
+            </div>
+            <PosterGrid
+              items={results}
+              onOpen={onOpenItem}
+              onPrefetch={onPrefetchItem}
+              onCancelPrefetch={onCancelPrefetch}
+              loading={searching}
+              emptyText={searching ? 'Searching providers…' : 'No matches found.'}
+            />
+          </div>
+        ) : (
+          <p className="py-16 text-center text-xs text-zinc-500">
+            Search across MovieBox, 4KHDHub, Dramachi & Torrentio
+          </p>
+        )}
+      </div>
+    </div>
+  )
 }
