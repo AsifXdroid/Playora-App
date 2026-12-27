@@ -1,6 +1,6 @@
-export type NavTab = 'home' | 'browse' | 'library' | 'settings'
+export type NavTab = 'home' | 'library' | 'settings'
 export type BrowseFilter = 'all' | 'movie' | 'series' | 'anime'
-export type LibraryTab = 'favorites' | 'history' | 'downloads'
+export type LibraryTab = 'history' | 'downloads'
 
 export const BROWSE_SNAPSHOT_KEY = 'playora.browse_snapshot_v2'
 export const ANIME_SNAPSHOT_KEY = 'playora.anime_snapshot_v2'
