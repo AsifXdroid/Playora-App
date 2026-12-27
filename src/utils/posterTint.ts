@@ -9,7 +9,7 @@ const FALLBACK_PALETTE: [number, number, number][] = [
   [245, 158, 11],  // amber
   [251, 113, 133], // rose
   [167, 139, 250], // violet
-  [52, 211, 153],  // emerald
+  [226, 232, 240], // pale slate (white family, no green accent)
 ]
 
 const TINT_CACHE_MAX = 120
