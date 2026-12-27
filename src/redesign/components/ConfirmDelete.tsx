@@ -20,7 +20,7 @@ export function ConfirmDelete({
 }) {
   return (
     <div
-      className="fixed inset-0 z-[70] bg-black/70 flex items-end sm:items-center justify-center px-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
+      className="fixed inset-0 z-[70] bg-black/70 flex items-center justify-center px-4"
       onClick={onCancel}
       role="presentation"
     >

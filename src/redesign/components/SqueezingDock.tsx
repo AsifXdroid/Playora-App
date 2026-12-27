@@ -4,7 +4,7 @@
 // Fake glass only (translucent fill + border + highlight, no live blur).
 // Squeezes to a single icon on scroll down; tap to expand.
 
-import { Home, Library, Play, Search, Settings } from 'lucide-react'
+import { Home, Library, Search, Settings } from 'lucide-react'
 import type { NavTab } from '../types'
 
 interface SqueezingDockProps {
@@ -15,9 +15,6 @@ interface SqueezingDockProps {
   onOpenSearch: () => void
   /** Downloads badge count shown on the Library icon. */
   libraryBadge?: number
-  canResume: boolean
-  resumeTitle?: string | null
-  onResume: () => void
   hasTorrentPill?: boolean
 }
 
@@ -34,9 +31,6 @@ export function SqueezingDock({
   onExpand,
   onOpenSearch,
   libraryBadge = 0,
-  canResume,
-  resumeTitle,
-  onResume,
   hasTorrentPill = false,
 }: SqueezingDockProps) {
   const activeIdx = Math.max(0, TABS.findIndex((t) => t.id === active))
@@ -107,19 +101,6 @@ export function SqueezingDock({
             )}
           </button>
         </nav>
-        {canResume && (
-          <button
-            type="button"
-            onClick={onResume}
-            tabIndex={squeezed ? -1 : 0}
-            aria-label={resumeTitle ? `Resume ${resumeTitle}` : 'Resume last watched'}
-            className={`w-[48px] h-[48px] rounded-full bg-white text-[#07080b] flex items-center justify-center shadow-[0_8px_24px_rgba(0,0,0,0.45)] shrink-0 transition-[transform,opacity] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-95 ${
-              squeezed ? 'scale-0 opacity-0 pointer-events-none' : 'scale-100 opacity-100'
-            }`}
-          >
-            <Play className="w-5 h-5 fill-current ml-0.5" />
-          </button>
-        )}
       </div>
       <button
         type="button"

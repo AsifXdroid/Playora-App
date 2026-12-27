@@ -7,8 +7,8 @@
 import { Check, ChevronRight, Download, X } from 'lucide-react'
 import { useMemo, useRef, useState } from 'react'
 import { formatBytes, type Episode, type Release, type Season } from '../../api/moviebox'
-import { isHindi, rankReleases } from '../smartPick'
-import { providerLabel } from '../types'
+import { rankReleases, withoutPreviews } from '../smartPick'
+import { SourceFolding, type ProviderGroup } from './SourceFolding'
 
 export interface DownloadChoice {
   release: Release
@@ -42,10 +42,23 @@ export function DownloadSheet({
   onClose,
   onConfirm,
 }: DownloadSheetProps) {
+  const cleanReleases = useMemo(() => withoutPreviews(releases), [releases])
   const ranked = useMemo(
-    () => rankReleases(releases, { forDownload: true, hasCaptions: captionsAvailable }),
-    [releases, captionsAvailable],
+    () => rankReleases(cleanReleases, { forDownload: true, hasCaptions: captionsAvailable }),
+    [cleanReleases, captionsAvailable],
   )
+  // Same smart folding as Sources, incl. alternatives' direct releases.
+  const providerGroups: ProviderGroup[] = useMemo(() => {
+    const all = ['moviebox', 'fourkhdhub', 'dramachi', 'addons'] as const
+    return all.map((provider) => {
+      const rels = cleanReleases.filter((r) => r.provider === provider)
+      return {
+        provider,
+        releases: rels,
+        state: releasesLoading && rels.length === 0 ? 'checking' : rels.length ? 'found' : 'none',
+      } as ProviderGroup
+    })
+  }, [cleanReleases, releasesLoading])
   const [picked, setPicked] = useState<Release | null>(preselected ?? null)
   const chosen = picked ?? ranked[0]?.release ?? null
 
@@ -227,58 +240,14 @@ export function DownloadSheet({
                 No downloadable source found for this title yet.
               </p>
             ) : (
-              ranked.map(({ release: rel, isBest, torrent }, idx) => {
-                const selected = chosen === rel
-                return (
-                  <button
-                    key={`${rel.provider}-${idx}-${rel.filename}`}
-                    type="button"
-                    onClick={() => setPicked(rel)}
-                    aria-pressed={selected}
-                    className={`w-full rounded-2xl border p-3 flex items-center gap-3 text-left transition-colors ${
-                      selected
-                        ? 'border-white bg-white/[0.10]'
-                        : 'border-white/[0.08] bg-white/[0.04]'
-                    }`}
-                  >
-                    <span
-                      className={`w-5 h-5 rounded-full border flex items-center justify-center shrink-0 ${
-                        selected ? 'bg-white border-white text-[#07080b]' : 'border-white/30'
-                      }`}
-                    >
-                      {selected && <Check className="w-3 h-3" />}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="flex items-center gap-1.5 flex-wrap">
-                        <span className="text-[13px] font-semibold text-white">
-                          {rel.quality || 'Auto'} · {providerLabel(rel.provider)}
-                        </span>
-                        {isBest && (
-                          <span className="px-1.5 py-0.5 rounded-md bg-white text-[#07080b] text-[10px] font-bold">
-                            BEST
-                          </span>
-                        )}
-                        {torrent && (
-                          <span className="px-1.5 py-0.5 rounded-md bg-white/[0.10] text-zinc-300 text-[10px] font-semibold">
-                            TORRENT{typeof rel.seeders === 'number' ? ` · ${rel.seeders} seeders` : ''}
-                          </span>
-                        )}
-                      </span>
-                      <span className="block text-[11px] text-zinc-400 truncate mt-0.5">
-                        {[
-                          isHindi(rel) ? 'Hindi' : rel.language,
-                          rel.size_bytes
-                            ? `${formatBytes(rel.size_bytes)}${isSeries ? ' per episode' : ''}`
-                            : null,
-                          captionsAvailable ? 'Captions available' : 'No captions',
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </span>
-                    </span>
-                  </button>
-                )
-              })
+              <SourceFolding
+                groups={providerGroups}
+                best={ranked[0]?.release ?? null}
+                selected={chosen}
+                forDownload
+                captionsAvailable={captionsAvailable}
+                onPick={setPicked}
+              />
             )}
             <p className="text-[11px] text-zinc-500 px-0.5">Saves to Download/Playora</p>
           </section>
