@@ -92,8 +92,8 @@ export function TorrentFloatingPill({
   const ringC = 2 * Math.PI * 15.5
 
   return (
-    <div className="fixed bottom-[max(4.75rem,calc(env(safe-area-inset-bottom)+4.1rem))] inset-x-4 z-40 flex justify-center pointer-events-none">
-      <div className="bc-dock-pill pointer-events-auto rounded-full pl-2 pr-2 py-1.5 flex items-center gap-2.5 max-w-[360px] w-full">
+    <div className="fixed bottom-[max(4.75rem,calc(env(safe-area-inset-bottom)+4.1rem))] right-3.5 z-40 flex justify-end pointer-events-none">
+      <div className="bc-dock-pill pointer-events-auto rounded-full pl-1.5 pr-1.5 py-1.5 flex items-center gap-2 max-w-[240px]">
         <button
           type="button"
           onClick={() => {
@@ -101,7 +101,7 @@ export function TorrentFloatingPill({
           }}
           className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
         >
-          <span className="relative w-10 h-10 shrink-0 flex items-center justify-center">
+          <span className="relative w-8 h-8 shrink-0 flex items-center justify-center">
             <svg className="absolute inset-0 -rotate-90" viewBox="0 0 36 36" aria-hidden>
               <circle cx="18" cy="18" r="15.5" fill="none" stroke="rgba(255,255,255,0.16)" strokeWidth="3" />
               <circle
