@@ -6,6 +6,7 @@ import { useRef, useState } from 'react'
 import type { CatalogItem, FavoriteItem, ProviderKind } from '../../api/moviebox'
 import { PosterArt } from '../../components/PosterArt'
 import type { ConfirmDeleteRequest } from '../components/ConfirmDelete'
+import { cleanTitle } from './LibraryScreen'
 
 interface SavedScreenProps {
   favorites: FavoriteItem[]
@@ -87,10 +88,10 @@ export function SavedScreen({
               onContextMenu={(e) => e.preventDefault()}
               className="cv-card relative aspect-2/3 w-full rounded-2xl overflow-hidden text-left border border-white/[0.08] bg-[#101218] active:scale-[0.97] transition-transform select-none"
             >
-              <PosterArt title={fav.title} posterUrl={fav.cover_url} showOverlayText={false} />
+              <PosterArt title={cleanTitle(fav.title)} posterUrl={fav.cover_url} showOverlayText={false} />
               <div className="pointer-events-none absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-[#08090c] via-[#08090c]/55 to-transparent" />
               <div className="pointer-events-none absolute inset-x-0 bottom-0 p-2.5">
-                <p className="text-[13px] font-medium text-white leading-tight line-clamp-2">{fav.title}</p>
+                <p className="text-[13px] font-medium text-white leading-tight line-clamp-2">{cleanTitle(fav.title)}</p>
                 <p className="text-[11px] text-zinc-400 mt-0.5">
                   {fav.stype === 2 ? 'Series' : 'Movie'}
                   {fav.release_year ? ` · ${fav.release_year}` : ''}
@@ -116,7 +117,7 @@ export function SavedScreen({
                 setMenuFor(null)
                 requestConfirm({
                   title: 'Remove from Saved?',
-                  message: `"${fav.title}" will be removed from your saved list.`,
+                  message: `"${cleanTitle(fav.title)}" will be removed from your saved list.`,
                   confirmLabel: 'Remove',
                   onConfirm: () => onRemoveSaved(fav),
                 })

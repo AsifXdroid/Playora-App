@@ -36,6 +36,15 @@ interface LibraryScreenProps {
 
 type DlGroup = 'active' | 'paused' | 'failed' | 'finished'
 
+/** Clean display title: never show a file path or extension clutter. */
+export function cleanTitle(raw: string): string {
+  let t = (raw ?? '').trim()
+  // Strip any directory path ( /storage/.../Movie.mkv → Movie.mkv )
+  t = t.split(/[\\/]/).filter(Boolean).pop() ?? t
+  t = t.replace(/\.(mp4|mkv|webm|avi|mov|m4v|part)$/i, '')
+  return t.replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim() || 'Video'
+}
+
 function groupOf(d: UiDownloadItem): DlGroup {
   const s = d.status.toLowerCase()
   if (s.startsWith('fail') || s.startsWith('error')) return 'failed'
@@ -114,19 +123,19 @@ export function LibraryScreen({
   const downloadCard = (d: UiDownloadItem) => {
     const group = groupOf(d)
     return (
-      <div key={d.id} className="bc-surface rounded-2xl p-3 flex gap-3">
+      <div key={d.id} className="py-3 flex gap-3 border-b border-white/[0.06]">
         <div className="w-11 aspect-2/3 rounded-xl overflow-hidden shrink-0 border border-white/10">
-          <PosterArt title={d.title} posterUrl={d.cover_url} showOverlayText={false} />
+          <PosterArt title={cleanTitle(d.title)} posterUrl={d.cover_url} showOverlayText={false} />
         </div>
         <div className="min-w-0 flex-1 space-y-1.5">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
-              <p className="text-sm font-medium text-white truncate">{d.title}</p>
+              <p className="text-sm font-medium text-white truncate">{cleanTitle(d.title)}</p>
               <p className="text-xs text-zinc-400 truncate mt-0.5">
                 {group === 'failed'
                   ? plainDownloadReason(d.status)
                   : [
-                      d.subtitle,
+                      d.subtitle && !d.subtitle.includes('/') ? d.subtitle : null,
                       d.total ? formatBytes(d.total) : null,
                       group === 'active'
                         ? `${d.percent.toFixed(0)}%${d.bytes_per_second > 0 ? ` · ${formatSpeed(d.bytes_per_second)}` : ''}`
@@ -165,11 +174,11 @@ export function LibraryScreen({
                 onClick={() =>
                   requestConfirm({
                     title: 'Delete download?',
-                    message: `"${d.title}" and its file will be deleted from this device.`,
+                    message: `"${cleanTitle(d.title)}" and its file will be deleted from this device.`,
                     onConfirm: () => onDeleteDownload(d.id),
                   })
                 }
-                aria-label={`Delete ${d.title}`}
+                aria-label={`Delete ${cleanTitle(d.title)}`}
                 className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center text-zinc-400 hover:text-rose-300"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -240,13 +249,13 @@ export function LibraryScreen({
                   onPointerCancel={endPress}
                   onPointerLeave={endPress}
                   onContextMenu={(e) => e.preventDefault()}
-                  className="bc-surface w-full rounded-2xl p-2.5 flex items-center gap-3 text-left select-none active:scale-[0.99] transition-transform"
+                  className="w-full py-2.5 flex items-center gap-3 text-left select-none border-b border-white/[0.06] active:opacity-80 transition-opacity"
                 >
                   <div className="w-11 aspect-2/3 rounded-xl overflow-hidden shrink-0 border border-white/10">
-                    <PosterArt title={h.title} posterUrl={h.cover_url} showOverlayText={false} />
+                    <PosterArt title={cleanTitle(h.title)} posterUrl={h.cover_url} showOverlayText={false} />
                   </div>
                   <div className="min-w-0 flex-1">
-                    <p className="text-sm font-medium text-white truncate">{h.title}</p>
+                    <p className="text-sm font-medium text-white truncate">{cleanTitle(h.title)}</p>
                     <p className="text-xs text-zinc-400 truncate mt-0.5">
                       {h.season > 0 && h.episode > 0 ? `S${h.season} · E${h.episode} · ` : ''}
                       {h.formatted_progress}
@@ -287,7 +296,7 @@ export function LibraryScreen({
                   {localFiles.map((f) => (
                     <div
                       key={f.path}
-                      className="bc-surface rounded-2xl p-3 flex items-center justify-between gap-2.5"
+                      className="py-3 flex items-center justify-between gap-2.5 border-b border-white/[0.06]"
                     >
                       <button
                         type="button"
@@ -298,7 +307,7 @@ export function LibraryScreen({
                           <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
                         </span>
                         <div className="min-w-0">
-                          <p className="text-sm font-medium text-white truncate">{f.title}</p>
+                          <p className="text-sm font-medium text-white truncate">{cleanTitle(f.title)}</p>
                           <p className="text-xs text-zinc-400 truncate">
                             {formatBytes(f.size_bytes)} · {f.category}
                           </p>
@@ -309,11 +318,11 @@ export function LibraryScreen({
                         onClick={() =>
                           requestConfirm({
                             title: 'Delete file?',
-                            message: `"${f.title}" will be deleted from this device.`,
+                            message: `"${cleanTitle(f.title)}" will be deleted from this device.`,
                             onConfirm: () => onDeleteLocalFile(f.path),
                           })
                         }
-                        aria-label={`Delete ${f.title}`}
+                        aria-label={`Delete ${cleanTitle(f.title)}`}
                         className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center text-zinc-400 hover:text-rose-300 shrink-0"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -329,11 +338,11 @@ export function LibraryScreen({
 
       {menuFor && (
         <div
-          className="fixed inset-0 z-[65] bg-black/60 flex items-end justify-center px-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
+          className="fixed inset-0 z-[65] bg-black/60 flex items-center justify-center px-4"
           onClick={() => setMenuFor(null)}
         >
           <div className="bc-glass w-full max-w-sm rounded-3xl p-2" onClick={(e) => e.stopPropagation()}>
-            <p className="px-3 py-2 text-sm font-medium text-white truncate">{menuFor.title}</p>
+            <p className="px-3 py-2 text-sm font-medium text-white truncate">{cleanTitle(menuFor.title)}</p>
             <button
               type="button"
               onClick={() => {
@@ -341,7 +350,7 @@ export function LibraryScreen({
                 setMenuFor(null)
                 requestConfirm({
                   title: 'Remove from history?',
-                  message: `"${h.title}" and its saved progress will be removed.`,
+                  message: `"${cleanTitle(h.title)}" and its saved progress will be removed.`,
                   confirmLabel: 'Remove',
                   onConfirm: () => onRemoveHistory(h),
                 })

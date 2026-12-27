@@ -27,7 +27,8 @@ import {
 } from '../../api/moviebox'
 import { WatchlistMorphButton } from '../../components/WatchlistMorphButton'
 import { extractPosterTint, getCachedPosterTint } from '../../utils/posterTint'
-import { rankReleases } from '../smartPick'
+import { bestRelease as pickBest, withoutPreviews } from '../smartPick'
+import { SourceFolding, type ProviderGroup } from '../components/SourceFolding'
 import { providerLabel } from '../types'
 
 interface DetailScreenProps {
@@ -53,7 +54,6 @@ interface DetailScreenProps {
   onPlay: (release?: Release) => void
   /** Opens the download options sheet — download never starts on tap. */
   onOpenDownload: (preselected: Release | null, season: number, episode: number) => void
-  onSwitchCandidate: (candidate: SwitchCandidate) => void
   onSelectSubtitle: (url: string | null) => void
   onOpenSourcesSheet: () => void
   sourcesSheetOpen: boolean
@@ -82,7 +82,6 @@ export function DetailScreen({
   onLoadStreams,
   onPlay,
   onOpenDownload,
-  onSwitchCandidate,
   onSelectSubtitle,
   onOpenSourcesSheet,
   sourcesSheetOpen,
@@ -117,14 +116,41 @@ export function DetailScreen({
   )
   const episodes = currentSeasonObj?.episodes ?? []
 
-  const releases = streams?.releases ?? []
+  const releases = useMemo(() => withoutPreviews(streams?.releases ?? []), [streams])
   const subtitles: SubtitleOption[] = streams?.subtitles ?? []
-  // Smart picker: Play and the Sources list use the Best-scored release.
-  const ranked = useMemo(
-    () => rankReleases(releases, { hasCaptions: subtitles.length > 0 }),
-    [releases, subtitles.length],
+  // Smart folding: every provider accounted for (checking/found/none),
+  // cross-provider Best pinned and used by Play by default.
+  const providerGroups: ProviderGroup[] = useMemo(() => {
+    const serving = streams?.served_by
+    const all = ['moviebox', 'fourkhdhub', 'dramachi', 'addons'] as const
+    return all.map((provider) => {
+      if (provider === serving) {
+        return {
+          provider,
+          releases,
+          state: streamsLoading && releases.length === 0 ? 'checking' : releases.length ? 'found' : 'none',
+        } as ProviderGroup
+      }
+      const alt = alternatives.find((a) => a.provider === provider)
+      if (alt) {
+        const clean = withoutPreviews(alt.releases)
+        return { provider, releases: clean, state: clean.length ? 'found' : 'none' } as ProviderGroup
+      }
+      return {
+        provider,
+        releases: [],
+        state: alternativesLoading || streamsLoading ? 'checking' : 'none',
+      } as ProviderGroup
+    })
+  }, [streams, releases, alternatives, alternativesLoading, streamsLoading])
+  const bestRelease = useMemo(
+    () =>
+      pickBest(
+        providerGroups.flatMap((g) => g.releases),
+        { hasCaptions: subtitles.length > 0 },
+      ) ?? undefined,
+    [providerGroups, subtitles.length],
   )
-  const bestRelease = ranked[0]?.release
 
   const metaChips = useMemo(() => {
     const chips: string[] = []
@@ -201,12 +227,19 @@ export function DetailScreen({
             decoding="async"
             referrerPolicy="no-referrer"
             className="w-full h-full object-cover object-top"
+            style={{
+              // Blend into the page background: no hard edge / border line.
+              maskImage:
+                'linear-gradient(180deg, black 0%, black 55%, rgba(0,0,0,0.65) 78%, transparent 100%)',
+              WebkitMaskImage:
+                'linear-gradient(180deg, black 0%, black 55%, rgba(0,0,0,0.65) 78%, transparent 100%)',
+            }}
           />
         )}
         <div
           className="absolute inset-0"
           style={{
-            background: `linear-gradient(180deg, rgba(0,0,0,0.52) 0%, rgba(0,0,0,0.08) 42%, rgba(${heroTint}, 0.20) 100%)`,
+            background: `linear-gradient(180deg, rgba(0,0,0,0.52) 0%, rgba(0,0,0,0.08) 38%, rgba(${heroTint}, 0.16) 68%, rgba(7,8,11,0.88) 92%, #07080b 100%)`,
           }}
         />
 
@@ -503,78 +536,19 @@ export function DetailScreen({
                 </div>
               )}
 
-              {streamsLoading && releases.length === 0 ? (
-                <p className="py-10 text-center text-xs text-zinc-400">Searching sources…</p>
-              ) : releases.length === 0 ? (
-                <p className="py-8 text-center text-xs text-zinc-500">
-                  No direct streams on this provider.
-                </p>
-              ) : (
-                ranked.map(({ release: rel, isBest, torrent: magnet }, idx) => {
-                  return (
-                    <div
-                      key={`${rel.provider}-${idx}-${rel.filename}`}
-                      className="rounded-2xl border border-white/[0.08] bg-[#141720] p-3 flex items-center justify-between gap-2.5"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onCloseSourcesSheet()
-                          onPlay(rel)
-                        }}
-                        className="min-w-0 flex-1 text-left"
-                      >
-                        <p className="text-xs font-semibold text-white truncate">
-                          {rel.quality || 'Auto'} · {providerLabel(rel.provider)}
-                          {isBest ? ' · ★ Best' : ''}
-                          {magnet ? ' · Torrent' : ''}
-                          {typeof rel.seeders === 'number' ? ` · ${rel.seeders} seeders` : ''}
-                        </p>
-                        <p className="text-[11px] text-zinc-400 truncate mt-0.5">
-                          {rel.filename}
-                        </p>
-                        {(rel.size_bytes || rel.language) && (
-                          <p className="text-[11px] text-zinc-500 mt-0.5">
-                            {rel.size_bytes ? formatBytes(rel.size_bytes) : ''}
-                            {rel.size_bytes && rel.language ? ' · ' : ''}
-                            {rel.language ?? ''}
-                          </p>
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onCloseSourcesSheet()
-                          onOpenDownload(rel, isSeries ? selectedSeason : 0, isSeries ? selectedEpisode : 0)
-                        }}
-                        aria-label="Download release"
-                        className="w-9 h-9 rounded-full bg-white/[0.08] flex items-center justify-center text-zinc-200 shrink-0"
-                      >
-                        <Download className="w-4 h-4" />
-                      </button>
-                    </div>
-                  )
-                })
-              )}
-
-              {(alternativesLoading || alternatives.length > 0) && (
-                <div className="pt-2 space-y-1.5 border-t border-white/[0.07]">
-                  <p className="text-[11px] uppercase tracking-wider text-zinc-400 px-1">
-                    Other providers {alternativesLoading ? '· checking…' : ''}
-                  </p>
-                  {alternatives.map((cand) => (
-                    <button
-                      key={`${cand.provider}-${cand.details.id.value}`}
-                      type="button"
-                      onClick={() => onSwitchCandidate(cand)}
-                      className="w-full px-3 py-2.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] flex items-center justify-between text-xs text-zinc-200"
-                    >
-                      <span>{providerLabel(cand.provider)}</span>
-                      <span className="text-zinc-400">{cand.releases.length} sources</span>
-                    </button>
-                  ))}
-                </div>
-              )}
+              <SourceFolding
+                groups={providerGroups}
+                best={bestRelease ?? null}
+                captionsAvailable={subtitles.length > 0}
+                onPick={(rel) => {
+                  onCloseSourcesSheet()
+                  onPlay(rel)
+                }}
+                onDownloadRelease={(rel) => {
+                  onCloseSourcesSheet()
+                  onOpenDownload(rel, isSeries ? selectedSeason : 0, isSeries ? selectedEpisode : 0)
+                }}
+              />
             </div>
           </div>
         </div>
