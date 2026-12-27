@@ -48,6 +48,8 @@ pub struct Config {
     pub player_brightness: f32,
     pub player_volume: f32,
     pub playback_speed: f32,
+    /// Preferred aspect/fit mode: "fit" | "zoom" | "fill".
+    pub player_aspect: String,
     pub auto_next: bool,
     /// Desktop built-in player volume boost (100 = off, up to 200).
     /// Android keeps its own SharedPreferences copy; this is the
@@ -112,6 +114,7 @@ impl Default for Config {
             player_brightness: -1.0, // -1 = system brightness
             player_volume: 1.0,
             playback_speed: 1.0,
+            player_aspect: "fit".to_string(),
             auto_next: true,
             volume_boost_pct: 100,
             builtin_player_custom: String::new(),

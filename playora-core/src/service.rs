@@ -36,6 +36,9 @@ pub struct PlayoraService {
     pub router: SourceRouter,
     match_cache: Arc<Mutex<HashMap<String, MatchCacheEntry>>>,
     negative_cache: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Titles proven preview-only (no full option anywhere): removed
+    /// from browse/search lists (user, 2026-12-28).
+    preview_only_titles: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 #[derive(Clone)]
@@ -294,6 +297,7 @@ impl PlayoraService {
             router: SourceRouter::new(),
             match_cache: Arc::new(Mutex::new(HashMap::new())),
             negative_cache: Arc::new(Mutex::new(HashMap::new())),
+            preview_only_titles: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -613,7 +617,7 @@ impl PlayoraService {
                 ProviderError::Unavailable("Search is unavailable".to_string())
             }));
         }
-        Ok(merge_search_results(query, grouped))
+        Ok(self.drop_preview_only_titles(merge_search_results(query, grouped)))
     }
 
     pub async fn fetch_addon_catalog(
@@ -912,7 +916,7 @@ impl PlayoraService {
                 ProviderError::Unavailable("Browse is unavailable".to_string())
             }));
         }
-        Ok(merge_browse_results(grouped))
+        Ok(self.drop_preview_only_titles(merge_browse_results(grouped)))
     }
 
     async fn details_typed_live(
@@ -1147,6 +1151,26 @@ impl PlayoraService {
         if let Ok(mut guard) = self.match_cache.lock() {
             guard.remove(&match_cache_key(title, year, media_type));
         }
+    }
+
+    fn mark_preview_only_title(&self, title: &str) {
+        if let Ok(mut guard) = self.preview_only_titles.lock() {
+            guard.insert(normalize_title(title), Instant::now());
+        }
+    }
+
+    fn drop_preview_only_titles(&self, items: Vec<CatalogItem>) -> Vec<CatalogItem> {
+        let Ok(mut guard) = self.preview_only_titles.lock() else {
+            return items;
+        };
+        guard.retain(|_, at| at.elapsed() < Duration::from_secs(24 * 60 * 60));
+        if guard.is_empty() {
+            return items;
+        }
+        items
+            .into_iter()
+            .filter(|i| !guard.contains_key(&normalize_title(&i.title)))
+            .collect()
     }
 
     fn negative_cached(
@@ -1549,6 +1573,10 @@ impl PlayoraService {
             };
         }
 
+        let _ = preview_releases;
+        if saw_preview_only_match {
+            self.mark_preview_only_title(title);
+        }
         SwitchOutcome::NotFound {
             info: NoProviderInfo {
                 checked,
@@ -1556,7 +1584,8 @@ impl PlayoraService {
                 unreachable,
                 unchecked,
             },
-            preview_releases,
+            // Previews are never offered (user, 2026-12-28).
+            preview_releases: Vec::new(),
         }
     }
 
@@ -1575,7 +1604,6 @@ impl PlayoraService {
         episode: usize,
         enabled: &[ProviderKind],
     ) -> Vec<SwitchCandidate> {
-        let deadline = Instant::now() + SWITCH_BUDGET;
         let is_series = media_type == MediaType::Series || season > 0 || episode > 0;
         let mut order: Vec<ProviderKind> = vec![ProviderKind::MovieBox];
         order.extend(Self::fallback_order(
@@ -1585,13 +1613,13 @@ impl PlayoraService {
         ));
         // fallback_order excludes the preferred (MovieBox) from its own
         // list, so the combined order is MovieBox + type order, deduped.
-        let mut out: Vec<SwitchCandidate> = Vec::new();
+        // Parallel walk (was sequential — slow providers past the budget
+        // never appeared). Previews stripped; empty candidates dropped.
+        use futures::stream::{FuturesUnordered, StreamExt};
+        let mut futs = FuturesUnordered::new();
         let mut seen: Vec<ProviderKind> = Vec::new();
         for provider in order {
-            if Instant::now() >= deadline || seen.contains(&provider) {
-                continue;
-            }
-            if !enabled.contains(&provider) || provider.is_bdix() {
+            if seen.contains(&provider) || !enabled.contains(&provider) || provider.is_bdix() {
                 continue;
             }
             if provider == ProviderKind::Addons
@@ -1605,14 +1633,31 @@ impl PlayoraService {
             if self.negative_cached(title, year, media_type, provider) {
                 continue;
             }
-            match self
-                .try_fallback_provider(
-                    provider, title, year, media_type, season, episode, is_series,
+            let svc = self.clone();
+            let title_owned = title.to_string();
+            futs.push(async move {
+                tokio::time::timeout(
+                    SWITCH_BUDGET,
+                    svc.try_fallback_provider(
+                        provider,
+                        &title_owned,
+                        year,
+                        media_type,
+                        season,
+                        episode,
+                        is_series,
+                    ),
                 )
                 .await
-            {
-                Ok(Some(cand)) => out.push(cand),
-                Ok(None) | Err(_) => {}
+            });
+        }
+        let mut out: Vec<SwitchCandidate> = Vec::new();
+        while let Some(res) = futs.next().await {
+            if let Ok(Ok(Some(mut cand))) = res {
+                cand.releases.retain(|r| !r.is_preview());
+                if !cand.releases.is_empty() {
+                    out.push(cand);
+                }
             }
         }
         out
