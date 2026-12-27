@@ -3,7 +3,7 @@
 //   - Performance & Display (Low-Spec Mode + Refresh Rate)
 //   - Playback (Quality, Auto-next, Captions, Language, Size, Speed)
 //   - Sources & Addons (Default source, Auto-switch, Torrentio, Live Health)
-//   - Storage & History (Download folder, Clear watch history)
+//   - Storage (Download folder only — no Clear all; history is per-item in Library)
 //   - Updates & About
 
 import {
@@ -45,7 +45,6 @@ interface SettingsScreenProps {
   refreshInfo: RefreshRateInfo | null
   refreshMode: RefreshRateMode | null
   onSetRefreshMode: (mode: RefreshRateMode) => void
-  onClearHistory: () => void
   updateInfo: AppUpdateInfo | null
   checkingUpdate: boolean
   onCheckUpdate: () => void
@@ -91,7 +90,6 @@ export function SettingsScreen({
   refreshInfo,
   refreshMode,
   onSetRefreshMode,
-  onClearHistory,
   updateInfo,
   checkingUpdate,
   onCheckUpdate,
@@ -99,7 +97,6 @@ export function SettingsScreen({
 }: SettingsScreenProps) {
   const [section, setSection] = useState<SettingsSection>('main')
   const [busyAddon, setBusyAddon] = useState(false)
-  const [confirmClear, setConfirmClear] = useState(false)
 
   const handlePreset = (preset: string) => {
     setBusyAddon(true)
@@ -398,7 +395,7 @@ export function SettingsScreen({
                         <span
                           className={`w-2 h-2 rounded-full shrink-0 ${
                             h.state === 'closed'
-                              ? 'bg-emerald-400'
+                              ? 'bg-white'
                               : h.state === 'half_open'
                                 ? 'bg-amber-400'
                                 : 'bg-rose-400'
@@ -497,41 +494,6 @@ export function SettingsScreen({
               </p>
             </div>
           )}
-          <div className="px-4 py-3 flex items-center justify-between gap-2">
-            <div>
-              <p className="text-sm text-zinc-100">Watch history</p>
-              <p className="text-xs text-zinc-400">Remove all saved progress</p>
-            </div>
-            {confirmClear ? (
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setConfirmClear(false)}
-                  className="h-8 px-3 rounded-full bg-white/[0.08] text-xs text-zinc-300"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClearHistory()
-                    setConfirmClear(false)
-                  }}
-                  className="h-8 px-3 rounded-full bg-rose-500 text-xs text-white font-semibold"
-                >
-                  Clear
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmClear(true)}
-                className="h-8 px-3 rounded-full bg-white/[0.08] text-xs text-zinc-200"
-              >
-                Clear
-              </button>
-            )}
-          </div>
         </div>
       </div>
 

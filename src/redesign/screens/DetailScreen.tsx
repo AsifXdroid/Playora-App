@@ -3,13 +3,12 @@
 //   - Floating top Back circle + "Playora" wordmark (collapses to slim sticky bar on scroll)
 //   - Bold title + compact bordered metadata chips (Year, Rating, Duration, Type)
 //   - Crisp white "Play S1 · E1" pill + Apple TV +/✓ morph circle + Download circle
-//   - Clean underline S1 / S2 / S3 season tabs + batch Select toggle
+//   - Clean underline S1 / S2 / S3 season tabs; batch ticks live in the download sheet
 //   - Wide 16:9 episode rows with download icons on the right
 //   - Peeking bottom "Sources · 1080p / 4K / Torrentio" floating pill
 
 import {
   ArrowLeft,
-  Check,
   Download,
   Play,
   Subtitles,
@@ -19,7 +18,6 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   formatBytes,
   type CatalogItem,
-  type Episode,
   type MediaDetails,
   type Release,
   type StreamsResponse,
@@ -29,7 +27,8 @@ import {
 } from '../../api/moviebox'
 import { WatchlistMorphButton } from '../../components/WatchlistMorphButton'
 import { extractPosterTint, getCachedPosterTint } from '../../utils/posterTint'
-import { isMagnetUrl, providerLabel, releaseBestUrl } from '../types'
+import { rankReleases } from '../smartPick'
+import { providerLabel } from '../types'
 
 interface DetailScreenProps {
   item: CatalogItem
@@ -52,8 +51,8 @@ interface DetailScreenProps {
   onBack: () => void
   onLoadStreams: () => void
   onPlay: (release?: Release) => void
-  onDownload: (release: Release, season: number, episode: number) => void
-  onBatchDownload: (episodes: Episode[], preferredProvider: string, preferredQuality: string) => Promise<void>
+  /** Opens the download options sheet — download never starts on tap. */
+  onOpenDownload: (preselected: Release | null, season: number, episode: number) => void
   onSwitchCandidate: (candidate: SwitchCandidate) => void
   onSelectSubtitle: (url: string | null) => void
   onOpenSourcesSheet: () => void
@@ -82,8 +81,7 @@ export function DetailScreen({
   onBack,
   onLoadStreams,
   onPlay,
-  onDownload,
-  onBatchDownload,
+  onOpenDownload,
   onSwitchCandidate,
   onSelectSubtitle,
   onOpenSourcesSheet,
@@ -98,10 +96,6 @@ export function DetailScreen({
     mediaType === 'series' || mediaType === 'anime' || (details?.seasons.length ?? 0) > 0
 
   const [heroTint, setHeroTint] = useState(() => getCachedPosterTint(poster, title))
-  const [batchMode, setBatchMode] = useState(false)
-  const [batchSelected, setBatchSelected] = useState<Set<number>>(new Set())
-  const [batchBusy, setBatchBusy] = useState(false)
-  const [batchQuality, setBatchQuality] = useState('720p')
   const [showSubs, setShowSubs] = useState(false)
   const [synopsisExpanded, setSynopsisExpanded] = useState(false)
 
@@ -116,11 +110,6 @@ export function DetailScreen({
     }
   }, [poster, title])
 
-  useEffect(() => {
-    setBatchMode(false)
-    setBatchSelected(new Set())
-  }, [selectedSeason, item.id.value])
-
   const seasons = details?.seasons ?? []
   const currentSeasonObj = useMemo(
     () => seasons.find((s) => s.number === selectedSeason) ?? seasons[0] ?? null,
@@ -130,7 +119,12 @@ export function DetailScreen({
 
   const releases = streams?.releases ?? []
   const subtitles: SubtitleOption[] = streams?.subtitles ?? []
-  const bestRelease = releases[0]
+  // Smart picker: Play and the Sources list use the Best-scored release.
+  const ranked = useMemo(
+    () => rankReleases(releases, { hasCaptions: subtitles.length > 0 }),
+    [releases, subtitles.length],
+  )
+  const bestRelease = ranked[0]?.release
 
   const metaChips = useMemo(() => {
     const chips: string[] = []
@@ -141,29 +135,6 @@ export function DetailScreen({
     if (details?.imdb_rating) chips.push(`★ ${details.imdb_rating}`)
     return chips.slice(0, 4)
   }, [details, mediaType, year])
-
-  const toggleBatchEp = (epNum: number) => {
-    setBatchSelected((prev) => {
-      const next = new Set(prev)
-      if (next.has(epNum)) next.delete(epNum)
-      else next.add(epNum)
-      return next
-    })
-  }
-
-  const runBatch = async () => {
-    if (batchBusy || batchSelected.size === 0) return
-    const eps = episodes.filter((e) => batchSelected.has(e.number))
-    if (eps.length === 0) return
-    setBatchBusy(true)
-    try {
-      await onBatchDownload(eps, streams?.served_by ?? item.id.provider, batchQuality)
-      setBatchMode(false)
-      setBatchSelected(new Set())
-    } finally {
-      setBatchBusy(false)
-    }
-  }
 
   return (
     <div
@@ -294,13 +265,9 @@ export function DetailScreen({
 
           <button
             type="button"
-            onClick={() => {
-              if (bestRelease) {
-                onDownload(bestRelease, isSeries ? selectedSeason : 0, isSeries ? selectedEpisode : 0)
-              } else {
-                onOpenSourcesSheet()
-              }
-            }}
+            onClick={() =>
+              onOpenDownload(null, isSeries ? selectedSeason : 0, isSeries ? selectedEpisode : 0)
+            }
             aria-label="Download"
             className="w-11 h-11 rounded-full border border-white/18 bg-[#12141b] flex items-center justify-center text-white shrink-0 active:scale-95 transition-transform"
           >
@@ -367,64 +334,19 @@ export function DetailScreen({
                   )
                 })}
               </div>
-              {episodes.length > 1 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setBatchMode((m) => !m)
-                    setBatchSelected(new Set())
-                  }}
-                  className="pb-2 text-xs font-medium text-zinc-400 hover:text-white shrink-0 pl-3"
-                >
-                  {batchMode ? 'Cancel' : 'Select'}
-                </button>
-              )}
             </div>
-
-            {batchMode && (
-              <div className="mt-3 p-2.5 rounded-xl bg-white/[0.05] border border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-1.5">
-                  {['480p', '720p', '1080p'].map((q) => (
-                    <button
-                      key={q}
-                      type="button"
-                      onClick={() => setBatchQuality(q)}
-                      className={`px-2.5 py-1 rounded-full ${
-                        batchQuality === q
-                          ? 'bg-white text-[#07080b] font-semibold'
-                          : 'bg-white/[0.08] text-zinc-300'
-                      }`}
-                    >
-                      {q}
-                    </button>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  disabled={batchBusy || batchSelected.size === 0}
-                  onClick={() => void runBatch()}
-                  className="px-3.5 py-1 rounded-full bg-white text-[#07080b] font-semibold disabled:opacity-40"
-                >
-                  {batchBusy ? 'Queueing…' : `Download (${batchSelected.size})`}
-                </button>
-              </div>
-            )}
 
             <div className="divide-y divide-white/[0.06] mt-1">
               {episodes.map((ep) => {
                 const active = ep.season === selectedSeason && ep.number === selectedEpisode
-                const ticked = batchSelected.has(ep.number)
                 return (
                   <div
                     key={`${ep.season}-${ep.number}`}
-                    className={`py-3 flex items-center gap-3 ${active && !batchMode ? 'bg-white/[0.03] -mx-2 px-2 rounded-xl' : ''}`}
+                    className={`py-3 flex items-center gap-3 ${active ? 'bg-white/[0.03] -mx-2 px-2 rounded-xl' : ''}`}
                   >
                     <button
                       type="button"
-                      onClick={() => {
-                        if (batchMode) toggleBatchEp(ep.number)
-                        else onSelectEpisode(ep.season, ep.number)
-                      }}
+                      onClick={() => onSelectEpisode(ep.season, ep.number)}
                       className="flex items-center gap-3 min-w-0 flex-1 text-left"
                     >
                       {/* Wide 16:9 episode thumbnail */}
@@ -456,32 +378,14 @@ export function DetailScreen({
                       </div>
                     </button>
 
-                    {batchMode ? (
                       <button
                         type="button"
-                        onClick={() => toggleBatchEp(ep.number)}
-                        aria-label={`Select episode ${ep.number}`}
-                        className={`w-6 h-6 rounded-full border flex items-center justify-center shrink-0 ${
-                          ticked
-                            ? 'bg-white border-white text-[#07080b]'
-                            : 'border-white/30'
-                        }`}
-                      >
-                        {ticked && <Check className="w-3.5 h-3.5" />}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSelectEpisode(ep.season, ep.number)
-                          onOpenSourcesSheet()
-                        }}
+                        onClick={() => onOpenDownload(null, ep.season, ep.number)}
                         aria-label={`Download episode ${ep.number}`}
                         className="w-9 h-9 rounded-full flex items-center justify-center text-zinc-400 hover:text-white shrink-0"
                       >
                         <Download className="w-4 h-4" />
                       </button>
-                    )}
                   </div>
                 )
               })}
@@ -506,7 +410,7 @@ export function DetailScreen({
                 : streamsLoading
                   ? 'Searching…'
                   : releases.length > 0
-                    ? `${releases.length} ready · ${providerLabel(streams?.served_by ?? item.id.provider)}`
+                    ? `Best ${bestRelease?.quality ?? 'Auto'} · ${providerLabel(bestRelease?.provider ?? streams?.served_by ?? item.id.provider)}`
                     : 'Tap to retry'}
             </span>
           </button>
@@ -606,8 +510,7 @@ export function DetailScreen({
                   No direct streams on this provider.
                 </p>
               ) : (
-                releases.map((rel, idx) => {
-                  const magnet = isMagnetUrl(releaseBestUrl(rel))
+                ranked.map(({ release: rel, isBest, torrent: magnet }, idx) => {
                   return (
                     <div
                       key={`${rel.provider}-${idx}-${rel.filename}`}
@@ -623,6 +526,7 @@ export function DetailScreen({
                       >
                         <p className="text-xs font-semibold text-white truncate">
                           {rel.quality || 'Auto'} · {providerLabel(rel.provider)}
+                          {isBest ? ' · ★ Best' : ''}
                           {magnet ? ' · Torrent' : ''}
                           {typeof rel.seeders === 'number' ? ` · ${rel.seeders} seeders` : ''}
                         </p>
@@ -639,9 +543,10 @@ export function DetailScreen({
                       </button>
                       <button
                         type="button"
-                        onClick={() =>
-                          onDownload(rel, isSeries ? selectedSeason : 0, isSeries ? selectedEpisode : 0)
-                        }
+                        onClick={() => {
+                          onCloseSourcesSheet()
+                          onOpenDownload(rel, isSeries ? selectedSeason : 0, isSeries ? selectedEpisode : 0)
+                        }}
                         aria-label="Download release"
                         className="w-9 h-9 rounded-full bg-white/[0.08] flex items-center justify-center text-zinc-200 shrink-0"
                       >
