@@ -355,6 +355,8 @@ export interface PlayerPrefs {
   brightness: number
   volume: number
   speed: number
+  /** Aspect/fit preference: fit | zoom | fill. */
+  aspect: string
   auto_next: boolean
   /** Desktop built-in player volume boost, 100 = off, up to 200. */
   volume_boost_pct: number
@@ -390,6 +392,7 @@ export interface PlayerState {
   caption_theme: string
   quality: string
   brightness: number
+  aspect: string
 }
 
 export async function getPlayerState(): Promise<PlayerState> {
@@ -442,6 +445,7 @@ export async function playMedia(req: {
   volume?: number
   speed?: number
   quality?: string
+  aspect?: string
   all_releases?: Release[] | null
 }): Promise<string> {
   return invoke<string>('play_media', { req })
