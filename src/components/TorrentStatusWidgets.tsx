@@ -40,8 +40,15 @@ export function useTorrentProgress(): TorrentProgressSnapshot {
   return useSyncExternalStore(torrentProgressStore.subscribe, torrentProgressStore.getSnapshot)
 }
 
-export function torrentPhaseLabel(status: TorrentStreamStatus | null, ready: boolean): string {
-  if (ready) return 'Ready to play'
+export function torrentPhaseLabel(
+  status: TorrentStreamStatus | null,
+  ready: boolean,
+  elapsed = 0,
+): string {
+  if (ready) return 'Ready — tap to play'
+  if (elapsed >= 60 && (!status || status.peers_connected === 0)) {
+    return 'No peers found yet'
+  }
   if (status && (status.download_speed_bps > 0 || status.downloaded_bytes > 0)) {
     return 'Buffering torrent…'
   }
@@ -65,12 +72,24 @@ export function TorrentFloatingPill({
   onStop: () => void
 }) {
   const { status, elapsed } = useTorrentProgress()
-  const label = torrentPhaseLabel(status, ready)
+  const label = torrentPhaseLabel(status, ready, elapsed)
+  const bufferedPct =
+    status?.file_size_bytes && status.file_size_bytes > 0
+      ? Math.min(100, (status.downloaded_bytes / status.file_size_bytes) * 100)
+      : null
+  const noPeers = !ready && elapsed >= 60 && (!status || status.peers_connected === 0)
   const detail = ready
     ? title || 'Tap to start playback'
-    : status && (status.peers_connected > 0 || status.downloaded_bytes > 0)
-      ? `${status.peers_connected} peer${status.peers_connected === 1 ? '' : 's'} · ${formatBytes(status.download_speed_bps)}/s · ${formatBytes(status.downloaded_bytes)}`
-      : `Checking trackers & DHT · ${elapsed}s`
+    : noPeers
+      ? 'Still searching in the background — or cancel and try another source'
+      : status && (status.peers_connected > 0 || status.downloaded_bytes > 0)
+        ? `${status.peers_connected} peer${status.peers_connected === 1 ? '' : 's'} · ${formatBytes(status.download_speed_bps)}/s${
+            bufferedPct !== null ? ` · ${bufferedPct.toFixed(0)}% buffered` : ` · ${formatBytes(status.downloaded_bytes)}`
+          }`
+        : `Searching in the background · ${elapsed}s`
+  // Circular progress ring: buffered % when known, else a searching sweep.
+  const ringPct = ready ? 100 : bufferedPct ?? Math.min(92, elapsed * 1.5)
+  const ringC = 2 * Math.PI * 15.5
 
   return (
     <div className="fixed bottom-[max(4.75rem,calc(env(safe-area-inset-bottom)+4.1rem))] inset-x-4 z-40 flex justify-center pointer-events-none">
@@ -82,11 +101,28 @@ export function TorrentFloatingPill({
           }}
           className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
         >
-          <span className="w-9 h-9 rounded-full bg-white text-[#07080b] flex items-center justify-center shrink-0">
+          <span className="relative w-10 h-10 shrink-0 flex items-center justify-center">
+            <svg className="absolute inset-0 -rotate-90" viewBox="0 0 36 36" aria-hidden>
+              <circle cx="18" cy="18" r="15.5" fill="none" stroke="rgba(255,255,255,0.16)" strokeWidth="3" />
+              <circle
+                cx="18"
+                cy="18"
+                r="15.5"
+                fill="none"
+                stroke="#ffffff"
+                strokeWidth="3"
+                strokeLinecap="round"
+                strokeDasharray={ringC}
+                strokeDashoffset={ringC * (1 - ringPct / 100)}
+                className="transition-[stroke-dashoffset] duration-500"
+              />
+            </svg>
             {ready ? (
-              <Play className="w-4 h-4 fill-current ml-0.5" />
+              <Play className="w-4 h-4 fill-current ml-0.5 text-white" />
             ) : (
-              <span className="w-4 h-4 rounded-full border-2 border-[#07080b]/25 border-t-[#07080b] animate-spin" />
+              <span className="text-[9px] font-bold text-white tabular-nums">
+                {bufferedPct !== null ? `${bufferedPct.toFixed(0)}%` : `${elapsed}s`}
+              </span>
             )}
           </span>
           <span className="min-w-0 flex-1">
