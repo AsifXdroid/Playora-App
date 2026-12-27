@@ -24,6 +24,19 @@ export function isHindi(release: Release): boolean {
   return hay.includes('hindi') || hay.includes('hin ') || hay.includes('[hin]')
 }
 
+/** MovieBox 15-min preview: tagged [Preview] in filename/label, or /preview/ URL.
+ *  Previews are never shown and never picked (user, 2026-12-28). */
+export function isPreviewRelease(release: Release): boolean {
+  if (/\[preview\]/i.test(release.filename)) return true
+  return release.mirrors.some(
+    (m) => /\[preview\]/i.test(m.label) || m.resolver_url.toLowerCase().includes('/preview/'),
+  )
+}
+
+export function withoutPreviews(releases: Release[]): Release[] {
+  return releases.filter((r) => !isPreviewRelease(r))
+}
+
 export function isTorrentRelease(release: Release): boolean {
   return isMagnetUrl(releaseBestUrl(release))
 }
@@ -91,7 +104,7 @@ export interface RankedRelease {
 }
 
 export function rankReleases(releases: Release[], opts: ScoreOptions = {}): RankedRelease[] {
-  const ranked = releases
+  const ranked = withoutPreviews(releases)
     .map((release) => ({
       release,
       score: scoreRelease(release, opts),
