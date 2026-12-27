@@ -100,6 +100,7 @@ class PlayerActivity : AppCompatActivity() {
     const val EXTRA_CAPTIONS_ENABLED = "extra_captions_enabled"
     const val EXTRA_CAPTION_SIZE = "extra_caption_size"
     const val EXTRA_SPEED = "extra_speed"
+    const val EXTRA_ASPECT = "extra_aspect"
     const val EXTRA_BRIGHTNESS = "extra_brightness"
     const val EXTRA_VOLUME = "extra_volume"
     const val EXTRA_QUALITY = "extra_quality"
@@ -130,6 +131,7 @@ class PlayerActivity : AppCompatActivity() {
     // is the Android system volume — nothing app-side to report.
     // Audio language already persists in SharedPreferences.
     @Volatile var currentSpeed: Float = 1f
+    @Volatile var currentAspect: String = "fit"
     @Volatile var currentCaptionsEnabled: Boolean = true
     @Volatile var currentCaptionTheme: String = "default"
     @Volatile var currentQuality: String = "auto"
@@ -330,6 +332,9 @@ class PlayerActivity : AppCompatActivity() {
   // and a torrent stream feeding the player would stay alive).
   private var wasInPipMode: Boolean = false
   private var activityStopped: Boolean = false
+  // Back minimizes, never closes (user, 2026-12-28). On devices
+  // without PiP we move the task back and keep playing in background.
+  private var minimizedWithoutPip: Boolean = false
   private var pipReceiverRegistered: Boolean = false
   private var videoWidthPx: Int = 0
   private var videoHeightPx: Int = 0
@@ -561,6 +566,22 @@ class PlayerActivity : AppCompatActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    // System back (button AND gesture — gesture back bypasses
+    // onKeyDown on newer Android) minimizes to PiP, never closes.
+    onBackPressedDispatcher.addCallback(
+      this,
+      object : androidx.activity.OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() {
+          if (::settingsSheet.isInitialized &&
+            settingsSheet.visibility == View.VISIBLE
+          ) {
+            toggleSettingsSheet(forceClose = true)
+          } else {
+            minimizePlayer()
+          }
+        }
+      },
+    )
 
     // Always start and stay locked to landscape for built-in video playback.
     requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -691,7 +712,7 @@ class PlayerActivity : AppCompatActivity() {
       )
     }
 
-    val backBtn = makeBareBackButton { finish() }
+    val backBtn = makeBareBackButton { minimizePlayer() }
 
     titleView = TextView(this).apply {
       text = videoTitle
@@ -1108,6 +1129,7 @@ class PlayerActivity : AppCompatActivity() {
           exoPlayer?.setPlaybackSpeed(speeds[speedIndex])
           // Report it so the next video opens at this speed.
           currentSpeed = speeds[speedIndex]
+          audioPrefs().edit().putFloat("pref_speed", currentSpeed).apply()
           refreshSettingsSelections()
         }
         speedPills.add(idx to pill)
@@ -1123,6 +1145,9 @@ class PlayerActivity : AppCompatActivity() {
         val pill = makeSettingsPill(label, idx == aspectIndex) {
           aspectIndex = idx
           playerView.resizeMode = aspectModes[aspectIndex]
+          // Fit preference persists for every other video + restart.
+          currentAspect = aspectLabels[aspectIndex].lowercase()
+          audioPrefs().edit().putString("pref_aspect", currentAspect).apply()
           refreshSettingsSelections()
         }
         aspectPills.add(idx to pill)
@@ -1548,6 +1573,18 @@ class PlayerActivity : AppCompatActivity() {
       setPictureInPictureParams(buildPipParams())
     } catch (_: Exception) {
       // PiP params are best-effort (e.g. activity already going away).
+    }
+  }
+
+  /** Any back = minimize (PiP), playback continues. Explicit ✕ on
+   *  the mini player still closes (closeFromPip). */
+  private fun minimizePlayer() {
+    if (inPipMode || isInPictureInPictureMode) return
+    if (pipSupported()) {
+      enterPip()
+    } else {
+      minimizedWithoutPip = true
+      moveTaskToBack(true)
     }
   }
 
@@ -2093,6 +2130,12 @@ class PlayerActivity : AppCompatActivity() {
     captionTheme = intent.getStringExtra(EXTRA_CAPTION_THEME) ?: "default"
     captionsEnabled = intent.getBooleanExtra(EXTRA_CAPTIONS_ENABLED, true)
     captionSizePct = intent.getIntExtra(EXTRA_CAPTION_SIZE, 100).coerceIn(50, 200)
+    // Aspect/fit: intent pref wins, else last in-player choice.
+    val aspectPref = intent.getStringExtra(EXTRA_ASPECT)
+      ?: audioPrefs().getString("pref_aspect", "fit")
+    aspectIndex = aspectLabels.indexOfFirst { it.equals(aspectPref, ignoreCase = true) }
+      .coerceAtLeast(0)
+    currentAspect = aspectLabels[aspectIndex].lowercase()
     val speedPref = intent.getFloatExtra(EXTRA_SPEED, 1f)
     speedIndex = speeds.indices.minByOrNull { kotlin.math.abs(speeds[it] - speedPref) } ?: 1
     brightnessPref = intent.getFloatExtra(EXTRA_BRIGHTNESS, -1f)
@@ -2653,13 +2696,14 @@ class PlayerActivity : AppCompatActivity() {
     // Back in fullscreen (PiP expanded or plain return): a later
     // onStop is ordinary backgrounding, not a PiP dismissal.
     if (!isInPictureInPictureMode) wasInPipMode = false
+    minimizedWithoutPip = false
   }
 
   override fun onPause() {
     super.onPause()
     // Entering PiP pauses the activity but must not pause the video.
     // isInPictureInPictureMode exists since API 24 (= minSdk).
-    if (!inPipMode && !isInPictureInPictureMode) {
+    if (!inPipMode && !isInPictureInPictureMode && !minimizedWithoutPip) {
       exoPlayer?.pause()
     }
   }

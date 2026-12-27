@@ -47,6 +47,7 @@ class LaunchPlayerArgs {
   var brightness: Float? = null
   var volume: Float? = null
   var quality: String? = null
+  var aspect: String? = null
   var qualityOptions: String? = null
 }
 
@@ -135,6 +136,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     ret.put("captionTheme", PlayerActivity.currentCaptionTheme)
     ret.put("quality", PlayerActivity.currentQuality)
     ret.put("brightness", PlayerActivity.currentBrightness)
+    ret.put("aspect", PlayerActivity.currentAspect)
     invoke.resolve(ret)
   }
 
@@ -171,6 +173,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       putExtra(PlayerActivity.EXTRA_BRIGHTNESS, args.brightness ?: -1f)
       putExtra(PlayerActivity.EXTRA_VOLUME, args.volume ?: -1f)
       putExtra(PlayerActivity.EXTRA_QUALITY, args.quality ?: "auto")
+      putExtra(PlayerActivity.EXTRA_ASPECT, args.aspect ?: "fit")
       putExtra(PlayerActivity.EXTRA_QUALITY_OPTIONS, args.qualityOptions)
     }
     activity.startActivity(intent)
