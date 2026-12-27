@@ -22,6 +22,12 @@ pub struct Config {
     pub streaming_enabled: bool,
     pub tv_enabled: bool,
     pub addons_enabled: bool,
+    /// One-time migration: `addons_enabled` shipped defaulting to false
+    /// with no Settings toggle, so source search never asked Torrentio
+    /// even though the addon itself was installed and enabled. Existing
+    /// configs are corrected to enabled exactly once; after that the
+    /// user's own setting sticks.
+    pub addons_default_migrated: bool,
     /// First-run Torrentio auto-install already done (see `load_addons`).
     /// Once true, Torrentio is never re-seeded — so removing it via the
     /// Settings toggle sticks. Default false for fresh and old configs.
@@ -82,7 +88,8 @@ impl Default for Config {
             bdix_probed: false,
             streaming_enabled: true,
             tv_enabled: true,
-            addons_enabled: false,
+            addons_enabled: true,
+            addons_default_migrated: false,
             torrentio_seeded: false,
             peerflix_seeded: false,
             builtin_default_migrated: false,
@@ -320,6 +327,14 @@ fn load_unlocked() -> Config {
                     config.bdix_circleftp_enabled = true;
                     config.bdix_dhakaflix_enabled = true;
                 }
+                // Correct the shipped-off addons default once (see
+                // `addons_default_migrated`). Not saved here; the next
+                // save/update persists it, and until then re-applying
+                // on every load is idempotent.
+                if !config.addons_default_migrated {
+                    config.addons_enabled = true;
+                    config.addons_default_migrated = true;
+                }
                 return config;
             }
         }
@@ -508,5 +523,15 @@ mod tests {
         let old_json = json.replace(",\"caption_language\":\"hi\"", "");
         let old: Config = serde_json::from_str(&old_json).expect("old config loads");
         assert_eq!(old.caption_language, "");
+
+        // Stremio addons (Torrentio) are on by default like every other
+        // provider; a config saved before the migration field existed
+        // parses with the migration still pending, so load_unlocked
+        // corrects its shipped-off addons_enabled exactly once.
+        assert!(Config::default().addons_enabled);
+        let pre_migration: Config =
+            serde_json::from_str(r#"{"addons_enabled":false}"#).expect("old config loads");
+        assert!(!pre_migration.addons_enabled);
+        assert!(!pre_migration.addons_default_migrated);
     }
 }
