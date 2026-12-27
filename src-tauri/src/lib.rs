@@ -415,6 +415,8 @@ pub struct PlayRequest {
     #[serde(default)]
     pub quality: Option<String>,
     #[serde(default)]
+    pub aspect: Option<String>,
+    #[serde(default)]
     pub all_releases: Option<Vec<Release>>,
 }
 
@@ -579,6 +581,8 @@ async fn streams_response_from_outcome(
 ) -> StreamsResponse {
     match outcome {
         SwitchOutcome::Stayed { releases } => {
+            let releases: Vec<Release> =
+                releases.into_iter().filter(|r| !r.is_preview()).collect();
             let mut subtitles = Vec::new();
             if preferred == ProviderKind::MovieBox {
                 let rid = releases
@@ -610,7 +614,11 @@ async fn streams_response_from_outcome(
             reason,
             alternatives,
         } => StreamsResponse {
-            releases: candidate.releases,
+            releases: candidate
+                .releases
+                .into_iter()
+                .filter(|r| !r.is_preview())
+                .collect(),
             subtitles: Vec::new(),
             served_by: candidate.provider.cache_key().to_string(),
             served_id: Some(candidate.details.id.value),
@@ -634,10 +642,10 @@ async fn streams_response_from_outcome(
             info,
             preview_releases,
         } => {
-            // The preview releases ride along so the frontend can offer
-            // "Play the 15-min preview anyway" (§6, preview-only case).
+            // Previews are never offered (user, 2026-12-28).
+            let _ = preview_releases;
             let mut resp = empty_streams_response(preferred, preferred_id.to_string());
-            resp.releases = preview_releases;
+            resp.releases = Vec::new();
             resp.no_provider = Some(info);
             resp
         }
@@ -1210,6 +1218,7 @@ async fn play_media(
             "volume": req.volume,
             "speed": req.speed,
             "quality": req.quality,
+            "aspect": req.aspect,
             "qualityOptions": quality_options_json,
         });
         let resp: serde_json::Value = handle
@@ -3486,11 +3495,18 @@ pub struct PlayerPrefs {
     pub player_volume: f32,
     #[serde(rename = "speed", alias = "playback_speed")]
     pub playback_speed: f32,
+    /// Aspect/fit preference: "fit" | "zoom" | "fill".
+    #[serde(default = "default_aspect")]
+    pub aspect: String,
     pub auto_next: bool,
     #[serde(rename = "volume_boost_pct", default = "default_volume_boost_pct")]
     pub volume_boost_pct: u32,
     #[serde(rename = "builtin_player_custom", default)]
     pub builtin_player_custom: String,
+}
+
+fn default_aspect() -> String {
+    "fit".to_string()
 }
 
 fn default_volume_boost_pct() -> u32 {
@@ -3508,6 +3524,7 @@ impl Default for PlayerPrefs {
             player_brightness: -1.0,
             player_volume: 1.0,
             playback_speed: 1.0,
+            aspect: default_aspect(),
             auto_next: true,
             volume_boost_pct: 100,
             builtin_player_custom: String::new(),
@@ -3535,6 +3552,7 @@ async fn get_player_prefs() -> Result<PlayerPrefs, String> {
             },
             player_volume: cfg.player_volume,
             playback_speed: cfg.playback_speed,
+            aspect: cfg.player_aspect,
             auto_next: cfg.auto_next,
             volume_boost_pct: cfg.volume_boost_pct.clamp(100, 200),
             builtin_player_custom: cfg.builtin_player_custom,
@@ -3560,6 +3578,10 @@ async fn save_player_prefs(prefs: PlayerPrefs) -> Result<(), String> {
             };
             cfg.player_volume = prefs.player_volume.clamp(0.0, 1.5);
             cfg.playback_speed = prefs.playback_speed.clamp(0.25, 4.0);
+            cfg.player_aspect = match prefs.aspect.as_str() {
+                "zoom" | "fill" => prefs.aspect,
+                _ => "fit".to_string(),
+            };
             cfg.auto_next = prefs.auto_next;
             cfg.volume_boost_pct = prefs.volume_boost_pct.clamp(100, 200);
             cfg.builtin_player_custom = prefs.builtin_player_custom;
@@ -3643,6 +3665,7 @@ pub struct PlayerState {
     pub caption_theme: String,
     pub quality: String,
     pub brightness: f32,
+    pub aspect: String,
 }
 
 #[tauri::command]
@@ -3711,6 +3734,11 @@ async fn get_player_state(
                         .and_then(|x: &serde_json::Value| x.as_f64())
                         .map(|x| x as f32)
                         .unwrap_or(-1.0),
+                    aspect: v
+                        .get("aspect")
+                        .and_then(|x: &serde_json::Value| x.as_str())
+                        .unwrap_or("fit")
+                        .to_string(),
                 },
                 Err(_) => PlayerState {
                     position_seconds: 0,
@@ -3841,6 +3869,7 @@ async fn get_player_state(
             caption_theme: "default".to_string(),
             quality: "auto".to_string(),
             brightness: -1.0,
+            aspect: "fit".to_string(),
         })
     }
 }
