@@ -1,4 +1,4 @@
-import { useId, useState } from 'react'
+import { memo, useId, useState } from 'react'
 
 interface PosterArtProps {
   title: string
@@ -25,7 +25,7 @@ function pickPalette(title: string): [string, string] {
   return PALETTES[Math.abs(hash) % PALETTES.length]
 }
 
-export function PosterArt({
+export const PosterArt = memo(function PosterArt({
   title,
   subtitle,
   year,
@@ -45,7 +45,7 @@ export function PosterArt({
       <svg
         viewBox="0 0 300 450"
         preserveAspectRatio="xMidYMid slice"
-        className={`w-full h-full object-cover transition-all duration-500 ease-out group-hover:scale-105 ${
+        className={`w-full h-full object-cover transition-opacity duration-300 ease-out ${
           hasRealImage && loaded ? 'opacity-0' : 'opacity-100'
         }`}
       >
@@ -97,7 +97,7 @@ export function PosterArt({
           referrerPolicy="no-referrer"
           onLoad={() => setLoaded(true)}
           onError={() => setImgError(true)}
-          className={`absolute inset-0 w-full h-full object-cover transition-all duration-500 ease-out group-hover:scale-105 ${
+          className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ease-out ${
             loaded ? 'opacity-100' : 'opacity-0'
           }`}
         />
@@ -121,4 +121,4 @@ export function PosterArt({
       )}
     </div>
   )
-}
+})

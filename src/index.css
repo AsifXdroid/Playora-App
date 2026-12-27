@@ -705,3 +705,139 @@ html[data-player-transparent="true"] .linear-canvas > :not([data-builtin-player=
   .t-digit-group .t-digit { animation: none !important; }
   .t-digit-group .t-digit-old { display: none; }
 }
+
+/* ============================================================================
+   BitChord-inspired Material Dark Surface System (low-spec friendly)
+   - Layered translucent dark surfaces + crisp 1px inner highlights
+   - Dynamic poster-driven hero tint via --hero-tint (R, G, B)
+   - Zero backdrop-filter on scrolling cards; blur only on static chrome
+     when data-perf="balanced". On data-perf="low", ALL backdrop blurs
+     collapse to zero GPU cost.
+   ============================================================================ */
+:root {
+  --bc-bg: #08090c;
+  --bc-surface-1: rgba(20, 22, 29, 0.86);
+  --bc-surface-2: rgba(28, 31, 41, 0.9);
+  --bc-surface-solid: #14161d;
+  --bc-border: rgba(255, 255, 255, 0.09);
+  --bc-highlight: rgba(255, 255, 255, 0.14);
+  --bc-blur: 14px;
+  --hero-tint: 124, 132, 236;
+}
+
+[data-perf='low'] {
+  --bc-surface-1: rgba(18, 20, 26, 0.96);
+  --bc-surface-2: rgba(24, 27, 35, 0.98);
+  --bc-blur: 0px;
+}
+
+[data-perf='low'] *,
+[data-perf='low'] *::before,
+[data-perf='low'] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+[data-perf='low'] .poster-shimmer {
+  animation: none !important;
+}
+
+.bc-surface {
+  background: var(--bc-surface-1);
+  border: 1px solid var(--bc-border);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.06);
+}
+
+.bc-nav-pill {
+  background: rgba(18, 20, 27, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.1),
+    0 10px 28px rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(var(--bc-blur)) saturate(140%);
+  -webkit-backdrop-filter: blur(var(--bc-blur)) saturate(140%);
+}
+
+[data-perf='low'] .bc-nav-pill {
+  background: rgba(18, 20, 27, 0.97);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.08);
+}
+
+/* Cheap dynamic artwork-tinted hero wash (no live blur!) */
+.bc-hero-tint {
+  background:
+    radial-gradient(ellipse 95% 65% at 50% 0%, rgba(var(--hero-tint), 0.34) 0%, rgba(var(--hero-tint), 0.1) 48%, transparent 78%),
+    linear-gradient(180deg, rgba(var(--hero-tint), 0.14) 0%, #08090c 68%);
+}
+
+/* Offscreen poster cards skip layout/paint on low-RAM Android devices */
+.cv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: 150px 225px;
+}
+
+/* Open UI: Neuecast (1255459263) slim sticky bar shown when scrolling Detail */
+.bc-sticky-bar {
+  background: rgba(10, 11, 16, 0.88);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  backdrop-filter: blur(var(--bc-blur)) saturate(140%);
+  -webkit-backdrop-filter: blur(var(--bc-blur)) saturate(140%);
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
+}
+
+[data-perf='low'] .bc-sticky-bar {
+  background: #101218;
+}
+
+/* Open UI: Apple TV (1060580978) zero-shift + -> checkmark morph */
+.bc-morph-line {
+  transition: transform 0.26s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.16s ease;
+  transform-origin: center;
+}
+.bc-watchlist-btn.is-saved .bc-morph-plus {
+  transform: scale(0) rotate(90deg);
+  opacity: 0;
+}
+.bc-watchlist-btn .bc-morph-check {
+  transform: scale(0.4) rotate(-35deg);
+  opacity: 0;
+}
+.bc-watchlist-btn.is-saved .bc-morph-check {
+  transform: scale(1) rotate(0deg);
+  opacity: 1;
+}
+
+/* Open UI: SqueezingDock pill + Must accordion + hidden scrollbars */
+.bc-dock-pill {
+  background: rgba(16, 18, 25, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 10px 30px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(var(--bc-blur)) saturate(140%);
+  -webkit-backdrop-filter: blur(var(--bc-blur)) saturate(140%);
+}
+
+[data-perf='low'] .bc-dock-pill {
+  background: #14161e;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.accordion-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.accordion-body.open {
+  grid-template-rows: 1fr;
+}
+.accordion-inner {
+  overflow: hidden;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  scrollbar-width: none;
+}

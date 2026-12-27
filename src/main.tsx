@@ -2,6 +2,9 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App'
 import './index.css'
+import { applyPerfMode } from './utils/perfMode'
+
+applyPerfMode()
 
 const params = new URLSearchParams(window.location.search)
 const showPhoneFrame =

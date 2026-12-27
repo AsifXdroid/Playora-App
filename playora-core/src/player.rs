@@ -1865,14 +1865,26 @@ mod tests {
         let termux_am = bin_dir.join("termux-am");
         std::fs::write(&termux_am, "#!/bin/sh\nexit 0").unwrap();
         let _lock = ENV_MUTEX.lock().unwrap();
+        let prev_display = std::env::var_os("DISPLAY");
+        let prev_wayland = std::env::var_os("WAYLAND_DISPLAY");
         unsafe {
             std::env::set_var("TERMUX_VERSION", "0.118.0");
             std::env::set_var("PREFIX", temp_dir.to_str().unwrap());
+            std::env::remove_var("DISPLAY");
+            std::env::remove_var("WAYLAND_DISPLAY");
         }
         let detected = detect();
         unsafe {
             std::env::remove_var("TERMUX_VERSION");
             std::env::remove_var("PREFIX");
+            match prev_display {
+                Some(v) => std::env::set_var("DISPLAY", v),
+                None => std::env::remove_var("DISPLAY"),
+            }
+            match prev_wayland {
+                Some(v) => std::env::set_var("WAYLAND_DISPLAY", v),
+                None => std::env::remove_var("WAYLAND_DISPLAY"),
+            }
         }
         let _ = std::fs::remove_dir_all(&temp_dir);
 
@@ -2140,6 +2152,7 @@ mod tests {
 
     #[test]
     fn test_iina_command_dash_vs_direct_and_script_filtering() {
+        let _lock = ENV_MUTEX.lock().unwrap();
         let direct_cmd = command(
             PlayerKind::Iina,
             "https://cdn.example.com/movie.mkv",

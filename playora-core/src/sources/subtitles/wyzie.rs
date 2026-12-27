@@ -30,16 +30,17 @@ pub async fn search_wyzie(
     if clean_id.is_empty() {
         return Vec::new();
     }
-    let mut params: Vec<(&str, String)> = vec![("id", clean_id.to_string())];
+    // sub.wyzie.io requires an API key (HTTP 401 without one); skip the wasted request.
+    let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let mut params: Vec<(&str, String)> = vec![("id", clean_id.to_string()), ("key", key.to_string())];
     if season > 0 && episode > 0 {
         params.push(("season", season.to_string()));
         params.push(("episode", episode.to_string()));
     }
     if let Some(lang) = preferred_lang.map(str::trim).filter(|s| !s.is_empty()) {
         params.push(("language", lang.to_string()));
-    }
-    if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
-        params.push(("key", key.to_string()));
     }
 
     let req = client.get(DEFAULT_WYZIE_URL).query(&params);

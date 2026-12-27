@@ -885,3 +885,23 @@ export async function builtinMpvCommand(action: string, value?: unknown): Promis
 export async function builtinMpvStop(): Promise<void> {
   await invoke('builtin_mpv_stop')
 }
+
+export interface SourceHealthSnapshot {
+  provider: string
+  label: string
+  state: 'closed' | 'open' | 'half_open'
+  ewma_latency_ms: number
+  success_count: number
+  failure_count: number
+  consecutive_failures: number
+  cooldown_remaining_secs: number
+  last_error: string | null
+}
+
+export async function getSourceHealth(): Promise<SourceHealthSnapshot[]> {
+  return invoke<SourceHealthSnapshot[]>('get_source_health')
+}
+
+export async function clearHistory(): Promise<void> {
+  return invoke<void>('clear_history')
+}

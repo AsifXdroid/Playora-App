@@ -1,3 +1,4 @@
+import { Play, X } from 'lucide-react'
 import { useSyncExternalStore } from 'react'
 import type { TorrentStreamStatus } from '../api/moviebox'
 
@@ -35,82 +36,77 @@ export const torrentProgressStore = {
   },
 }
 
-function useTorrentProgress(): TorrentProgressSnapshot {
+export function useTorrentProgress(): TorrentProgressSnapshot {
   return useSyncExternalStore(torrentProgressStore.subscribe, torrentProgressStore.getSnapshot)
 }
 
-export function TorrentActiveSummary({ formatBytes }: { formatBytes: (n: number) => string }) {
-  const { status: torrentStatus } = useTorrentProgress()
-  return (
-    <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
-      Torrent stream active
-      {torrentStatus?.file_name ? ` — ${torrentStatus.file_name}` : ''}
-      {torrentStatus?.file_size_bytes
-        ? ` · ${formatBytes(torrentStatus.downloaded_bytes)} of ${formatBytes(torrentStatus.file_size_bytes)}`
-        : torrentStatus
-          ? ` · ${formatBytes(torrentStatus.downloaded_bytes)} downloaded`
-          : ''}
-      {torrentStatus && torrentStatus.download_speed_bps > 0
-        ? ` · ${formatBytes(torrentStatus.download_speed_bps)}/s`
-        : ''}
-      {torrentStatus && torrentStatus.peers_connected > 0
-        ? ` · ${torrentStatus.peers_connected} peers`
-        : ''}
-    </p>
-  )
+export function torrentPhaseLabel(status: TorrentStreamStatus | null, ready: boolean): string {
+  if (ready) return 'Ready to play'
+  if (status && (status.download_speed_bps > 0 || status.downloaded_bytes > 0)) {
+    return 'Buffering torrent…'
+  }
+  if (status && (status.peers_connected > 0 || status.peers_seen > 0)) {
+    return 'Connecting to peers…'
+  }
+  return 'Finding peers…'
 }
 
-export function TorrentModalProgress({ formatBytes }: { formatBytes: (n: number) => string }) {
-  const { status: torrentStatus, elapsed: torrentStartElapsed } = useTorrentProgress()
-  return (
-    <>
-      <div className="flex items-center justify-center gap-2">
-        <span className="inline-block w-3.5 h-3.5 rounded-full border-2 border-white/25 border-t-white animate-spin" />
-        <p className="text-sm font-medium text-white">
-          {torrentStatus && (torrentStatus.download_speed_bps > 0 || torrentStatus.downloaded_bytes > 0)
-            ? 'Buffering stream…'
-            : torrentStatus && (torrentStatus.peers_connected > 0 || torrentStatus.peers_seen > 0)
-              ? 'Connecting to peers…'
-              : 'Finding peers…'}
-        </p>
-      </div>
-      <p className="mt-2 font-mono text-[11px] text-[#8A8F98]">
-        {torrentStatus && (torrentStatus.peers_connected > 0 || torrentStatus.downloaded_bytes > 0)
-          ? `${torrentStatus.peers_connected} peer${torrentStatus.peers_connected === 1 ? '' : 's'} · ${formatBytes(torrentStatus.download_speed_bps)}/s · ${formatBytes(torrentStatus.downloaded_bytes)} buffered`
-          : `Checking trackers & DHT · ${torrentStartElapsed}s`}
-      </p>
-    </>
-  )
-}
-
-export function TorrentPillProgress({
-  torrentReady,
-  torrentTitle,
+export function TorrentFloatingPill({
+  title,
+  ready,
   formatBytes,
+  onPlayReady,
+  onStop,
 }: {
-  torrentReady: boolean
-  torrentTitle: string
+  title: string
+  ready: boolean
   formatBytes: (n: number) => string
+  onPlayReady: () => void
+  onStop: () => void
 }) {
-  const { status: torrentStatus } = useTorrentProgress()
+  const { status, elapsed } = useTorrentProgress()
+  const label = torrentPhaseLabel(status, ready)
+  const detail = ready
+    ? title || 'Tap to start playback'
+    : status && (status.peers_connected > 0 || status.downloaded_bytes > 0)
+      ? `${status.peers_connected} peer${status.peers_connected === 1 ? '' : 's'} · ${formatBytes(status.download_speed_bps)}/s · ${formatBytes(status.downloaded_bytes)}`
+      : `Checking trackers & DHT · ${elapsed}s`
+
   return (
-    <span className="relative z-10 overflow-hidden text-left">
-      <span className="block pl-3 text-sm font-semibold text-white whitespace-nowrap leading-tight">
-        {torrentReady
-          ? 'Ready to play'
-          : torrentStatus && (torrentStatus.download_speed_bps > 0 || torrentStatus.downloaded_bytes > 0)
-            ? 'Buffering torrent…'
-            : torrentStatus && (torrentStatus.peers_connected > 0 || torrentStatus.peers_seen > 0)
-              ? 'Connecting to peers…'
-              : 'Finding peers…'}
-      </span>
-      <span className="block pl-3 text-xs text-[#A0A5B0] truncate max-w-[180px] leading-tight">
-        {torrentReady
-          ? torrentTitle || 'Tap to start playback'
-          : torrentStatus && (torrentStatus.peers_connected > 0 || torrentStatus.downloaded_bytes > 0)
-            ? `${torrentStatus.peers_connected} peer${torrentStatus.peers_connected === 1 ? '' : 's'} · ${formatBytes(torrentStatus.download_speed_bps)}/s`
-            : torrentTitle || 'Tap for options'}
-      </span>
-    </span>
+    <div className="fixed bottom-[max(4.75rem,calc(env(safe-area-inset-bottom)+4.1rem))] inset-x-4 z-40 flex justify-center pointer-events-none">
+      <div className="bc-dock-pill pointer-events-auto rounded-full pl-2 pr-2 py-1.5 flex items-center gap-2.5 max-w-[360px] w-full">
+        <button
+          type="button"
+          onClick={() => {
+            if (ready) onPlayReady()
+          }}
+          className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+        >
+          <span className="w-9 h-9 rounded-full bg-white text-[#07080b] flex items-center justify-center shrink-0">
+            {ready ? (
+              <Play className="w-4 h-4 fill-current ml-0.5" />
+            ) : (
+              <span className="w-4 h-4 rounded-full border-2 border-[#07080b]/25 border-t-[#07080b] animate-spin" />
+            )}
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-xs font-semibold text-white leading-tight truncate">
+              {label}
+            </span>
+            <span className="block text-[11px] text-zinc-400 leading-tight truncate tabular-nums">
+              {detail}
+            </span>
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={onStop}
+          aria-label="Cancel torrent"
+          className="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center text-zinc-300 hover:text-white shrink-0"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </div>
   )
 }
