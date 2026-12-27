@@ -2853,7 +2853,7 @@ static NOTIFICATION_APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
 /// the button is never silently dead.
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_com_moviebox_gui_DownloadActionBridge_requestDownloadAction(
+pub extern "system" fn Java_com_playora_app_DownloadActionBridge_requestDownloadAction(
     mut env: jni::JNIEnv,
     _obj: jni::objects::JObject,
     action: jni::objects::JString,
@@ -4060,7 +4060,7 @@ fn builtin_mpv_stop() -> Result<(), String> {
 fn init_android_player_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("android-player")
         .setup(|app, api| {
-            let handle = api.register_android_plugin("com.moviebox.gui", "PlayerPlugin")?;
+            let handle = api.register_android_plugin("com.playora.app", "PlayerPlugin")?;
             app.manage(AndroidPlayerHandle(handle));
             Ok(())
         })
