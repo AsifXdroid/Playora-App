@@ -40,6 +40,7 @@ import {
   removeAddon,
   removeHistoryItem,
   retryDownload,
+  getPlayerState,
   savePlayerPrefs,
   saveSettings,
   searchMedia,
@@ -87,7 +88,8 @@ import { HomeScreen } from './redesign/screens/HomeScreen'
 import { LibraryScreen } from './redesign/screens/LibraryScreen'
 import { SavedScreen } from './redesign/screens/SavedScreen'
 import { SettingsScreen } from './redesign/screens/SettingsScreen'
-import { bestRelease } from './redesign/smartPick'
+import { bestRelease, rankReleases, withoutPreviews } from './redesign/smartPick'
+import { providerLabel } from './redesign/types'
 import {
   ANIME_SNAPSHOT_KEY,
   BROWSE_SNAPSHOT_KEY,
@@ -199,6 +201,11 @@ export default function App() {
   const [favorites, setFavorites] = useState<FavoriteItem[]>([])
   const [history, setHistory] = useState<UiHistoryItem[]>([])
   const [downloads, setDownloads] = useState<UiDownloadItem[]>([])
+  // Deleted download ids: polls/refreshes must never resurrect them.
+  const deletedDownloadIdsRef = useRef<Set<string>>(new Set())
+  const applyDownloads = useCallback((dls: UiDownloadItem[]) => {
+    setDownloads(dls.filter((d) => !deletedDownloadIdsRef.current.has(d.id)))
+  }, [])
   const [localFiles, setLocalFiles] = useState<LocalMediaFile[]>([])
   const [settings, setSettings] = useState<UiSettings | null>(null)
   const [playerPrefs, setPlayerPrefs] = useState<PlayerPrefs | null>(null)
@@ -238,6 +245,8 @@ export default function App() {
   } | null>(null)
 
   const detailSeqRef = useRef(0)
+  const playTriedRef = useRef<Set<string>>(new Set())
+  const handlePlayRef = useRef<((rel?: Release) => Promise<void>) | null>(null)
   const streamSeqRef = useRef(0)
   const prefetchMapRef = useRef<Map<string, Promise<MediaDetails>>>(new Map())
   const prefetchTimerRef = useRef<number | null>(null)
@@ -262,9 +271,9 @@ export default function App() {
     ])
     setFavorites(favs)
     setHistory(hist)
-    setDownloads(dls)
+    applyDownloads(dls)
     setLocalFiles(locals)
-  }, [inTauri])
+  }, [inTauri, applyDownloads])
 
   useEffect(() => {
     if (!inTauri) return
@@ -383,7 +392,7 @@ export default function App() {
     if (!inTauri) return
     if (!hasActiveDownloads && !(activeTab === 'library' && libraryTab === 'downloads')) return
     const id = window.setInterval(() => {
-      void getDownloads().then(setDownloads).catch(() => {})
+      void getDownloads().then(applyDownloads).catch(() => {})
     }, 2000)
     return () => window.clearInterval(id)
   }, [inTauri, activeTab, libraryTab, hasActiveDownloads])
@@ -410,7 +419,7 @@ export default function App() {
         delete seen[d.id]
         changed = true
         void deleteDownload(d.id, true)
-          .then(() => getDownloads().then(setDownloads))
+          .then(() => getDownloads().then(applyDownloads))
           .catch(() => {})
       }
     }
@@ -428,6 +437,42 @@ export default function App() {
       }
     }
   }, [inTauri, downloads])
+
+  // In-player choices (speed 1.5x, fit, captions, quality, brightness)
+  // must stay preferred for every other video and after restart: poll
+  // the native player's reported prefs and save any change. Android
+  // only — desktop reports defaults and persists its own changes.
+  useEffect(() => {
+    if (!inTauri || !/android/i.test(navigator.userAgent)) return
+    const id = window.setInterval(() => {
+      void getPlayerState()
+        .then((st) => {
+          setPlayerPrefs((prev) => {
+            if (!prev) return prev
+            const next = {
+              ...prev,
+              speed: st.speed || prev.speed,
+              captions_enabled: st.captions_enabled,
+              caption_theme: st.caption_theme || prev.caption_theme,
+              quality: st.quality || prev.quality,
+              brightness: st.brightness,
+              aspect: st.aspect || prev.aspect || 'fit',
+            }
+            const changed =
+              next.speed !== prev.speed ||
+              next.captions_enabled !== prev.captions_enabled ||
+              next.caption_theme !== prev.caption_theme ||
+              next.quality !== prev.quality ||
+              next.brightness !== prev.brightness ||
+              next.aspect !== prev.aspect
+            if (changed) void savePlayerPrefs(next).catch(() => {})
+            return changed ? next : prev
+          })
+        })
+        .catch(() => {})
+    }, 3000)
+    return () => window.clearInterval(id)
+  }, [inTauri])
 
   // Poll torrent stream status into external store (zero full-app re-renders)
   useEffect(() => {
@@ -480,6 +525,7 @@ export default function App() {
       setStreams(null)
       setStreamsError(null)
       setAlternatives([])
+      playTriedRef.current = new Set()
       setSelectedSubtitleUrl(null)
       setSourcesSheetOpen(false)
       setDetailScrolled(false)
@@ -553,6 +599,36 @@ export default function App() {
       setStreamsLoading(true)
       setStreamsError(null)
       setSwitchNote(null)
+      // Alternatives run IN PARALLEL with streams (not after), so every
+      // provider is accounted for in the folding without extra waiting.
+      if (withAlternatives) {
+        setAlternativesLoading(true)
+        findAlternatives(
+          det?.title ?? target.title,
+          det?.year ?? target.year,
+          det?.media_type ?? target.media_type,
+          se,
+          ep,
+        )
+          .then((alts) => {
+            if (seq !== streamSeqRef.current) return
+            setAlternatives((prev) => {
+              const merged = [...prev]
+              for (const a of alts) {
+                const clean = { ...a, releases: withoutPreviews(a.releases) }
+                if (clean.releases.length === 0) continue
+                const i = merged.findIndex((x) => x.provider === clean.provider)
+                if (i >= 0) merged[i] = clean
+                else merged.push(clean)
+              }
+              return merged
+            })
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (seq === streamSeqRef.current) setAlternativesLoading(false)
+          })
+      }
       try {
         const siblings = det?.dubs?.map((x) => x.subject_id) ?? []
         const res = await getEpisodeStreams(
@@ -569,29 +645,35 @@ export default function App() {
           },
         )
         if (seq !== streamSeqRef.current) return null
-        setStreams(res)
+        // Previews never show; preview-only title with no full option
+        // anywhere is removed from browse lists entirely.
+        const cleanRes = { ...res, releases: withoutPreviews(res.releases) }
+        if (cleanRes.releases.length === 0 && res.no_provider?.preview_only) {
+          const drop = (items: CatalogItem[]) =>
+            items.filter(
+              (i) => !(i.id.provider === target.id.provider && i.id.value === target.id.value),
+            )
+          setBrowseItems(drop)
+          setAnimeItems(drop)
+        }
+        setStreams(cleanRes)
+        if (res.alternatives?.length) {
+          setAlternatives((prev) => {
+            const merged = [...prev]
+            for (const a of res.alternatives) {
+              if (a.provider === res.served_by) continue
+              const clean = { ...a, releases: withoutPreviews(a.releases) }
+              if (clean.releases.length === 0) continue
+              if (!merged.some((x) => x.provider === clean.provider)) merged.push(clean)
+            }
+            return merged
+          })
+        }
         setSwitchNote(null)
         if (res.subtitles.length > 0 && !selectedSubtitleUrl) {
           setSelectedSubtitleUrl(res.subtitles[0].url)
         }
-        if (withAlternatives) {
-          setAlternativesLoading(true)
-          findAlternatives(
-            det?.title ?? target.title,
-            det?.year ?? target.year,
-            det?.media_type ?? target.media_type,
-            se,
-            ep,
-          )
-            .then((alts) => {
-              if (seq === streamSeqRef.current) setAlternatives(alts)
-            })
-            .catch(() => {})
-            .finally(() => {
-              if (seq === streamSeqRef.current) setAlternativesLoading(false)
-            })
-        }
-        return res
+        return cleanRes
       } catch (e) {
         if (seq === streamSeqRef.current) setStreamsError(String(e))
         return null
@@ -606,29 +688,35 @@ export default function App() {
 
   const handleOpenSourcesSheet = useCallback(() => {
     setSourcesSheetOpen(true)
-    void loadStreams(undefined, undefined, undefined, undefined, true)
-  }, [loadStreams])
+    // Already loaded on detail open — opening the sheet must not reload.
+    if (!streams) void loadStreams(undefined, undefined, undefined, undefined, true)
+  }, [loadStreams, streams])
 
   // Play handler (supports direct streams and magnet torrents)
   const handlePlay = useCallback(
     async (pickedRelease?: Release) => {
       if (!selectedItem || !inTauri) return
       let activeStreams = streams
+      const allReleases = () => [
+        ...(activeStreams?.releases ?? []),
+        ...alternatives.flatMap((a) => a.releases),
+      ]
       let release =
         pickedRelease ??
         (activeStreams
-          ? (bestRelease(activeStreams.releases, {
+          ? (bestRelease(allReleases(), {
               hasCaptions: activeStreams.subtitles.length > 0,
             }) ?? undefined)
           : undefined)
       if (!release) {
-        activeStreams = await loadStreams()
+        activeStreams = await loadStreams(undefined, undefined, undefined, undefined, true)
         release = activeStreams
-          ? (bestRelease(activeStreams.releases, {
+          ? (bestRelease(allReleases(), {
               hasCaptions: activeStreams.subtitles.length > 0,
             }) ?? undefined)
           : undefined
       }
+      if (release) playTriedRef.current.add(`${release.provider}:${release.filename}`)
       if (!release) {
         showToast('No playable stream found')
         setSourcesSheetOpen(true)
@@ -657,8 +745,13 @@ export default function App() {
             return
           }
           const tTitle = details?.title ?? selectedItem.title
-          const tProvider = activeStreams?.served_by ?? release.provider
-          const tSubjectId = activeStreams?.served_id ?? details?.id.value ?? selectedItem.id.value
+          const altCand = alternatives.find((a) => a.provider === release.provider)
+          const tProvider = release.provider
+          const tSubjectId =
+            altCand?.details.id.value ??
+            activeStreams?.served_id ??
+            details?.id.value ??
+            selectedItem.id.value
           const tCover = details?.poster_url ?? selectedItem.poster_url
           const tType = details?.media_type ?? selectedItem.media_type
           const tYear = details?.year ?? selectedItem.year
@@ -704,14 +797,27 @@ export default function App() {
               if (gen !== torrentGenRef.current) return
               setBgTorrent(null)
               torrentProgressStore.setStatus(null)
-              showToast(String(err))
+              const next = rankReleases(allReleases(), {
+                hasCaptions: (activeStreams?.subtitles.length ?? 0) > 0,
+              }).find((r) => !playTriedRef.current.has(`${r.release.provider}:${r.release.filename}`))
+              if (next) {
+                showToast(`Switched to ${providerLabel(next.release.provider)}`)
+                void handlePlayRef.current?.(next.release)
+              } else {
+                showToast(String(err))
+              }
             })
           return
         }
+        const altCand = alternatives.find((a) => a.provider === release.provider)
         await playMedia({
           player: 'builtin',
-          provider: activeStreams?.served_by ?? release.provider,
-          subject_id: activeStreams?.served_id ?? details?.id.value ?? selectedItem.id.value,
+          provider: release.provider,
+          subject_id:
+            altCand?.details.id.value ??
+            activeStreams?.served_id ??
+            details?.id.value ??
+            selectedItem.id.value,
           title: details?.title ?? selectedItem.title,
           cover_url: details?.poster_url ?? selectedItem.poster_url,
           media_type: details?.media_type ?? selectedItem.media_type,
@@ -729,18 +835,30 @@ export default function App() {
           brightness: playerPrefs?.brightness ?? -1,
           volume: playerPrefs?.volume ?? 1,
           speed: playerPrefs?.speed ?? 1,
+          aspect: playerPrefs?.aspect ?? 'fit',
           quality: playerPrefs?.quality ?? 'auto',
-          all_releases: activeStreams?.releases ?? null,
+          all_releases: allReleases(),
         })
         void refreshLibrary()
       } catch (e) {
-        showToast(String(e))
+        // Never a dead error: fall back to the next working source.
+        const next = rankReleases(allReleases(), {
+          hasCaptions: (activeStreams?.subtitles.length ?? 0) > 0,
+        }).find((r) => !playTriedRef.current.has(`${r.release.provider}:${r.release.filename}`))
+        if (next && playTriedRef.current.size < 5) {
+          showToast(`Switched to ${providerLabel(next.release.provider)}`)
+          setSwitchNote(`Switched to ${providerLabel(next.release.provider)}`)
+          void handlePlayRef.current?.(next.release)
+        } else {
+          showToast(String(e))
+        }
       }
     },
     [
       selectedItem,
       details,
       streams,
+      alternatives,
       selectedSeason,
       selectedEpisode,
       selectedSubtitleUrl,
@@ -752,6 +870,8 @@ export default function App() {
       refreshLibrary,
     ],
   )
+
+  handlePlayRef.current = handlePlay
 
   // Resume from history
   const handleResumeHistory = useCallback(
@@ -856,7 +976,7 @@ export default function App() {
       } else {
         showToast('Could not start download — try another source')
       }
-      void getDownloads().then(setDownloads).catch(() => {})
+      void getDownloads().then(applyDownloads).catch(() => {})
     },
     [selectedItem, details, inTauri, showToast, downloadSheet, selectedSeason, selectedEpisode],
   )
@@ -988,17 +1108,6 @@ export default function App() {
               setDownloadSheet({ preselected, season: se, episode: ep })
               if (!streams) void loadStreams(selectedItem, details, se, ep, true)
             }}
-            onSwitchCandidate={(cand) => {
-              setDetails(cand.details)
-              setStreams({
-                releases: cand.releases,
-                subtitles: streams?.subtitles ?? [],
-                served_by: cand.provider,
-                served_id: cand.details.id.value,
-                alternatives: alternatives.filter((a) => a.provider !== cand.provider),
-              })
-              showToast(`Switched to ${cand.provider}`)
-            }}
             onSelectSubtitle={setSelectedSubtitleUrl}
             onOpenSourcesSheet={handleOpenSourcesSheet}
             sourcesSheetOpen={sourcesSheetOpen}
@@ -1071,20 +1180,41 @@ export default function App() {
             onResumeHistory={handleResumeHistory}
             requestConfirm={setConfirmReq}
             onRemoveHistory={(h) => {
+              setHistory((prev) =>
+                prev.filter(
+                  (x) =>
+                    !(
+                      x.provider === h.provider &&
+                      x.subject_id === h.subject_id &&
+                      x.season === h.season &&
+                      x.episode === h.episode
+                    ),
+                ),
+              )
               void removeHistoryItem(h.provider, h.subject_id, h.season, h.episode)
                 .then(() => getHistory().then(setHistory))
                 .catch((e) => showToast(String(e)))
             }}
             onPauseDownload={(id) => {
-              void pauseDownload(id).then(() => getDownloads().then(setDownloads)).catch(() => {})
+              void pauseDownload(id).then(() => getDownloads().then(applyDownloads)).catch(() => {})
             }}
             onRetryDownload={(id) => {
-              void retryDownload(id).then(() => getDownloads().then(setDownloads)).catch(() => {})
+              void retryDownload(id).then(() => getDownloads().then(applyDownloads)).catch(() => {})
             }}
             onDeleteDownload={(id) => {
-              void deleteDownload(id, true)
-                .then(() => refreshLibrary())
-                .catch((e) => showToast(String(e)))
+              // Optimistic removal + tombstone so a poll can't bring it back.
+              deletedDownloadIdsRef.current.add(id)
+              setDownloads((prev) => prev.filter((d) => d.id !== id))
+              void (async () => {
+                // Stop an active download first, then delete, then verify.
+                await pauseDownload(id).catch(() => {})
+                await deleteDownload(id, true)
+                const after = await getDownloads().catch(() => [] as UiDownloadItem[])
+                if (after.some((d) => d.id === id)) {
+                  await deleteDownload(id, true).catch(() => {})
+                }
+                await refreshLibrary()
+              })().catch((e) => showToast(String(e)))
             }}
             onPlayLocalFile={(file) => {
               void playMedia({
@@ -1194,12 +1324,7 @@ export default function App() {
           libraryBadge={
             downloads.filter((d) => d.status.toLowerCase().startsWith('download')).length
           }
-          canResume={history.length > 0}
-          resumeTitle={history[0]?.title}
           hasTorrentPill={Boolean(bgTorrent)}
-          onResume={() => {
-            if (history[0]) handleResumeHistory(history[0])
-          }}
         />
       )}
 
@@ -1240,6 +1365,7 @@ export default function App() {
               brightness: playerPrefs?.brightness ?? -1,
               volume: playerPrefs?.volume ?? 1,
               speed: playerPrefs?.speed ?? 1,
+          aspect: playerPrefs?.aspect ?? 'fit',
               quality: playerPrefs?.quality ?? 'auto',
             })
               .then(() => refreshLibrary())
@@ -1285,7 +1411,7 @@ export default function App() {
           seasons={details?.seasons ?? []}
           initialSeason={downloadSheet.season}
           initialEpisode={downloadSheet.episode}
-          releases={streams?.releases ?? []}
+          releases={[...(streams?.releases ?? []), ...alternatives.flatMap((a) => a.releases)]}
           releasesLoading={streamsLoading}
           captionsAvailable={(streams?.subtitles.length ?? 0) > 0}
           preselected={downloadSheet.preselected}
