@@ -3753,6 +3753,7 @@ async fn get_player_state(
                     caption_theme: "default".to_string(),
                     quality: "auto".to_string(),
                     brightness: -1.0,
+                    aspect: "fit".to_string(),
                 },
             }
         })
@@ -3777,6 +3778,7 @@ async fn get_player_state(
                     caption_theme: "default".to_string(),
                     quality: "auto".to_string(),
                     brightness: -1.0,
+                    aspect: "fit".to_string(),
                 });
             };
             let Some(sess) = guard.as_mut() else {
@@ -3793,6 +3795,7 @@ async fn get_player_state(
                     caption_theme: "default".to_string(),
                     quality: "auto".to_string(),
                     brightness: -1.0,
+                    aspect: "fit".to_string(),
                 });
             };
             let next_req = sess.next_requested;
