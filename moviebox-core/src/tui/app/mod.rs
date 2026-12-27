@@ -337,6 +337,11 @@ impl App {
             streaming_enabled: self.state.streaming_enabled,
             tv_enabled: self.state.tv_enabled,
             addons_enabled: self.state.addons_enabled,
+            // The TUI only ever saves a state it loaded (migration
+            // already applied), so record the migration as done —
+            // otherwise ..Default would reset it and the next load
+            // would re-enable addons over the user's toggle.
+            addons_default_migrated: true,
             default_player: self.state.default_player.clone(),
             download_dir: self
                 .state
