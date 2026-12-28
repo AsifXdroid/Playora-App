@@ -384,10 +384,19 @@ export interface PlayerState {
   next_requested: boolean
   prev_requested: boolean
   ended: boolean
-  /** Android player closed (backed out / next / prev). Desktop: false. */
+  /** Android player closed (user closed it; next/prev swaps inside
+   * the player). Desktop: false. */
   closed: boolean
   /** "Up next" countdown running — keep polling for next_requested. */
   auto_next_pending: boolean
+  /** Android: current source failed (e.g. http_403, network,
+   * unsupported). Player stays open on "Trying another source…" —
+   * auto-fall back to another source, or call episodeLoadFailed
+   * when every source failed. Not consumed on read: dedupe by
+   * playback_error_seq. Desktop: false/null/0. */
+  playback_failed: boolean
+  playback_error_code: string | null
+  playback_error_seq: number
   /** In-player prefs as the native Android player last reported them
    * (speed, captions, quality, brightness). Desktop returns the
    * defaults — only apply these on Android. */
@@ -401,6 +410,14 @@ export interface PlayerState {
 
 export async function getPlayerState(): Promise<PlayerState> {
   return invoke<PlayerState>('get_player_state')
+}
+
+/** Report that the requested next/prev episode (or every fallback
+ * source for the current episode) could not load. The Android
+ * player stays open and shows a plain-words card with Retry /
+ * Stay here. Message must be plain words — never raw error codes. */
+export async function episodeLoadFailed(message: string): Promise<void> {
+  return invoke<void>('episode_load_failed', { message })
 }
 
 export async function saveWatchProgress(
