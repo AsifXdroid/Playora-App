@@ -114,9 +114,31 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile var lastDurationSeconds: Long = 0
     @Volatile var nextRequested: Boolean = false
     @Volatile var prevRequested: Boolean = false
+    // Set by PlayerPlugin.episodeLoadFailed when the frontend could
+    // not resolve the requested next/prev episode. The player stays
+    // open on the current video and shows an in-player error with
+    // Retry instead of closing. The seq is monotonic (never reset)
+    // so a stale error from a previous episode can never look new
+    // again after resetState; the activity syncs its seen-seq on
+    // create / new intent.
+    @Volatile var episodeLoadError: String? = null
+    @Volatile var episodeLoadErrorSeq: Long = 0
+    // Set when ExoPlayer fails on the current source (HTTP 403/404/
+    // 410/5xx, network, decoder, ...). The player stays open in
+    // landscape showing "Trying another source…" — never a raw
+    // ERROR_CODE card — and the frontend session poll auto-falls
+    // back (fresh re-resolve, next mirror, next-best source) and
+    // swaps via onNewIntent, or reports all-fail through
+    // episodeLoadFailed. playbackFailed stays true until that swap
+    // / all-fail / reset, so the frontend must dedupe by
+    // playbackErrorSeq (monotonic, never reset) and act once per seq.
+    @Volatile var playbackFailed: Boolean = false
+    @Volatile var playbackErrorCode: String? = null
+    @Volatile var playbackErrorSeq: Long = 0
     @Volatile var ended: Boolean = false
-    // True once the player activity is destroyed (user backed out, or
-    // next/prev was requested). Without this the frontend could not tell
+    // True once the player activity is destroyed (user closed it;
+    // next/prev no longer destroys it — the episode swaps in place
+    // via onNewIntent). Without this the frontend could not tell
     // "player closed" from "still playing" — a torrent kept downloading
     // after backing out, and polling ran forever.
     @Volatile var closed: Boolean = false
@@ -142,6 +164,12 @@ class PlayerActivity : AppCompatActivity() {
       lastDurationSeconds = 0
       nextRequested = false
       prevRequested = false
+      // Clear the message but keep episodeLoadErrorSeq monotonic
+      // (see its declaration): resetting it could make the next
+      // failure reuse a seq the activity already saw.
+      episodeLoadError = null
+      playbackFailed = false
+      playbackErrorCode = null
       ended = false
       closed = false
       autoNextPending = false
@@ -184,8 +212,6 @@ class PlayerActivity : AppCompatActivity() {
   // animation is cancelled, but the posted pivot runnable below needs
   // the same guard, so both check the token.)
   private var settingsSheetAnimToken: Int = 0
-  private lateinit var errorBox: LinearLayout
-  private lateinit var errorText: TextView
   // Buffering indicator, owned by us: the Media3 built-in one was
   // never set explicitly, so whether it showed depended on a library
   // default — and users saw nothing at all while the player buffered.
@@ -360,6 +386,32 @@ class PlayerActivity : AppCompatActivity() {
   private var autoNext: Boolean = true
   private var nextOverlay: LinearLayout? = null
   private var nextOverlayTitle: TextView? = null
+  // In-player next/prev swap state: while episodeLoading is true the
+  // current video keeps playing behind the loading overlay, the
+  // episode buttons are disabled, and duplicate requests are
+  // ignored. The pending target is kept so Retry after a failure
+  // re-requests exactly the same episode.
+  private var episodeLoading: Boolean = false
+  // Current source failed; frontend is auto-falling back to another
+  // source. Reuses the episode loading overlay ("Trying another
+  // source…") and disables the episode buttons the same way.
+  private var sourceFallbackLoading: Boolean = false
+  private var episodeErrorShowing: Boolean = false
+  // True when the error card's Retry should re-signal a source
+  // fallback for the current episode instead of re-requesting a
+  // next/prev episode.
+  private var episodeErrorIsPlayback: Boolean = false
+  private var lastPlaybackPlainMessage: String = ""
+  private var lastPlaybackErrorCode: String = "playback_error"
+  private var pendingEpisodeIsNext: Boolean = true
+  private var pendingSeason: Int = -1
+  private var pendingEpisode: Int = -1
+  private var seenEpisodeLoadErrorSeq: Long = 0
+  private var episodeLoadingOverlay: LinearLayout? = null
+  private var episodeLoadingTitle: TextView? = null
+  private var episodeLoadingPill: PillLoaderView? = null
+  private var episodeErrorOverlay: LinearLayout? = null
+  private var episodeErrorText: TextView? = null
   private var nextCountdown = 10
   private val uiHandler = Handler(Looper.getMainLooper())
   private var nextTimerRunnable: Runnable? = null
@@ -593,6 +645,8 @@ class PlayerActivity : AppCompatActivity() {
     volumeBoostPct = audioPrefs().getInt("volume_boost_pct", 100).coerceIn(100, 200)
 
     resetState()
+    // Any error seq from a previous player instance is stale now.
+    seenEpisodeLoadErrorSeq = episodeLoadErrorSeq
     readIntent(intent)
     if (savedInstanceState != null) {
       savedPosition = savedInstanceState.getLong(STATE_POSITION, savedPosition)
@@ -908,33 +962,6 @@ class PlayerActivity : AppCompatActivity() {
     }
     root.addView(speedHud)
 
-    // --- Error Box ---
-    errorBox = LinearLayout(this).apply {
-      orientation = LinearLayout.VERTICAL
-      gravity = Gravity.CENTER
-      setPadding(dp(22), dp(18), dp(22), dp(18))
-      background = glassSurfaceDrawable(22, elevated = true)
-      visibility = View.GONE
-      layoutParams = FrameLayout.LayoutParams(
-        FrameLayout.LayoutParams.WRAP_CONTENT,
-        FrameLayout.LayoutParams.WRAP_CONTENT,
-        Gravity.CENTER,
-      )
-    }
-    errorText = TextView(this).apply {
-      setTextColor(Color.WHITE)
-      textSize = 14f
-      gravity = Gravity.CENTER
-      setPadding(0, 0, 0, dp(12))
-    }
-    val retryBtn = makeGlassButton("Retry") {
-      errorBox.visibility = View.GONE
-      initializePlayer()
-    }
-    errorBox.addView(errorText)
-    errorBox.addView(retryBtn)
-    root.addView(errorBox)
-
     // --- Next Episode Countdown Overlay (auto-next at video end) ---
     nextOverlay = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
@@ -977,11 +1004,125 @@ class PlayerActivity : AppCompatActivity() {
     nextOverlay?.addView(overlayBtns)
     root.addView(nextOverlay)
 
+    // --- In-player episode loading overlay (next/prev swap) ---
+    // Shown the instant Next/Prev is tapped; the current video
+    // keeps playing behind it until the frontend swaps the stream
+    // via onNewIntent. Not clickable, so gestures/controls still
+    // work around it. Same pill loader as buffering.
+    episodeLoadingOverlay = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      gravity = Gravity.CENTER_HORIZONTAL
+      setPadding(dp(22), dp(18), dp(22), dp(18))
+      background = glassSurfaceDrawable(22, elevated = true)
+      visibility = View.GONE
+      layoutParams = FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.WRAP_CONTENT,
+        FrameLayout.LayoutParams.WRAP_CONTENT,
+        Gravity.CENTER,
+      )
+    }
+    episodeLoadingTitle = TextView(this).apply {
+      setTextColor(Color.WHITE)
+      textSize = 14f
+      setTypeface(null, Typeface.BOLD)
+      gravity = Gravity.CENTER
+      setPadding(0, 0, 0, dp(12))
+    }
+    episodeLoadingPill = PillLoaderView(this).apply {
+      layoutParams = LinearLayout.LayoutParams(dp(65), dp(30))
+    }
+    episodeLoadingOverlay?.addView(episodeLoadingTitle)
+    episodeLoadingOverlay?.addView(episodeLoadingPill)
+    root.addView(episodeLoadingOverlay)
+
+    // --- In-player error card (user 2026-12-28: clean, easy CTA) ---
+    // Full-screen clean dim, one minimal fake-glass card centred:
+    // plain title, one short reason, ONE large white primary button
+    // ("Try another source" = fresh re-resolve/fallback), quiet
+    // "Back" under it. No raw codes, no controls through/overlap.
+    episodeErrorOverlay = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      gravity = Gravity.CENTER
+      setPadding(dp(24), dp(24), dp(24), dp(24))
+      setBackgroundColor(0xB8000000.toInt())
+      visibility = View.GONE
+      isClickable = true
+      layoutParams = FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT,
+        FrameLayout.LayoutParams.MATCH_PARENT,
+      )
+    }
+    val episodeErrorCard = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      gravity = Gravity.CENTER_HORIZONTAL
+      setPadding(dp(24), dp(24), dp(24), dp(20))
+      background = glassSurfaceDrawable(24, elevated = true)
+      layoutParams = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+      ).apply { width = minOf(dp(420), resources.displayMetrics.widthPixels - dp(48)) }
+    }
+    val episodeErrorTitle = TextView(this).apply {
+      text = "Couldn't play this source"
+      setTextColor(Color.WHITE)
+      textSize = 19f
+      setTypeface(null, Typeface.BOLD)
+      gravity = Gravity.CENTER
+      setPadding(0, 0, 0, dp(8))
+    }
+    episodeErrorText = TextView(this).apply {
+      setTextColor(0xFFB8BEC9.toInt())
+      textSize = 14f
+      gravity = Gravity.CENTER
+      setPadding(0, 0, 0, dp(20))
+    }
+    val tryAnotherBtn = TextView(this).apply {
+      text = "Try another source"
+      textSize = 16f
+      setTextColor(Color.parseColor("#07080B"))
+      setTypeface(null, Typeface.BOLD)
+      gravity = Gravity.CENTER
+      setPadding(dp(20), dp(15), dp(20), dp(15))
+      background = GradientDrawable().apply {
+        cornerRadius = dp(999).toFloat()
+        setColor(Color.WHITE)
+      }
+      isClickable = true
+      setOnClickListener { retryPendingEpisode() }
+      layoutParams = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+      )
+    }
+    val errorBackBtn = TextView(this).apply {
+      text = "Back"
+      textSize = 14f
+      setTextColor(0xFFB8BEC9.toInt())
+      gravity = Gravity.CENTER
+      setPadding(dp(20), dp(14), dp(20), dp(4))
+      isClickable = true
+      setOnClickListener { dismissEpisodeLoadError() }
+      layoutParams = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+      )
+    }
+    episodeErrorCard.addView(episodeErrorTitle)
+    episodeErrorCard.addView(episodeErrorText)
+    episodeErrorCard.addView(tryAnotherBtn)
+    episodeErrorCard.addView(errorBackBtn)
+    episodeErrorOverlay?.addView(episodeErrorCard)
+    root.addView(episodeErrorOverlay)
+
     // Sync topBar + episodeBar with ExoPlayer controller visibility.
     playerView.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility ->
       // PiP window shows video only; never resurrect the bars there.
-      topBar.visibility = if (inPipMode) View.GONE else visibility
-      episodeBar.visibility = if (inPipMode) View.GONE else visibility
+      // Same while the plain-words error card is up: no controls
+      // sitting dimmed behind it (Retry / Stay here are the only
+      // actions; dismissing restores the bars via showController).
+      val barsVisibility = if (inPipMode || episodeErrorShowing) View.GONE else visibility
+      topBar.visibility = barsVisibility
+      episodeBar.visibility = barsVisibility
       // Deliberately do NOT close the settings sheet when the
       // controller hides: the sheet stays until the user closes it
       // (✕ / Back / tap outside). While it is open the auto-hide
@@ -1800,14 +1941,17 @@ class PlayerActivity : AppCompatActivity() {
 
   /**
    * All touch gestures on the video surface. One touch, one winner:
-   * the first direction past touch slop locks the mode, so horizontal
-   * slide-seek never fights vertical brightness/volume, and a still
-   * finger past the long-press timeout becomes hold-for-2x instead.
-   * Double-tap +-10s stays on the GestureDetector. Everything here
-   * works with the controller hidden because the listener sits on
-   * playerView itself, under the controller overlay.
+   * a direction locks only past twice the touch slop with 1.5x
+   * dominance over the other axis, so horizontal slide-seek never
+   * fights vertical brightness/volume, and a still finger past the
+   * long-press timeout becomes hold-for-2x instead. Touches
+   * starting in the side/top system edge zones are passed through
+   * untouched (back gesture / notification shade). Double-tap
+   * +-10s stays on the GestureDetector. Everything here works with
+   * the controller hidden because the listener sits on playerView
+   * itself, under the controller overlay.
    * Modes: 0=undecided, 1=brightness, 2=volume, 3=slide-seek,
-   * 4=ignore until finger lifts (second finger / cancelled).
+   * 4=ignore until finger lifts (second finger / edge / cancelled).
    */
   private fun attachGestureControls() {
     val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
@@ -1820,6 +1964,14 @@ class PlayerActivity : AppCompatActivity() {
     var slideStartMs = 0L
     var slideTargetMs = 0L
     var slideDurationMs = 0L
+    // Travel already spent reaching the direction lock; subtracted
+    // from later movement so values start from the lock point with
+    // no jump.
+    var lockDx = 0f
+    var lockDy = 0f
+    // Touch began in a system edge zone (see listener): the whole
+    // touch is passed through untouched until the finger lifts.
+    var edgeTouchIgnored = false
 
     val holdRunnable = Runnable {
       if (gestureMode == 0) startHoldSpeed()
@@ -1852,12 +2004,44 @@ class PlayerActivity : AppCompatActivity() {
     })
 
     playerView.setOnTouchListener { v, event ->
+      // Landscape edge exclusion: a touch starting within 28dp of
+      // either side edge (system back gesture) or 44dp of the top
+      // (notification shade) must never start brightness/volume,
+      // slide-seek, hold-2x or double-tap. Return false and do not
+      // feed the GestureDetector, so the system gesture owns it.
+      // The whole touch stays ignored until it lifts, in case move
+      // events still reach this listener after a refused down.
+      if (edgeTouchIgnored) {
+        if (event.actionMasked == MotionEvent.ACTION_UP ||
+          event.actionMasked == MotionEvent.ACTION_CANCEL
+        ) {
+          edgeTouchIgnored = false
+        }
+        return@setOnTouchListener false
+      }
+      if (event.actionMasked == MotionEvent.ACTION_DOWN && v.width > 0 &&
+        (event.x < dp(28) || event.x > v.width - dp(28) || event.y < dp(44))
+      ) {
+        edgeTouchIgnored = true
+        gestureMode = 4
+        uiHandler.removeCallbacks(holdRunnable)
+        return@setOnTouchListener false
+      }
+      // Error card up: Retry / Stay here are the only actions.
+      // Consume video-surface touches so a tap cannot toggle the
+      // controller back on behind the card (edge system gestures
+      // above still pass through).
+      if (episodeErrorShowing) {
+        return@setOnTouchListener true
+      }
       detector.onTouchEvent(event)
       when (event.actionMasked) {
         MotionEvent.ACTION_DOWN -> {
           downX = event.x
           downY = event.y
           gestureMode = 0
+          lockDx = 0f
+          lockDy = 0f
           startBrightness = if (brightnessPref in 0.02f..1f) brightnessPref else 0.5f
           val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
           val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
@@ -1884,8 +2068,15 @@ class PlayerActivity : AppCompatActivity() {
             return@setOnTouchListener true
           }
           if (gestureMode == 0) {
+            // Strong direction lock: twice the touch slop AND a
+            // clear 1.5x dominance over the other axis, so a mostly
+            // vertical swipe with sideways drift (or the reverse)
+            // cannot lock the wrong mode early. Values only change
+            // after the lock, measured from the lock point.
             when {
-              abs(dx) > touchSlop && abs(dx) > abs(dy) -> {
+              abs(dx) > touchSlop * 2 && abs(dx) > abs(dy) * 1.5f -> {
+                lockDx = dx
+                lockDy = dy
                 val player = exoPlayer
                 val dur = player?.duration ?: C.TIME_UNSET
                 if (player != null && dur != C.TIME_UNSET && dur > 0L) {
@@ -1902,7 +2093,9 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 uiHandler.removeCallbacks(holdRunnable)
               }
-              abs(dy) > touchSlop && abs(dy) > abs(dx) -> {
+              abs(dy) > touchSlop * 2 && abs(dy) > abs(dx) * 1.5f -> {
+                lockDx = dx
+                lockDy = dy
                 gestureMode = if (downX < (v.width / 2f)) 1 else 2
                 uiHandler.removeCallbacks(holdRunnable)
                 if (settingsSheet.visibility == View.VISIBLE) {
@@ -1914,7 +2107,7 @@ class PlayerActivity : AppCompatActivity() {
           when (gestureMode) {
             1, 2 -> {
               val span = (v.height * 0.6f).coerceAtLeast(dp(180).toFloat())
-              val deltaRatio = dy / span
+              val deltaRatio = (dy - lockDy) / span
               if (gestureMode == 1) {
                 val nextB = (startBrightness + deltaRatio).coerceIn(0.02f, 1f)
                 brightnessPref = nextB
@@ -1968,7 +2161,7 @@ class PlayerActivity : AppCompatActivity() {
               // 1..10 minutes so short clips stay precise and long
               // movies still move. Preview only; seek lands on release.
               val fullWidthMs = (slideDurationMs / 10L).coerceIn(60_000L, 600_000L)
-              val deltaMs = (dx / v.width.coerceAtLeast(1).toFloat() * fullWidthMs).toLong()
+              val deltaMs = ((dx - lockDx) / v.width.coerceAtLeast(1).toFloat() * fullWidthMs).toLong()
               slideTargetMs = (slideStartMs + deltaMs).coerceIn(0L, slideDurationMs)
               val shownDeltaSec = (slideTargetMs - slideStartMs) / 1000L
               val sign = if (shownDeltaSec >= 0) "+" else "-"
@@ -2096,8 +2289,14 @@ class PlayerActivity : AppCompatActivity() {
     } else {
       "⏮  Prev Ep"
     }
-    prevEpBtn.isEnabled = hasPrev
-    prevEpBtn.alpha = if (hasPrev) 1f else 0.35f
+    // Disabled while an episode swap / source fallback is loading
+    // or the error card is up; otherwise enabled exactly when the
+    // episode exists (S01E01: Prev disabled, Next enabled). Every
+    // state change calls back here, so buttons never stay dimmed
+    // from a finished loading state.
+    val episodeButtonsBlocked = episodeLoading || sourceFallbackLoading || episodeErrorShowing
+    prevEpBtn.isEnabled = hasPrev && !episodeButtonsBlocked
+    prevEpBtn.alpha = if (hasPrev && !episodeButtonsBlocked) 1f else 0.35f
 
     val hasNext = nextSeason > 0 && nextEpisode > 0
     nextEpBtn.text = if (hasNext) {
@@ -2105,8 +2304,8 @@ class PlayerActivity : AppCompatActivity() {
     } else {
       "Next Ep  ⏭"
     }
-    nextEpBtn.isEnabled = hasNext
-    nextEpBtn.alpha = if (hasNext) 1f else 0.35f
+    nextEpBtn.isEnabled = hasNext && !episodeButtonsBlocked
+    nextEpBtn.alpha = if (hasNext && !episodeButtonsBlocked) 1f else 0.35f
     // Next-episode PiP action appears/disappears with availability.
     updatePipParams()
   }
@@ -2265,6 +2464,8 @@ class PlayerActivity : AppCompatActivity() {
             lastDurationSeconds = durMs / 1000L
           }
         }
+        // Frontend all-fail reports land here within a second.
+        checkEpisodeLoadError()
         uiHandler.postDelayed(this, 1000L)
       }
     }
@@ -2279,6 +2480,9 @@ class PlayerActivity : AppCompatActivity() {
 
   private fun startNextCountdown() {
     if (nextSeason <= 0 || nextEpisode <= 0) return
+    // Already swapping episode / falling back to another source:
+    // the countdown overlay must not fight the loading overlay.
+    if (episodeLoading || sourceFallbackLoading || episodeErrorShowing) return
     cancelNextCountdown()
     autoNextPending = true
     nextCountdown = 10
@@ -2305,16 +2509,188 @@ class PlayerActivity : AppCompatActivity() {
     nextOverlay?.visibility = View.GONE
   }
 
-  private fun requestNextEpisode() {
+  // Loading overlay shows for an episode swap or a source
+  // fallback; error card shows after an all-fail report. Both hide
+  // in PiP (video only there) and restore on expand. The pill
+  // loader's own visibility is toggled with its parent so its
+  // animator never runs while hidden.
+  private fun syncEpisodeOverlays() {
+    val loadingVisible = (episodeLoading || sourceFallbackLoading) && !inPipMode
+    episodeLoadingOverlay?.visibility = if (loadingVisible) View.VISIBLE else View.GONE
+    episodeLoadingPill?.visibility = if (loadingVisible) View.VISIBLE else View.GONE
+    episodeErrorOverlay?.visibility =
+      if (episodeErrorShowing && !inPipMode) View.VISIBLE else View.GONE
+  }
+
+  private fun clearEpisodeLoadState() {
+    episodeLoading = false
+    sourceFallbackLoading = false
+    episodeErrorShowing = false
+    episodeErrorIsPlayback = false
+    pendingSeason = -1
+    pendingEpisode = -1
+    syncEpisodeOverlays()
+  }
+
+  // Next/prev swap INSIDE the player: never finish(). The current
+  // video keeps playing behind the loading overlay until the
+  // frontend resolves the target and swaps the stream through
+  // onNewIntent (singleTop), or reports all-fail through
+  // episodeLoadFailed. Duplicate taps while loading are ignored.
+  private fun requestEpisode(isNext: Boolean, season: Int, episode: Int) {
+    if (episodeLoading || sourceFallbackLoading) return
+    if (season <= 0 || episode <= 0) return
     cancelNextCountdown()
-    nextRequested = true
-    finish()
+    episodeLoading = true
+    episodeErrorShowing = false
+    episodeErrorIsPlayback = false
+    pendingEpisodeIsNext = isNext
+    pendingSeason = season
+    pendingEpisode = episode
+    episodeLoadingTitle?.text =
+      "Loading ${if (isNext) "next" else "previous"} episode · S${season}E${episode}…"
+    syncEpisodeOverlays()
+    refreshEpisodeUi()
+    synchronized(PlayerActivity) {
+      nextRequested = isNext
+      prevRequested = !isNext
+    }
+  }
+
+  private fun requestNextEpisode() {
+    requestEpisode(isNext = true, season = nextSeason, episode = nextEpisode)
   }
 
   private fun requestPrevEpisode() {
+    requestEpisode(isNext = false, season = prevSeason, episode = prevEpisode)
+  }
+
+  // Current source failed: signal the frontend session poll to
+  // auto-fallback (fresh re-resolve, next mirror, next-best) while
+  // this player stays open in landscape on "Trying another
+  // source…". No dead error card and no raw error code, ever.
+  // Duplicate errors while a fallback is already running (or an
+  // episode swap owns the overlay) do not re-signal.
+  private fun signalSourceFallback(code: String, plainMessage: String) {
+    if (episodeLoading || sourceFallbackLoading || episodeErrorShowing) return
     cancelNextCountdown()
-    prevRequested = true
-    finish()
+    sourceFallbackLoading = true
+    lastPlaybackErrorCode = code
+    lastPlaybackPlainMessage = plainMessage
+    bufferingIndicator.visibility = View.GONE
+    episodeLoadingTitle?.text = "Trying another source…"
+    syncEpisodeOverlays()
+    refreshEpisodeUi()
+    synchronized(PlayerActivity) {
+      playbackFailed = true
+      playbackErrorCode = code
+      playbackErrorSeq += 1
+    }
+  }
+
+  // Plain-words classification from the error name already used in
+  // this file; the raw name/code itself is never shown in the UI.
+  // Returns (stable code for the frontend, plain message).
+  private fun classifyPlaybackError(error: PlaybackException): Pair<String, String> {
+    val name = error.errorCodeName
+    val causeMessage = error.cause?.localizedMessage ?: error.localizedMessage ?: ""
+    return when {
+      name.contains("BAD_HTTP_STATUS") -> {
+        val status = Regex("Response code:\\s*(\\d{3})").find(causeMessage)
+          ?.groupValues?.getOrNull(1)
+        val code = if (status != null) "http_$status" else "http_error"
+        code to "This source isn't available anymore."
+      }
+      name.contains("NETWORK") || name.contains("TIMEOUT") ||
+        name.contains("CONNECTION") || name.startsWith("ERROR_CODE_IO") ->
+        "network" to "Couldn't reach this source. Check your connection."
+      name.contains("DECODER") || name.contains("FORMAT") ||
+        name.contains("PARSING") || name.contains("DRM") ->
+        "unsupported" to "This source can't play on this phone."
+      else -> "playback_error" to "This source stopped playing."
+    }
+  }
+
+  // Frontend messages are shown only if they are plain words; a raw
+  // code or HTTP status line from anywhere is dropped, never shown.
+  private fun plainFrontendMessage(message: String?): String {
+    val text = message?.trim().orEmpty()
+    if (text.isEmpty() || text.contains("ERROR_CODE") ||
+      text.contains("Response code:") || text.contains("Playback failed:")
+    ) {
+      return ""
+    }
+    return text
+  }
+
+  // All-fail report from the frontend (episodeLoadFailed): hide
+  // the loading overlay, show the plain-words card with Retry +
+  // Stay here, controls hidden behind it. Buttons re-enable to
+  // their real Prev/Next state on dismiss (refreshEpisodeUi).
+  private fun checkEpisodeLoadError() {
+    val seq = episodeLoadErrorSeq
+    if (seq == seenEpisodeLoadErrorSeq) return
+    seenEpisodeLoadErrorSeq = seq
+    if (!episodeLoading && !sourceFallbackLoading) return
+    val wasPlayback = sourceFallbackLoading && !episodeLoading
+    val frontendMessage = plainFrontendMessage(episodeLoadError)
+    episodeLoading = false
+    sourceFallbackLoading = false
+    episodeErrorIsPlayback = wasPlayback
+    episodeErrorShowing = true
+    synchronized(PlayerActivity) {
+      // Frontend exhausted its fallbacks; stop signalling the
+      // failure so its poll cannot loop back into fallback.
+      playbackFailed = false
+      playbackErrorCode = null
+    }
+    episodeErrorText?.text = if (wasPlayback) {
+      frontendMessage.ifBlank {
+        lastPlaybackPlainMessage.ifBlank { "This source isn't available anymore." }
+      }
+    } else {
+      frontendMessage.ifBlank { "Check your connection and try again." }
+    }
+    syncEpisodeOverlays()
+    refreshEpisodeUi()
+    if (::settingsSheet.isInitialized && settingsSheet.visibility == View.VISIBLE) {
+      toggleSettingsSheet(forceClose = true)
+    }
+    // After closing settings (which re-shows the controller):
+    // no controls dimmed behind the card.
+    playerView.hideController()
+    topBar.visibility = View.GONE
+    episodeBar.visibility = View.GONE
+  }
+
+  private fun retryPendingEpisode() {
+    if (!episodeErrorShowing) return
+    val wasPlayback = episodeErrorIsPlayback
+    episodeErrorShowing = false
+    episodeErrorIsPlayback = false
+    syncEpisodeOverlays()
+    if (wasPlayback) {
+      // Re-signal a fresh source fallback for the same episode.
+      signalSourceFallback(lastPlaybackErrorCode, lastPlaybackPlainMessage)
+    } else if (pendingSeason > 0 && pendingEpisode > 0) {
+      requestEpisode(pendingEpisodeIsNext, pendingSeason, pendingEpisode)
+    } else {
+      refreshEpisodeUi()
+      if (!inPipMode) playerView.showController()
+    }
+  }
+
+  private fun dismissEpisodeLoadError() {
+    if (!episodeErrorShowing) return
+    episodeErrorShowing = false
+    episodeErrorIsPlayback = false
+    pendingSeason = -1
+    pendingEpisode = -1
+    syncEpisodeOverlays()
+    // Real Prev/Next state again (not stuck dimmed by loading),
+    // then normal controls back.
+    refreshEpisodeUi()
+    if (!inPipMode) playerView.showController()
   }
 
   private fun buildHeadersMap(): Map<String, String> {
@@ -2329,15 +2705,17 @@ class PlayerActivity : AppCompatActivity() {
 
   private fun initializePlayer(useProxyFallback: Boolean = false) {
     releasePlayer()
-    errorBox.visibility = View.GONE
     // New media / quality switch / proxy retry: show the pill loader
-    // until the first frame lands (STATE_READY hides it). If the URL
-    // is missing, showError below hides it again — never stuck.
+    // until the first frame lands (STATE_READY hides it).
     bufferingIndicator.visibility = View.VISIBLE
 
     val activeUrl = if (useProxyFallback && proxyUrl.isNotBlank()) proxyUrl else streamUrl
     if (activeUrl.isBlank()) {
-      showError("No stream URL provided")
+      // No source at all is a source failure like any other: ask
+      // the frontend to fall back instead of showing a dead card.
+      // Polling must run so its all-fail report can land.
+      startPositionPolling()
+      signalSourceFallback("no_source", "This source isn't available anymore.")
       return
     }
 
@@ -2533,6 +2911,18 @@ class PlayerActivity : AppCompatActivity() {
           bufferingIndicator.visibility = View.GONE
           ended = false
           cancelNextCountdown()
+          if (sourceFallbackLoading) {
+            // A working source landed without a frontend swap
+            // (manual quality switch): the fallback is over, do
+            // not leave the overlay or the failure signal stuck.
+            sourceFallbackLoading = false
+            synchronized(PlayerActivity) {
+              playbackFailed = false
+              playbackErrorCode = null
+            }
+            syncEpisodeOverlays()
+            refreshEpisodeUi()
+          }
         }
       }
 
@@ -2543,7 +2933,11 @@ class PlayerActivity : AppCompatActivity() {
           uiHandler.post { initializePlayer(useProxyFallback = true) }
           return
         }
-        showError("Playback failed: ${error.errorCodeName}\n${error.cause?.localizedMessage ?: error.localizedMessage ?: ""}")
+        // Never a raw ERROR_CODE card: stay open in landscape on
+        // "Trying another source…" and let the frontend auto-fall
+        // back. Only its all-fail report shows a plain-words card.
+        val (code, plainMessage) = classifyPlaybackError(error)
+        signalSourceFallback(code, plainMessage)
       }
     })
 
@@ -2566,12 +2960,6 @@ class PlayerActivity : AppCompatActivity() {
     applyVolumeBoost()
     updatePipParams()
     startPositionPolling()
-  }
-
-  private fun showError(msg: String) {
-    bufferingIndicator.visibility = View.GONE
-    errorText.text = msg.trim()
-    errorBox.visibility = View.VISIBLE
   }
 
   private fun releasePlayer(savePosition: Boolean = true) {
@@ -2615,7 +3003,12 @@ class PlayerActivity : AppCompatActivity() {
     savedPosition = 0L
     savedPlayWhenReady = true
     retriedWithProxy = false
+    // Swap landed (next/prev episode or fallback source): clear
+    // loading/error state and every companion flag, and mark any
+    // earlier all-fail report as seen so it cannot resurface.
+    clearEpisodeLoadState()
     resetState()
+    seenEpisodeLoadErrorSeq = episodeLoadErrorSeq
     readIntent(intent)
     refreshEpisodeUi()
     applyBrightness()
@@ -2671,6 +3064,7 @@ class PlayerActivity : AppCompatActivity() {
       seekHud.visibility = View.GONE
       speedHud.visibility = View.GONE
       nextOverlay?.visibility = View.GONE
+      syncEpisodeOverlays()
     } else if (activityStopped && pipDismissed()) {
       // Drag-dismissed: onStop arrived before this callback, so
       // the dismissal check in onStop could not see PiP gone yet.
@@ -2679,8 +3073,10 @@ class PlayerActivity : AppCompatActivity() {
       // Tapping the PiP window restores the full player (system
       // default); bring the controls back with it.
       playerView.useController = true
-      playerView.showController()
+      // Error card still up: controls stay hidden behind it.
+      if (!episodeErrorShowing) playerView.showController()
       if (autoNextPending) nextOverlay?.visibility = View.VISIBLE
+      syncEpisodeOverlays()
       hideSystemBars()
       updatePipParams()
     }
@@ -2727,12 +3123,13 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   override fun onDestroy() {
-    // Tell the frontend the player is gone (backed out / next / prev) so
-    // it stops polling and stops any torrent stream feeding this player.
+    // Tell the frontend the player is gone (closed it) so it stops
+    // polling and stops any torrent stream feeding this player.
     closed = true
     autoNextPending = false
     uiHandler.removeCallbacksAndMessages(null)
     if (::bufferingIndicator.isInitialized) bufferingIndicator.stopAnimation()
+    episodeLoadingPill?.stopAnimation()
     if (pipReceiverRegistered) {
       try {
         unregisterReceiver(pipReceiver)

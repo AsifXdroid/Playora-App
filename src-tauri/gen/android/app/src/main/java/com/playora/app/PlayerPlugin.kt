@@ -52,6 +52,11 @@ class LaunchPlayerArgs {
 }
 
 @InvokeArg
+class EpisodeLoadFailedArgs {
+  var message: String = ""
+}
+
+@InvokeArg
 class InstallUpdateArgs {
   var apkPath: String = ""
 }
@@ -127,6 +132,15 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     ret.put("ended", PlayerActivity.ended)
     ret.put("closed", PlayerActivity.closed)
     ret.put("autoNextPending", PlayerActivity.autoNextPending)
+    // Current source failed; the frontend auto-falls back to
+    // another source. NOT consumed on read (unlike next/prev):
+    // playbackFailed stays true until the swap lands
+    // (onNewIntent), all-fail is reported, or the player resets,
+    // so the frontend must dedupe by playbackErrorSeq and act
+    // once per seq.
+    ret.put("playbackFailed", PlayerActivity.playbackFailed)
+    ret.put("playbackErrorCode", PlayerActivity.playbackErrorCode)
+    ret.put("playbackErrorSeq", PlayerActivity.playbackErrorSeq)
     // In-player prefs, so a change made inside the player carries
     // forward to the next video (the frontend saves them into the
     // shared prefs). Audio language is not here — it already
@@ -138,6 +152,20 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     ret.put("brightness", PlayerActivity.currentBrightness)
     ret.put("aspect", PlayerActivity.currentAspect)
     invoke.resolve(ret)
+  }
+
+  // Frontend all-fail report: it could not resolve the requested
+  // next/prev episode, or every fallback source for the current
+  // episode failed. The player stays open and shows a plain-words
+  // card with Retry / Stay here (PlayerActivity polls the seq).
+  @Command
+  fun episodeLoadFailed(invoke: Invoke) {
+    val args = invoke.parseArgs(EpisodeLoadFailedArgs::class.java)
+    synchronized(PlayerActivity) {
+      PlayerActivity.episodeLoadError = args.message.trim()
+      PlayerActivity.episodeLoadErrorSeq += 1
+    }
+    invoke.resolve()
   }
 
   private fun launchBuiltinPlayer(args: LaunchPlayerArgs) {
