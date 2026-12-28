@@ -7,7 +7,7 @@
 import { Check, ChevronRight, Download, X } from 'lucide-react'
 import { useMemo, useRef, useState } from 'react'
 import { formatBytes, type Episode, type Release, type Season } from '../../api/moviebox'
-import { rankReleases, withoutPreviews } from '../smartPick'
+import { isDownloadableRelease, rankReleases, withoutPreviews } from '../smartPick'
 import { SourceFolding, type ProviderGroup } from './SourceFolding'
 
 export interface DownloadChoice {
@@ -26,7 +26,8 @@ interface DownloadSheetProps {
   captionsAvailable: boolean
   preselected?: Release | null
   onClose: () => void
-  onConfirm: (choice: DownloadChoice) => Promise<void>
+  /** Fired without awaiting: the sheet closes immediately on confirm. */
+  onConfirm: (choice: DownloadChoice) => void
 }
 
 export function DownloadSheet({
@@ -42,7 +43,10 @@ export function DownloadSheet({
   onClose,
   onConfirm,
 }: DownloadSheetProps) {
-  const cleanReleases = useMemo(() => withoutPreviews(releases), [releases])
+  const cleanReleases = useMemo(
+    () => withoutPreviews(releases).filter(isDownloadableRelease),
+    [releases],
+  )
   const ranked = useMemo(
     () => rankReleases(cleanReleases, { forDownload: true, hasCaptions: captionsAvailable }),
     [cleanReleases, captionsAvailable],
@@ -59,14 +63,24 @@ export function DownloadSheet({
       } as ProviderGroup
     })
   }, [cleanReleases, releasesLoading])
-  const [picked, setPicked] = useState<Release | null>(preselected ?? null)
-  const chosen = picked ?? ranked[0]?.release ?? null
-
-  const [sheetSeason, setSheetSeason] = useState(initialSeason || seasons[0]?.number || 1)
-  const [ticked, setTicked] = useState<Set<string>>(
-    () => new Set(isSeries ? [`${initialSeason}:${initialEpisode}`] : []),
+  const [picked, setPicked] = useState<Release | null>(
+    preselected && isDownloadableRelease(preselected) ? preselected : null,
   )
-  const [busy, setBusy] = useState(false)
+  const chosen =
+    picked && isDownloadableRelease(picked) ? picked : (ranked[0]?.release ?? null)
+
+  const [sheetSeason, setSheetSeason] = useState(
+    Math.max(1, initialSeason || seasons[0]?.number || 1),
+  )
+  // Series always ticks a real episode — S1E1 when seasons have not
+  // loaded yet, never season/episode 0.
+  const [ticked, setTicked] = useState<Set<string>>(
+    () =>
+      new Set(
+        isSeries ? [`${Math.max(1, initialSeason)}:${Math.max(1, initialEpisode)}`] : [],
+      ),
+  )
+  const confirmedRef = useRef(false)
   const [slide, setSlide] = useState(0) // 0..1
   const trackRef = useRef<HTMLDivElement | null>(null)
   const draggingRef = useRef(false)
@@ -99,37 +113,35 @@ export function DownloadSheet({
     })
   }
 
-  const confirm = async () => {
-    if (!chosen || busy) return
+  const confirm = () => {
+    if (!chosen || confirmedRef.current) return
     if (isSeries && tickedCount === 0) return
-    setBusy(true)
-    try {
-      const eps = isSeries
-        ? [...ticked]
-            .map((k) => {
-              const [season, number] = k.split(':').map(Number)
-              return { season, number }
-            })
-            .sort((a, b) => a.season - b.season || a.number - b.number)
-        : [{ season: 0, number: 0 }]
-      await onConfirm({ release: chosen, episodes: eps })
-      onClose()
-    } finally {
-      setBusy(false)
-      setSlide(0)
-    }
+    confirmedRef.current = true
+    const eps = isSeries
+      ? [...ticked]
+          .map((k) => {
+            const [season, number] = k.split(':').map(Number)
+            return { season: Math.max(1, season), number: Math.max(1, number) }
+          })
+          .sort((a, b) => a.season - b.season || a.number - b.number)
+      : [{ season: 0, number: 0 }]
+    // Instant add: fire and close now. Entry creation / batch episode
+    // fetches happen in the background — the sheet never hangs on
+    // "Adding to Downloads…" while a provider resolves.
+    onConfirm({ release: chosen, episodes: eps })
+    onClose()
   }
 
   const slideMove = (clientX: number) => {
     const track = trackRef.current
-    if (!track || busy) return
+    if (!track) return
     const rect = track.getBoundingClientRect()
     const usable = rect.width - 52
     const next = Math.min(1, Math.max(0, (clientX - rect.left - 26) / usable))
     setSlide(next)
     if (next >= 0.92 && draggingRef.current) {
       draggingRef.current = false
-      void confirm()
+      confirm()
     }
   }
 
@@ -228,6 +240,41 @@ export function DownloadSheet({
             </section>
           )}
 
+          {isSeries && seasons.length === 0 && (
+            <section className="space-y-2.5">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                Episodes · {tickedCount} selected
+              </h3>
+              <div className="flex flex-wrap gap-1.5">
+                {[...ticked].map((k) => {
+                  const [se, ep] = k.split(':').map(Number)
+                  return (
+                    <button
+                      key={k}
+                      type="button"
+                      onClick={() => toggleEp(se, ep)}
+                      aria-pressed
+                      className="h-9 min-w-11 px-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1 bg-white text-[#07080b]"
+                    >
+                      <Check className="w-3.5 h-3.5" />S{se}E{ep}
+                    </button>
+                  )
+                })}
+                {tickedCount === 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      toggleEp(Math.max(1, initialSeason), Math.max(1, initialEpisode))
+                    }
+                    className="h-9 min-w-11 px-2 rounded-xl text-xs font-semibold bg-white/[0.07] text-zinc-300 border border-white/[0.08]"
+                  >
+                    S{Math.max(1, initialSeason)}E{Math.max(1, initialEpisode)}
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
+
           {/* Source options, smart-ranked, Best marked */}
           <section className="space-y-2">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
@@ -261,7 +308,7 @@ export function DownloadSheet({
               chosen && (!isSeries || tickedCount > 0) ? 'bg-white/[0.10]' : 'bg-white/[0.05] opacity-50'
             }`}
             onPointerDown={(e) => {
-              if (!chosen || busy) return
+              if (!chosen) return
               draggingRef.current = true
               ;(e.target as HTMLElement).setPointerCapture?.(e.pointerId)
               slideMove(e.clientX)
@@ -271,11 +318,11 @@ export function DownloadSheet({
             }}
             onPointerUp={() => {
               draggingRef.current = false
-              if (!busy) setSlide(0)
+              setSlide(0)
             }}
             onPointerCancel={() => {
               draggingRef.current = false
-              if (!busy) setSlide(0)
+              setSlide(0)
             }}
           >
             <div
@@ -283,24 +330,18 @@ export function DownloadSheet({
               style={{ width: `${slide * 100}%` }}
             />
             <p className="absolute inset-0 flex items-center justify-center text-[13px] font-medium text-zinc-200 pointer-events-none">
-              {busy
-                ? 'Adding to Downloads…'
-                : isSeries && tickedCount === 0
-                  ? 'Select at least one episode'
-                  : `Slide to download${isSeries && countLabel > 1 ? ` ${countLabel} episodes` : ''}`}
+              {isSeries && tickedCount === 0
+                ? 'Select at least one episode'
+                : `Slide to download${isSeries && countLabel > 1 ? ` ${countLabel} episodes` : ''}`}
             </p>
             <div
               className="absolute top-1 w-11 h-11 rounded-full bg-white text-[#07080b] flex items-center justify-center shadow-lg pointer-events-none"
               style={{ left: `calc(4px + ${slide} * (100% - 52px))` }}
             >
-              {busy ? (
-                <span className="w-4 h-4 rounded-full border-2 border-[#07080b]/25 border-t-[#07080b] animate-spin" />
-              ) : (
-                <span className="flex items-center">
-                  <Download className="w-4 h-4" />
-                  <ChevronRight className="w-3.5 h-3.5 -ml-1.5" />
-                </span>
-              )}
+              <span className="flex items-center">
+                <Download className="w-4 h-4" />
+                <ChevronRight className="w-3.5 h-3.5 -ml-1.5" />
+              </span>
             </div>
           </div>
         </div>

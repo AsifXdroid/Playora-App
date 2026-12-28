@@ -4,8 +4,14 @@
 // top 6 ranked + "Show all N", huge files behind "Show larger files".
 // Cross-provider Best pinned at the top. Every provider is accounted
 // for: checking / found / none — never silently missing.
+//
+// Row design (user, 2026-12-28): every source must read at one glance
+// — quality badge large on the left, language chip prominent (Hindi
+// white, first), size large right-aligned, provider + Torrent/Direct
+// + seeders + captions on the meta line, BEST/selected unmistakable.
+// No filename/movie name in rows at all. No green; white wins.
 
-import { Check, ChevronDown, Download } from 'lucide-react'
+import { Captions, Check, ChevronDown, Download, Star, Users } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { formatBytes, type ProviderKind, type Release } from '../../api/moviebox'
 import { isHindi, rankReleases, type RankedRelease } from '../smartPick'
@@ -20,29 +26,108 @@ export interface ProviderGroup {
 const FOLD_AT = 6
 const HUGE_BYTES = 8 * 1024 * 1024 * 1024
 
-function releaseLine(rel: Release): string {
-  return [
-    isHindi(rel) ? 'Hindi' : rel.language,
-    rel.size_bytes ? formatBytes(rel.size_bytes) : null,
-    typeof rel.seeders === 'number' ? `${rel.seeders} seeders` : null,
-  ]
-    .filter(Boolean)
-    .join(' · ')
+/** "2160p" / "1080p" / … — one clear label whatever the provider sent. */
+function qualityLabel(rel: Release): string {
+  const q = (rel.quality ?? '').toLowerCase()
+  if (q.includes('2160') || q.includes('4k')) return '2160p'
+  if (q.includes('1440')) return '1440p'
+  if (q.includes('1080')) return '1080p'
+  if (q.includes('720')) return '720p'
+  if (q.includes('480')) return '480p'
+  if (q.includes('360')) return '360p'
+  return rel.quality?.trim() || 'Auto'
 }
 
-function groupSummary(ranked: RankedRelease[]): string {
-  if (ranked.length === 0) return ''
-  const best = ranked[0].release
-  const audios = new Set(
-    ranked.map((r) => (isHindi(r.release) ? 'Hindi' : r.release.language)).filter(Boolean),
-  )
-  return [
-    best.quality ? `Best ${best.quality}` : null,
-    [...audios].slice(0, 2).join(', ') || null,
-    `${ranked.length} option${ranked.length === 1 ? '' : 's'}`,
-  ]
+const LANGUAGE_NAMES: Record<string, string> = {
+  hin: 'Hindi',
+  eng: 'English',
+  tam: 'Tamil',
+  tel: 'Telugu',
+  mal: 'Malayalam',
+  kan: 'Kannada',
+  ben: 'Bengali',
+  mar: 'Marathi',
+  pan: 'Punjabi',
+  urd: 'Urdu',
+  spa: 'Spanish',
+  fra: 'French',
+  deu: 'German',
+  jpn: 'Japanese',
+  kor: 'Korean',
+  chi: 'Chinese',
+  zho: 'Chinese',
+  rus: 'Russian',
+  ara: 'Arabic',
+}
+
+function languageName(raw: string): string {
+  const key = raw.trim().toLowerCase()
+  return LANGUAGE_NAMES[key] ?? raw.trim().replace(/\b\w/g, (c) => c.toUpperCase())
+}
+
+/** Languages on this release, Hindi always first. */
+function languagesOf(rel: Release): string[] {
+  const parts = (rel.language ?? '')
+    .split(/[,+/|]/)
+    .map((s) => s.trim())
     .filter(Boolean)
-    .join(' · ')
+    .map(languageName)
+  if (isHindi(rel) && !parts.some((p) => p.toLowerCase() === 'hindi')) {
+    parts.unshift('Hindi')
+  }
+  const seen = new Set<string>()
+  const unique = parts.filter((p) => {
+    const k = p.toLowerCase()
+    if (seen.has(k)) return false
+    seen.add(k)
+    return true
+  })
+  return unique.sort(
+    (a, b) =>
+      (b.toLowerCase() === 'hindi' ? 1 : 0) - (a.toLowerCase() === 'hindi' ? 1 : 0),
+  )
+}
+
+/** Every language in the group, Hindi first. */
+function groupLanguages(ranked: RankedRelease[]): string[] {
+  const seen = new Map<string, string>()
+  for (const r of ranked) {
+    for (const lang of languagesOf(r.release)) seen.set(lang.toLowerCase(), lang)
+  }
+  return [...seen.values()].sort(
+    (a, b) =>
+      (b.toLowerCase() === 'hindi' ? 1 : 0) - (a.toLowerCase() === 'hindi' ? 1 : 0),
+  )
+}
+
+function sizeRange(ranked: RankedRelease[]): string | null {
+  const sizes = ranked
+    .map((r) => r.release.size_bytes ?? 0)
+    .filter((n) => n > 0)
+  if (sizes.length === 0) return null
+  const min = Math.min(...sizes)
+  const max = Math.max(...sizes)
+  return min === max ? formatBytes(min) : `${formatBytes(min)} – ${formatBytes(max)}`
+}
+
+function seedersLabel(seeders: number): string {
+  const n = seeders >= 1000 ? `${(seeders / 1000).toFixed(1)}k` : `${seeders}`
+  return `${n} seeders`
+}
+
+function LanguageChip({ lang }: { lang: string }) {
+  const hindi = lang.toLowerCase() === 'hindi'
+  return (
+    <span
+      className={`h-6 px-2.5 rounded-full text-[11px] flex items-center shrink-0 ${
+        hindi
+          ? 'bg-white text-[#07080b] font-bold'
+          : 'bg-white/[0.12] text-zinc-100 font-semibold'
+      }`}
+    >
+      {lang}
+    </span>
+  )
 }
 
 export function SourceFolding({
@@ -90,35 +175,141 @@ export function SourceFolding({
   const row = (r: RankedRelease, pinned = false) => {
     const rel = r.release
     const isSel = selected === rel || (!selected && best === rel)
+    const isBestRow = pinned || (best !== null && rel === best)
+    const quality = qualityLabel(rel)
+    const languages = languagesOf(rel)
+    const size = rel.size_bytes ? formatBytes(rel.size_bytes) : null
+    // Inside an unfolded group the header already names the provider
+    // (and Torrentio = torrent), so rows don't repeat it — the space
+    // goes to quality/language/size/seeders/captions. Only the pinned
+    // Best row outside any group keeps provider + Torrent/Direct.
+    const meta = pinned
+      ? [
+          providerLabel(rel.provider),
+          r.torrent ? 'Torrent' : 'Direct',
+          rel.codec ? rel.codec.toUpperCase() : null,
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : (rel.codec?.toUpperCase() ?? '')
     return (
       <div
         key={`${rel.provider}-${rel.filename}-${rel.size_bytes ?? 0}-${pinned ? 'pin' : 'row'}`}
-        className={`rounded-2xl border p-3 flex items-center gap-3 ${
-          pinned
-            ? 'border-white/50 bg-white/[0.10]'
-            : isSel
-              ? 'border-white bg-white/[0.08]'
-              : 'border-white/[0.08] bg-[#141720]'
+        className={`rounded-2xl flex items-stretch gap-2 p-2.5 ${
+          isSel
+            ? 'border-2 border-white bg-white/[0.12]'
+            : isBestRow
+              ? 'border border-white/60 bg-white/[0.08]'
+              : 'border border-white/[0.08] bg-[#141720]'
         }`}
       >
-        <button type="button" onClick={() => onPick(rel)} className="min-w-0 flex-1 text-left">
-          <p className="text-xs font-semibold text-white truncate">
-            {pinned ? '★ Best · ' : ''}
-            {rel.quality || 'Auto'} · {providerLabel(rel.provider)}
-            {r.torrent ? ' · Torrent' : ''}
-          </p>
-          <p className="text-[11px] text-zinc-400 truncate mt-0.5">{rel.filename}</p>
-          {releaseLine(rel) && (
-            <p className="text-[11px] text-zinc-500 mt-0.5">{releaseLine(rel)}</p>
-          )}
+        <button
+          type="button"
+          onClick={() => onPick(rel)}
+          aria-pressed={isSel}
+          aria-label={[
+            quality,
+            languages.join(', ') || null,
+            size,
+            providerLabel(rel.provider),
+            r.torrent ? 'Torrent' : 'Direct',
+            isBestRow ? 'Best' : null,
+            isSel ? 'Selected' : null,
+          ]
+            .filter(Boolean)
+            .join(', ')}
+          className="min-w-0 flex-1 flex items-stretch gap-3 text-left"
+        >
+          {/* Quality — large badge, first thing the eye lands on */}
+          <span
+            className={`w-[68px] shrink-0 rounded-xl flex flex-col items-center justify-center gap-0.5 px-1 py-2 ${
+              isSel || isBestRow
+                ? 'bg-white text-[#07080b]'
+                : 'bg-white/[0.10] text-white border border-white/[0.12]'
+            }`}
+          >
+            <span className="text-[16px] font-extrabold leading-none tracking-tight">
+              {quality}
+            </span>
+            {quality === '2160p' && (
+              <span className="text-[9px] font-bold uppercase tracking-widest opacity-70">
+                4K
+              </span>
+            )}
+          </span>
+
+          <span className="min-w-0 flex-1 flex flex-col justify-center gap-1.5 py-0.5">
+            {/* BEST / language / captions — prominent chips */}
+            <span className="flex items-center gap-1.5 flex-wrap">
+              {isBestRow && (
+                <span className="h-6 px-2.5 rounded-full bg-white text-[#07080b] text-[11px] font-extrabold uppercase tracking-wide flex items-center gap-1 shrink-0">
+                  <Star className="w-3 h-3 fill-current" />
+                  Best
+                </span>
+              )}
+              {languages.slice(0, 2).map((lang) => (
+                <LanguageChip key={lang} lang={lang} />
+              ))}
+              {languages.length > 2 && (
+                <span className="text-[11px] font-semibold text-zinc-300">
+                  +{languages.length - 2}
+                </span>
+              )}
+              {captionsAvailable && (
+                <span className="h-6 px-2 rounded-full border border-white/25 text-zinc-100 text-[11px] font-semibold flex items-center gap-1 shrink-0">
+                  <Captions className="w-3.5 h-3.5" />
+                  CC
+                </span>
+              )}
+              {isSel && !isBestRow && (
+                <span className="h-6 px-2.5 rounded-full border border-white text-white text-[11px] font-bold flex items-center shrink-0">
+                  Selected
+                </span>
+              )}
+            </span>
+            {/* Pinned: provider · Torrent/Direct · codec. In-group:
+                seeders/codec only — header already says the rest. */}
+            {(meta || (r.torrent && typeof rel.seeders === 'number')) && (
+            <span className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-300 truncate">
+              {meta && <span className="truncate">{meta}</span>}
+              {r.torrent && typeof rel.seeders === 'number' && (
+                <span
+                  className={`flex items-center gap-1 shrink-0 font-semibold ${
+                    rel.seeders > 0 ? 'text-zinc-100' : 'text-rose-300'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  {seedersLabel(rel.seeders)}
+                </span>
+              )}
+            </span>
+            )}
+            {/* No movie name/filename in source rows at all (user
+                2026-12-28): only what differs between sources. */}
+          </span>
+
+          {/* Size — large, right-aligned; check under it when selected */}
+          <span className="shrink-0 flex flex-col items-end justify-center gap-1.5 pl-1">
+            <span
+              className={`text-[15px] font-bold whitespace-nowrap ${
+                size ? 'text-white' : 'text-zinc-600'
+              }`}
+            >
+              {size ?? '—'}
+            </span>
+            {isSel && (
+              <span className="w-6 h-6 rounded-full bg-white text-[#07080b] flex items-center justify-center">
+                <Check className="w-4 h-4" strokeWidth={3} />
+              </span>
+            )}
+          </span>
         </button>
-        {isSel && <Check className="w-4 h-4 text-white shrink-0" />}
         {onDownloadRelease && (
           <button
             type="button"
             onClick={() => onDownloadRelease(rel)}
             aria-label="Download this source"
-            className="w-9 h-9 rounded-full bg-white/[0.08] flex items-center justify-center text-zinc-200 shrink-0"
+            className="w-9 h-9 rounded-full bg-white/[0.08] flex items-center justify-center text-zinc-200 shrink-0 self-center"
           >
             <Download className="w-4 h-4" />
           </button>
@@ -140,26 +331,53 @@ export function SourceFolding({
         const normal = g.ranked.filter((r) => (r.release.size_bytes ?? 0) <= HUGE_BYTES)
         const pool = showHuge.has(g.provider) ? [...normal, ...huge] : normal
         const visible = showAll.has(g.provider) ? pool : pool.slice(0, FOLD_AT)
+        const languages = groupLanguages(g.ranked)
+        const range = sizeRange(g.ranked)
+        const bestQuality = g.ranked[0] ? qualityLabel(g.ranked[0].release) : null
         return (
           <div key={g.provider} className="rounded-2xl border border-white/[0.08] overflow-hidden">
             <button
               type="button"
               onClick={() => setOpenProvider(open ? null : g.provider)}
               aria-expanded={open}
-              className="w-full px-3.5 py-3 flex items-center justify-between gap-2 bg-white/[0.04] text-left"
+              className="w-full px-3.5 py-3 flex items-center gap-2.5 bg-white/[0.04] text-left"
             >
-              <span className="min-w-0">
+              <span className="min-w-0 flex-1">
                 <span className="block text-[13px] font-semibold text-white">
                   {providerLabel(g.provider)}
                 </span>
-                <span className="block text-[11px] text-zinc-400 truncate mt-0.5">
-                  {g.state === 'checking'
-                    ? 'Checking…'
-                    : g.ranked.length === 0
-                      ? 'No sources found'
-                      : groupSummary(g.ranked)}
-                </span>
+                {g.state === 'checking' && g.ranked.length === 0 ? (
+                  <span className="block text-[11px] text-zinc-400 mt-1">Checking…</span>
+                ) : g.ranked.length === 0 ? (
+                  <span className="block text-[11px] text-zinc-400 mt-1">
+                    No sources found
+                  </span>
+                ) : (
+                  <span className="flex items-center gap-1.5 flex-wrap mt-1.5">
+                    {languages.slice(0, 3).map((lang) => (
+                      <LanguageChip key={lang} lang={lang} />
+                    ))}
+                    {languages.length > 3 && (
+                      <span className="text-[11px] font-semibold text-zinc-300">
+                        +{languages.length - 3}
+                      </span>
+                    )}
+                    <span className="text-[11px] font-medium text-zinc-300">
+                      {[
+                        bestQuality ? `Best ${bestQuality}` : null,
+                        range,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  </span>
+                )}
               </span>
+              {g.ranked.length > 0 && (
+                <span className="h-6 min-w-6 px-2 rounded-full bg-white/[0.10] text-white text-[11px] font-bold flex items-center justify-center shrink-0">
+                  {g.ranked.length}
+                </span>
+              )}
               <ChevronDown
                 className={`w-4 h-4 text-zinc-400 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`}
               />
