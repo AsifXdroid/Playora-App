@@ -11,8 +11,8 @@
 // + seeders + captions on the meta line, BEST/selected unmistakable.
 // No filename/movie name in rows at all. No green; white wins.
 
-import { Captions, Check, ChevronDown, Download, Star, Users } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { Captions, Check, ChevronDown, Download, Loader2, Star, Users } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { formatBytes, type ProviderKind, type Release } from '../../api/moviebox'
 import { isHindi, rankReleases, type RankedRelease } from '../smartPick'
 import { providerLabel } from '../types'
@@ -136,6 +136,7 @@ export function SourceFolding({
   selected,
   forDownload = false,
   captionsAvailable = false,
+  preparingKey = null,
   onPick,
   onDownloadRelease,
 }: {
@@ -145,6 +146,9 @@ export function SourceFolding({
   selected?: Release | null
   forDownload?: boolean
   captionsAvailable?: boolean
+  /** Row key (`provider:filename:size`) currently preparing to play:
+   *  that row spins and duplicate picks are ignored. */
+  preparingKey?: string | null
   onPick: (release: Release) => void
   onDownloadRelease?: (release: Release) => void
 }) {
@@ -161,6 +165,55 @@ export function SourceFolding({
       })),
     [groups, forDownload, captionsAvailable],
   )
+  // Provider ranking (user, 2026-12-28): the selected/Best provider's
+  // group first; other groups WITH sources ranked by their best
+  // option's smart score; checking groups next; no-source groups at
+  // the bottom, still shown. While any group is still checking the
+  // relative order is frozen (last settled order, else the original
+  // order) so groups never jump around as results trickle in — only
+  // the pinned selected/Best group may move to the top. One full
+  // re-sort happens once every group has settled.
+  const settledOrderRef = useRef<ProviderKind[] | null>(null)
+  const pinnedProvider = (selected ?? best)?.provider ?? null
+  const anyChecking = rankedGroups.some((g) => g.state === 'checking')
+  const orderedGroups = useMemo(() => {
+    let ordered: typeof rankedGroups
+    if (anyChecking) {
+      const frozen = settledOrderRef.current
+      ordered = frozen
+        ? [...rankedGroups].sort((a, b) => {
+            const ia = frozen.indexOf(a.provider)
+            const ib = frozen.indexOf(b.provider)
+            return (ia < 0 ? frozen.length : ia) - (ib < 0 ? frozen.length : ib)
+          })
+        : [...rankedGroups]
+    } else {
+      const tier = (g: (typeof rankedGroups)[number]) =>
+        g.ranked.length > 0 ? 0 : g.state === 'checking' ? 1 : 2
+      ordered = rankedGroups
+        .map((g, i) => ({ g, i }))
+        .sort((a, b) => {
+          const t = tier(a.g) - tier(b.g)
+          if (t !== 0) return t
+          const score = (b.g.ranked[0]?.score ?? 0) - (a.g.ranked[0]?.score ?? 0)
+          return score !== 0 ? score : a.i - b.i
+        })
+        .map((x) => x.g)
+    }
+    if (pinnedProvider) {
+      const i = ordered.findIndex((g) => g.provider === pinnedProvider)
+      if (i > 0) {
+        const [pinned] = ordered.splice(i, 1)
+        ordered.unshift(pinned)
+      }
+    }
+    return ordered
+  }, [rankedGroups, anyChecking, pinnedProvider])
+  useEffect(() => {
+    if (!anyChecking) {
+      settledOrderRef.current = orderedGroups.map((g) => g.provider)
+    }
+  }, [anyChecking, orderedGroups])
   const [openProvider, setOpenProvider] = useState<ProviderKind | null>(null)
   const [showAll, setShowAll] = useState<Set<string>>(new Set())
   const [showHuge, setShowHuge] = useState<Set<string>>(new Set())
@@ -174,6 +227,9 @@ export function SourceFolding({
 
   const row = (r: RankedRelease, pinned = false) => {
     const rel = r.release
+    const isPreparing =
+      preparingKey !== null &&
+      preparingKey === `${rel.provider}:${rel.filename}:${rel.size_bytes ?? 0}`
     const isSel = selected === rel || (!selected && best === rel)
     const isBestRow = pinned || (best !== null && rel === best)
     const quality = qualityLabel(rel)
@@ -206,6 +262,8 @@ export function SourceFolding({
         <button
           type="button"
           onClick={() => onPick(rel)}
+          disabled={preparingKey !== null}
+          aria-busy={isPreparing}
           aria-pressed={isSel}
           aria-label={[
             quality,
@@ -297,10 +355,16 @@ export function SourceFolding({
             >
               {size ?? '—'}
             </span>
-            {isSel && (
+            {isPreparing ? (
               <span className="w-6 h-6 rounded-full bg-white text-[#07080b] flex items-center justify-center">
-                <Check className="w-4 h-4" strokeWidth={3} />
+                <Loader2 className="w-4 h-4 animate-spin" />
               </span>
+            ) : (
+              isSel && (
+                <span className="w-6 h-6 rounded-full bg-white text-[#07080b] flex items-center justify-center">
+                  <Check className="w-4 h-4" strokeWidth={3} />
+                </span>
+              )
             )}
           </span>
         </button>
@@ -325,7 +389,7 @@ export function SourceFolding({
   return (
     <div className="space-y-2.5">
       {bestRanked && row(bestRanked, true)}
-      {rankedGroups.map((g) => {
+      {orderedGroups.map((g) => {
         const open = openProvider === g.provider
         const huge = g.ranked.filter((r) => (r.release.size_bytes ?? 0) > HUGE_BYTES)
         const normal = g.ranked.filter((r) => (r.release.size_bytes ?? 0) <= HUGE_BYTES)
