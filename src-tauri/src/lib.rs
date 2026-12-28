@@ -15,7 +15,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
-#[cfg(target_os = "android")]
 use std::sync::OnceLock;
 
 use stream_proxy::{LocalStreamProxy, StreamEntry};
@@ -61,6 +60,12 @@ pub struct UiDownloadItem {
     /// (serde default) — they fall back to the neutral tile.
     #[serde(default)]
     pub cover_url: Option<String>,
+    #[serde(default)]
+    pub season: usize,
+    #[serde(default)]
+    pub episode: usize,
+    #[serde(default)]
+    pub is_series: bool,
 }
 
 #[derive(Clone)]
@@ -110,10 +115,77 @@ fn downloads_persist_path() -> Option<PathBuf> {
     config::data_dir().map(|d| d.join("downloads.json"))
 }
 
+static PERSIST_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+
+
+/// Parse SxxExx from a title/filename (Dexter - S01E01, S1E2, 1x02).
+fn parse_season_episode(text: &str) -> Option<(usize, usize)> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b's' {
+            let rest = &lower[i + 1..];
+            let mut parts = rest.splitn(2, 'e');
+            if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                let season: String = a.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let episode: String = b.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if a.len() == season.len() && !season.is_empty() && !episode.is_empty() {
+                    if let (Ok(se), Ok(ep)) = (season.parse(), episode.parse()) {
+                        if se > 0 && ep > 0 { return Some((se, ep)); }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Canonical series title: strip any " - SxxEyy" suffix, normalise.
+fn canonical_title(title: &str) -> String {
+    let mut t = title.trim().to_string();
+    if let Some((se, ep)) = parse_season_episode(&t) {
+        for pat in [format!(" - S{se:02}E{ep:02}"), format!(" S{se:02}E{ep:02}"),
+                    format!(" - S{se}E{ep}"), format!(" S{se}E{ep}")] {
+            if let Some(idx) = t.to_ascii_lowercase().find(&pat.to_ascii_lowercase()) {
+                t.truncate(idx);
+                break;
+            }
+        }
+    }
+    t.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+fn magnet_infohash(release: &Release) -> Option<String> {
+    release.mirrors.iter().find_map(|m| {
+        let u = m.resolver_url.to_ascii_lowercase();
+        u.split("urn:btih:").nth(1).map(|h| h.chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>())
+            .filter(|h| !h.is_empty())
+    })
+}
+
+/// Download identity: canonical title + season + episode. A generic
+/// series entry (season/episode 0, the old isSeries bug) matches the
+/// S01E01 entry for the same title/magnet so the pair merges to one.
+fn same_download_identity(a_title: &str, a_se: usize, a_ep: usize, a_rel: Option<&Release>,
+                          b_title: &str, b_se: usize, b_ep: usize, b_rel: Option<&Release>) -> bool {
+    if canonical_title(a_title) != canonical_title(b_title) { return false; }
+    if a_se == b_se && a_ep == b_ep { return true; }
+    // One side generic (0/0): same title + (same magnet or other is S01E01-ish series)
+    let generic = (a_se == 0 && a_ep == 0) || (b_se == 0 && b_ep == 0);
+    if !generic { return false; }
+    match (a_rel.and_then(magnet_infohash), b_rel.and_then(magnet_infohash)) {
+        (Some(x), Some(y)) => x == y,
+        _ => true, // same canonical title, one generic: the duplicate pair
+    }
+}
+
 async fn persist_downloads(
     downloads: &Arc<Mutex<Vec<UiDownloadItem>>>,
     controls: &Arc<Mutex<HashMap<String, DownloadControl>>>,
 ) {
+    // Serialize persists + atomic tmp/rename: a poll racing a delete
+    // must never resurrect a deleted entry after restart.
+    let _guard = PERSIST_LOCK.get_or_init(|| Mutex::new(())).lock().await;
     let Some(path) = downloads_persist_path() else {
         return;
     };
@@ -134,7 +206,10 @@ async fn persist_downloads(
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string(&persisted) {
-        let _ = std::fs::write(&path, json);
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }
 
@@ -200,9 +275,30 @@ async fn restore_downloads(state: &AppState) {
     // each class wins.) get_downloads persists the cleaned list.
     let mut by_dest: Vec<(String, PersistedDownload)> = Vec::new();
     for mut p in persisted {
-        if p.item.status == "Downloading" {
+        if matches!(p.item.status.as_str(), "Downloading" | "Preparing" | "Waiting") {
             p.item.status = "Paused".to_string();
             p.item.bytes_per_second = 0.0;
+        }
+        // Fill series identity from the request / title (old entries
+        // predate the fields; generic Dexter pair merges below).
+        if p.item.season == 0 && p.req.season > 0 { p.item.season = p.req.season; }
+        if p.item.episode == 0 && p.req.episode > 0 { p.item.episode = p.req.episode; }
+        if p.item.season == 0 {
+            if let Some((se, ep)) = parse_season_episode(&p.item.title) {
+                p.item.season = se; p.item.episode = ep;
+            }
+        }
+        p.item.is_series = p.item.is_series || p.req.is_series || p.item.season > 0;
+        // Completed entry whose file is gone (deleted outside the app /
+        // publish failed): drop it instead of a forever-finished ghost.
+        if p.item.status == "Completed"
+            && !std::path::Path::new(&p.item.path).exists()
+            && !std::path::Path::new(&p.dest).exists()
+        {
+            continue;
+        }
+        if p.item.status == "Completed" && !std::path::Path::new(&p.item.path).exists() {
+            p.item.path = p.dest.clone();
         }
         // Old builds stored raw OS errors as the status — normalise to
         // plain words at restore. Only the displayed text changes; id
@@ -229,9 +325,26 @@ async fn restore_downloads(state: &AppState) {
                 1
             }
         };
-        match by_dest.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, kept)) if rank(&kept.item.status) >= rank(&p.item.status) => {}
-            Some((_, kept)) => *kept = p,
+        // Merge by dest OR canonical identity (generic + S01E01 pair).
+        // Prefer Completed, then the entry WITH season/episode, then rank.
+        let score = |x: &PersistedDownload| -> (u8, u8) {
+            (rank(&x.item.status), u8::from(x.item.season > 0))
+        };
+        match by_dest.iter_mut().find(|(k, kept)| {
+            *k == key || same_download_identity(
+                &kept.item.title, kept.item.season, kept.item.episode, Some(&kept.req.release),
+                &p.item.title, p.item.season, p.item.episode, Some(&p.req.release))
+        }) {
+            Some((_, kept)) if score(kept) >= score(&p) => {
+                // Keep healthier entry but adopt SxxEyy identity/title.
+                if kept.item.season == 0 && p.item.season > 0 {
+                    kept.item.season = p.item.season;
+                    kept.item.episode = p.item.episode;
+                    kept.item.is_series = true;
+                    kept.item.title = p.item.title.clone();
+                }
+            }
+            Some((k, kept)) => { *k = key; *kept = p; }
             None => by_dest.push((key, p)),
         }
     }
@@ -432,6 +545,18 @@ pub struct DownloadRequest {
     /// details cover). Old saved requests have none (serde default).
     #[serde(default)]
     pub cover_url: Option<String>,
+    /// Provider subject id + context so retry can re-fetch FRESH
+    /// stream URLs instead of reusing a stale signed link.
+    #[serde(default)]
+    pub subject_id: Option<String>,
+    #[serde(default)]
+    pub year: Option<String>,
+    #[serde(default)]
+    pub media_type: Option<String>,
+    /// Next-best releases (smart-ranked by frontend) for source
+    /// fallback when the chosen source/mirrors fail.
+    #[serde(default)]
+    pub fallbacks: Vec<Release>,
 }
 
 fn parse_provider(p: Option<&str>) -> ProviderKind {
@@ -1971,7 +2096,7 @@ async fn refresh_download_service(
                 )
             })
         };
-        pick(&|d: &UiDownloadItem| d.status == "Downloading")
+        pick(&|d: &UiDownloadItem| matches!(d.status.as_str(), "Downloading" | "Preparing" | "Waiting"))
             .map(|(id, title, percent)| ("downloading", id, title, percent))
             .or_else(|| {
                 pick(&|d: &UiDownloadItem| d.status == "Paused")
@@ -2075,349 +2200,265 @@ fn migrate_public_download_folder() {
     let _ = std::fs::remove_dir(&old_dir);
 }
 
-async fn spawn_download_worker(
-    app: tauri::AppHandle,
-    service: Arc<PlayoraService>,
-    downloads_ref: Arc<Mutex<Vec<UiDownloadItem>>>,
-    // Underscore-prefixed: on Android their only uses (the ffmpeg /
-    // proxy DASH-download path) are cfg'd out, so without the prefix
-    // the Android build warns about unused parameters.
-    _proxy_mutex: Arc<Mutex<Option<LocalStreamProxy>>>,
-    dl_id: String,
-    dest: PathBuf,
-    req: DownloadRequest,
-    cancel: Arc<AtomicBool>,
-    _pid_slot: Arc<Mutex<Option<u32>>>,
-    exited: Arc<AtomicBool>,
-    done: Arc<tokio::sync::Notify>,
-    torrent_stream_ref: Arc<Mutex<Option<torrent_stream::TorrentStreamSession>>>,
-) -> Result<(), String> {
-    exited.store(false, Ordering::SeqCst);
-    let signal_exit: Arc<dyn Fn() + Send + Sync> = {
-        let exited = Arc::clone(&exited);
-        let done = Arc::clone(&done);
-        Arc::new(move || {
-            exited.store(true, Ordering::SeqCst);
-            done.notify_waiters();
-        })
-    };
-    let mirror = match req.release.mirrors.first() {
-        Some(m) => m,
-        None => {
-            signal_exit();
-            return Err("No download mirror available".to_string());
+/// Max simultaneous downloads. Batch episodes queue as "Waiting"
+/// instead of hammering the host with parallel workers + segments
+/// (429/403 blocks). Segment count is also capped in download.rs.
+fn download_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(2))
+}
+
+async fn set_download_status(
+    downloads_ref: &Arc<Mutex<Vec<UiDownloadItem>>>,
+    dl_id: &str,
+    status: &str,
+) {
+    let mut list = downloads_ref.lock().await;
+    if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
+        entry.status = status.to_string();
+        if status != "Downloading" {
+            entry.bytes_per_second = 0.0;
         }
-    };
-    // Torrent source: download it with the same engine that streams
-    // it. (This used to refuse outright — the user's "torrent video
-    // cannot be downloaded".) Progress, pause/retry, background
-    // service and public-folder publish all match direct downloads.
-    if mirror
-        .resolver_url
-        .trim_start()
-        .to_ascii_lowercase()
-        .starts_with("magnet:")
-    {
-        let magnet = mirror.resolver_url.trim().to_string();
-        let signal_exit = Arc::clone(&signal_exit);
-        tokio::spawn(async move {
-            let dl_id_cb = dl_id.clone();
-            let downloads_cb = Arc::clone(&downloads_ref);
+    }
+}
+
+/// Fresh stream URLs for retry/start: re-fetch the provider's releases
+/// so an expired signed link is replaced, never reused. Returns the
+/// matching fresh release (same filename, else same quality/language,
+/// else first direct), or None to fall back to the captured release.
+async fn fresh_release(
+    service: &Arc<PlayoraService>,
+    req: &DownloadRequest,
+    release: &Release,
+) -> Option<Release> {
+    if release.provider == ProviderKind::FourKHdHub || release.is_torrent() {
+        return None; // 4K re-resolves mirrors; magnets don't expire
+    }
+    let subject = req.subject_id.as_deref().filter(|s| !s.is_empty())?;
+    let fetched = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        service.episode_streams_typed(release.provider, subject, req.season, req.episode),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let clean: Vec<Release> = fetched
+        .into_iter()
+        .filter(|r| !r.is_preview() && !r.mirrors.is_empty())
+        .collect();
+    clean
+        .iter()
+        .find(|r| r.filename == release.filename)
+        .or_else(|| {
+            clean.iter().find(|r| {
+                r.quality == release.quality && r.language == release.language && !r.is_torrent()
+            })
+        })
+        .or_else(|| clean.iter().find(|r| !r.is_torrent()))
+        .cloned()
+}
+
+enum AttemptOutcome {
+    Completed(PathBuf),
+    Paused,
+    Failed(String),
+}
+
+/// One candidate release attempt: every mirror, fresh URL, timeouts.
+/// Never first-mirror-only.
+#[allow(clippy::too_many_arguments)]
+async fn attempt_download_candidate(
+    app: &tauri::AppHandle,
+    service: &Arc<PlayoraService>,
+    downloads_ref: &Arc<Mutex<Vec<UiDownloadItem>>>,
+    _proxy_mutex: &Arc<Mutex<Option<LocalStreamProxy>>>,
+    dl_id: &str,
+    dest: &PathBuf,
+    req: &DownloadRequest,
+    release_in: &Release,
+    cancel: &Arc<AtomicBool>,
+    _pid_slot: &Arc<Mutex<Option<u32>>>,
+    torrent_stream_ref: &Arc<Mutex<Option<torrent_stream::TorrentStreamSession>>>,
+) -> AttemptOutcome {
+    let release = fresh_release(service, req, release_in)
+        .await
+        .unwrap_or_else(|| release_in.clone());
+    if cancel.load(Ordering::SeqCst) {
+        return AttemptOutcome::Paused;
+    }
+    // Torrent candidate.
+    if release.is_torrent() {
+        let Some(magnet) = release
+            .mirrors
+            .iter()
+            .map(|m| m.resolver_url.trim().to_string())
+            .find(|u| u.to_ascii_lowercase().starts_with("magnet:"))
+        else {
+            return AttemptOutcome::Failed("No download mirror available".to_string());
+        };
+        set_download_status(downloads_ref, dl_id, "Downloading").await;
+        let cached = {
+            let guard = torrent_stream_ref.lock().await;
+            guard
+                .as_ref()
+                .and_then(|sess| sess.cached_file_if_complete(&magnet))
+        };
+        let res = if let Some(cached_path) = cached {
+            let ext = cached_path
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "mp4".to_string());
+            let final_dest = dest.with_extension(ext);
+            match tokio::fs::copy(&cached_path, &final_dest).await {
+                Ok(_) => Ok(final_dest),
+                Err(e) => {
+                    let landed = tokio::fs::metadata(&final_dest)
+                        .await
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    if landed > 0 {
+                        Ok(final_dest)
+                    } else {
+                        Err(torrent_stream::save_failed_message(&e))
+                    }
+                }
+            }
+        } else {
+            let dl_id_cb = dl_id.to_string();
+            let downloads_cb = Arc::clone(downloads_ref);
             let app_cb = app.clone();
             let last_notified = Arc::new(AtomicU64::new(u64::MAX));
-            // Watched-then-download: reuse the stream cache when the
-            // same magnet already downloaded in full; never run two
-            // sessions on one magnet.
-            let cached = {
-                let guard = torrent_stream_ref.lock().await;
-                guard
-                    .as_ref()
-                    .and_then(|sess| sess.cached_file_if_complete(&magnet))
-            };
-            let res = if let Some(cached_path) = cached {
-                let ext = cached_path
-                    .extension()
-                    .map(|e| e.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "mp4".to_string());
-                let final_dest = dest.with_extension(ext);
-                match tokio::fs::copy(&cached_path, &final_dest).await {
-                    Ok(_) => Ok(final_dest),
-                    Err(e) => {
-                        // A finished file already at the destination is
-                        // a success, not a failure — verify instead of
-                        // trusting the copy error.
-                        let landed = tokio::fs::metadata(&final_dest)
-                            .await
-                            .map(|m| m.len())
-                            .unwrap_or(0);
-                        if landed > 0 {
-                            Ok(final_dest)
-                        } else {
-                            Err(torrent_stream::save_failed_message(&e))
-                        }
-                    }
-                }
-            } else {
-                torrent_stream::download_torrent_file(
-                    &magnet,
-                    &dest,
-                    torrent_stream::FileChoice {
-                        file_idx: req.release.file_idx,
-                        season: if req.season > 0 {
-                            Some(req.season)
-                        } else {
-                            None
-                        },
-                        episode: if req.episode > 0 {
-                            Some(req.episode)
-                        } else {
-                            None
-                        },
-                    },
-                    Arc::clone(&cancel),
-                    move |st| {
-                        let downloads_inner = Arc::clone(&downloads_cb);
-                        let id_inner = dl_id_cb.clone();
-                        let app_inner = app_cb.clone();
-                        let last_inner = Arc::clone(&last_notified);
-                        tokio::spawn(async move {
-                            let mut notify: Option<(String, i64)> = None;
-                            {
-                                let mut list = downloads_inner.lock().await;
-                                if let Some(entry) = list.iter_mut().find(|d| d.id == id_inner) {
-                                    if entry.status == "Downloading" {
-                                        entry.downloaded = st.downloaded_bytes;
-                                        if let Some(total) = st.file_size_bytes.filter(|&t| t > 0) {
-                                            entry.total = Some(total);
-                                            entry.percent = ((st.downloaded_bytes as f64
-                                                / total as f64)
-                                                * 100.0)
-                                                .min(100.0);
-                                        }
-                                        entry.bytes_per_second = st.download_speed_bps as f64;
-                                        entry.subtitle = if st.peers_connected == 0
-                                            && st.downloaded_bytes == 0
-                                        {
-                                            "Torrent · No peers yet".to_string()
-                                        } else {
-                                            format!("Torrent · {} peers", st.peers_connected)
-                                        };
-                                        let pct = entry.percent.round() as u64;
-                                        if last_inner.swap(pct, Ordering::Relaxed) != pct {
-                                            notify = Some((entry.title.clone(), pct as i64));
-                                        }
+            torrent_stream::download_torrent_file(
+                &magnet,
+                dest,
+                torrent_stream::FileChoice {
+                    file_idx: release.file_idx,
+                    season: (req.season > 0).then_some(req.season),
+                    episode: (req.episode > 0).then_some(req.episode),
+                },
+                Arc::clone(cancel),
+                move |st| {
+                    let downloads_inner = Arc::clone(&downloads_cb);
+                    let id_inner = dl_id_cb.clone();
+                    let app_inner = app_cb.clone();
+                    let last_inner = Arc::clone(&last_notified);
+                    tokio::spawn(async move {
+                        let mut notify: Option<(String, i64)> = None;
+                        {
+                            let mut list = downloads_inner.lock().await;
+                            if let Some(entry) = list.iter_mut().find(|d| d.id == id_inner) {
+                                if entry.status == "Downloading" {
+                                    entry.downloaded = st.downloaded_bytes;
+                                    if let Some(total) = st.file_size_bytes.filter(|&t| t > 0) {
+                                        entry.total = Some(total);
+                                        entry.percent = ((st.downloaded_bytes as f64
+                                            / total as f64)
+                                            * 100.0)
+                                            .min(100.0);
+                                    }
+                                    entry.bytes_per_second = st.download_speed_bps as f64;
+                                    let pct = entry.percent.round() as u64;
+                                    if last_inner.swap(pct, Ordering::Relaxed) != pct {
+                                        notify = Some((entry.title.clone(), pct as i64));
                                     }
                                 }
                             }
-                            if let Some((title, pct)) = notify {
-                                set_download_service(&app_inner, true, &id_inner, "downloading", &title, pct);
-                            }
-                        });
-                    },
+                        }
+                        if let Some((title, pct)) = notify {
+                            set_download_service(
+                                &app_inner,
+                                true,
+                                &id_inner,
+                                "downloading",
+                                &title,
+                                pct,
+                            );
+                        }
+                    });
+                },
+            )
+            .await
+        };
+        return match res {
+            Ok(final_dest) => AttemptOutcome::Completed(final_dest),
+            Err(e) if e == "Paused" || cancel.load(Ordering::SeqCst) => AttemptOutcome::Paused,
+            Err(e) => AttemptOutcome::Failed(e),
+        };
+    }
+
+    // Direct candidate: resolve every mirror (4KHDHub resolution in
+    // background with timeout; other providers use fresh mirror URLs).
+    let mut urls: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    if release.provider == ProviderKind::FourKHdHub {
+        set_download_status(downloads_ref, dl_id, "Preparing").await;
+        let Some(client) = service.fourk_client.as_ref() else {
+            return AttemptOutcome::Failed("4KHDHub unavailable".to_string());
+        };
+        // resolve_release already probes all mirrors + retry wave;
+        // bound it so Preparing never hangs forever.
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            client.resolve_release(&release, ResolutionIntent::Download),
+        )
+        .await
+        {
+            Ok(Ok(src)) => urls.push((src.url, src.headers)),
+            Ok(Err(e)) => return AttemptOutcome::Failed(e.user_message().to_string()),
+            Err(_) => {
+                return AttemptOutcome::Failed(
+                    "4KHDHub mirror search timed out. Retry to try again.".to_string(),
+                )
+            }
+        }
+    } else {
+        for m in &release.mirrors {
+            let u = m.resolver_url.trim().to_string();
+            if !u.is_empty() && !urls.iter().any(|(x, _)| *x == u) {
+                urls.push((u, m.headers.clone()));
+            }
+        }
+    }
+    if urls.is_empty() {
+        return AttemptOutcome::Failed("No download mirror available".to_string());
+    }
+
+    let mut last_err = String::new();
+    for (download_url, dl_headers) in urls {
+        if cancel.load(Ordering::SeqCst) {
+            return AttemptOutcome::Paused;
+        }
+        let is_dash = player::is_dash_url(&download_url)
+            || download_url.to_ascii_lowercase().contains(".m3u8");
+        if is_dash {
+            #[cfg(target_os = "android")]
+            {
+                last_err =
+                    "This source can't be downloaded on Android — pick a direct MP4/MKV or torrent source"
+                        .to_string();
+                continue;
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                match attempt_dash_desktop(
+                    downloads_ref,
+                    _proxy_mutex,
+                    dl_id,
+                    dest,
+                    &download_url,
+                    dl_headers,
+                    cancel,
+                    _pid_slot,
                 )
                 .await
-            };
-            let public_path = match &res {
-                Ok(final_dest) => publish_download_public(&app, final_dest).await,
-                Err(_) => None,
-            };
-            let mut done_notice: Option<(String, bool)> = None;
-            {
-                let mut list = downloads_ref.lock().await;
-                if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
-                    entry.bytes_per_second = 0.0;
-                    match res {
-                        Ok(final_dest) => {
-                            entry.percent = 100.0;
-                            entry.downloaded = entry.total.unwrap_or(entry.downloaded);
-                            entry.status = "Completed".to_string();
-                            entry.path = public_path
-                                .as_ref()
-                                .unwrap_or(&final_dest)
-                                .to_string_lossy()
-                                .into_owned();
-                            if public_path.is_some() {
-                                entry.subtitle = format!("{} · Download/Playora", entry.subtitle);
-                            }
-                            done_notice = Some((entry.title.clone(), true));
-                        }
-                        Err(e) if e == "Paused" => {
-                            entry.status = "Paused".to_string();
-                        }
-                        Err(e) => {
-                            entry.status = format!("Failed: {e}");
-                            done_notice = Some((entry.title.clone(), false));
-                        }
-                    }
+                {
+                    AttemptOutcome::Completed(p) => return AttemptOutcome::Completed(p),
+                    AttemptOutcome::Paused => return AttemptOutcome::Paused,
+                    AttemptOutcome::Failed(e) => last_err = e,
                 }
+                continue;
             }
-            refresh_download_service(&app, &downloads_ref).await;
-            if let Some((title, success)) = done_notice {
-                notify_download_done(&app, &title, success);
-            }
-            signal_exit();
-        });
-        return Ok(());
-    }
-    let download_url = if req.release.provider == ProviderKind::FourKHdHub {
-        let client = service
-            .fourk_client
-            .as_ref()
-            .ok_or_else(|| "4KHDHub unavailable".to_string())?;
-        client
-            .resolve_release(&req.release, ResolutionIntent::Download)
-            .await
-            .map_err(|e| e.user_message())?
-            .url
-    } else {
-        mirror.resolver_url.clone()
-    };
-    let dl_headers = mirror.headers.clone();
-    let is_dash =
-        player::is_dash_url(&download_url) || download_url.to_ascii_lowercase().contains(".m3u8");
-
-    if is_dash {
-        #[cfg(target_os = "android")]
-        {
-            let mut list = downloads_ref.lock().await;
-            if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
-                entry.bytes_per_second = 0.0;
-                entry.status = "Failed: DASH/HLS download is not supported on Android; pick a direct MP4/MKV source or stream in VLC/MX Player".to_string();
-            }
-            drop(list);
-            refresh_download_service(&app, &downloads_ref).await;
-            return Err(
-                "This source can't be downloaded on Android — pick a direct MP4/MKV or torrent source, or stream it instead"
-                    .to_string(),
-            );
         }
-        #[cfg(not(target_os = "android"))]
-        {
-            let proxy = {
-                let mut guard = _proxy_mutex.lock().await;
-                if guard.is_none() {
-                    *guard = Some(LocalStreamProxy::start().await?);
-                }
-                guard.clone().ok_or("Stream proxy unavailable")?
-            };
-            let (proxy_url, _) = proxy
-                .register(StreamEntry {
-                    url: download_url,
-                    headers: dl_headers,
-                    subtitle_url: None,
-                })
-                .await;
-
-            let signal_exit = Arc::clone(&signal_exit);
-            tokio::spawn(async move {
-                let mut cmd = tokio::process::Command::new("ffmpeg");
-                for var in ["LD_LIBRARY_PATH", "LD_PRELOAD", "APPIMAGE", "APPDIR", "OWD"] {
-                    cmd.env_remove(var);
-                }
-                cmd.args([
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    &proxy_url,
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "0:a:0?",
-                    "-c",
-                    "copy",
-                    "-movflags",
-                    "+faststart",
-                ])
-                .arg(&dest)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped());
-
-                let child_res = cmd.spawn();
-                let mut ok = false;
-                let mut err_msg = String::new();
-                match child_res {
-                    Ok(child) => {
-                        {
-                            let mut p = _pid_slot.lock().await;
-                            *p = child.id();
-                        }
-                        let dest_poll = dest.clone();
-                        let dl_id_poll = dl_id.clone();
-                        let downloads_poll = Arc::clone(&downloads_ref);
-                        let done_flag = Arc::new(AtomicBool::new(false));
-                        let done_poll = Arc::clone(&done_flag);
-                        let poller = tokio::spawn(async move {
-                            let start = std::time::Instant::now();
-                            while !done_poll.load(Ordering::Relaxed) {
-                                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-                                if let Ok(meta) = tokio::fs::metadata(&dest_poll).await {
-                                    let bytes = meta.len();
-                                    let elapsed = start.elapsed().as_secs_f64().max(0.5);
-                                    let mut list = downloads_poll.lock().await;
-                                    if let Some(entry) =
-                                        list.iter_mut().find(|d| d.id == dl_id_poll)
-                                    {
-                                        if entry.status == "Downloading" {
-                                            entry.downloaded = bytes;
-                                            entry.bytes_per_second = bytes as f64 / elapsed;
-                                            if let Some(tot) = entry.total.filter(|&t| t > 0) {
-                                                entry.percent =
-                                                    ((bytes as f64 / tot as f64) * 100.0).min(99.0);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                        match child.wait_with_output().await {
-                            Ok(out) if out.status.success() => ok = true,
-                            Ok(out) => {
-                                err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string()
-                            }
-                            Err(e) => err_msg = e.to_string(),
-                        }
-                        done_flag.store(true, Ordering::Relaxed);
-                        let _ = poller.await;
-                        {
-                            let mut p = _pid_slot.lock().await;
-                            *p = None;
-                        }
-                    }
-                    Err(e) => err_msg = format!("Failed to launch ffmpeg: {e}"),
-                }
-
-                let was_paused = cancel.load(Ordering::SeqCst);
-                let final_size = tokio::fs::metadata(&dest)
-                    .await
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                let mut list = downloads_ref.lock().await;
-                if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
-                    if was_paused {
-                        entry.status = "Paused".to_string();
-                        entry.bytes_per_second = 0.0;
-                    } else if ok && final_size > 0 {
-                        entry.downloaded = final_size;
-                        entry.percent = 100.0;
-                        entry.bytes_per_second = 0.0;
-                        entry.status = "Completed".to_string();
-                    } else {
-                        entry.bytes_per_second = 0.0;
-                        entry.status = if err_msg.is_empty() {
-                            "Failed".to_string()
-                        } else {
-                            format!("Failed: {err_msg}")
-                        };
-                    }
-                }
-                drop(list);
-                refresh_download_service(&app, &downloads_ref).await;
-                signal_exit();
-            });
-        }
-    } else {
+        set_download_status(downloads_ref, dl_id, "Downloading").await;
         let mut client_builder = playora_core::net::http_client_builder_base()
             .connect_timeout(std::time::Duration::from_secs(15));
         let mut header_map = reqwest::header::HeaderMap::new();
@@ -2435,30 +2476,26 @@ async fn spawn_download_worker(
             .default_headers(header_map)
             .build()
             .unwrap_or_else(|_| service.http_client.clone());
-
-        let signal_exit = Arc::clone(&signal_exit);
-        tokio::spawn(async move {
-            let dl_id_cb = dl_id.clone();
-            let downloads_cb = Arc::clone(&downloads_ref);
-            let app_cb = app.clone();
-            // Notification updates are throttled to whole-percent changes
-            // so the plugin bridge is not hammered per chunk.
-            let last_notified = Arc::new(AtomicU64::new(u64::MAX));
-            let res = download::download(
-                &client,
-                &download_url,
-                &dest,
-                Arc::clone(&cancel),
-                move |prog| {
-                    let downloads_inner = Arc::clone(&downloads_cb);
-                    let id_inner = dl_id_cb.clone();
-                    let app_inner = app_cb.clone();
-                    let last_inner = Arc::clone(&last_notified);
-                    tokio::spawn(async move {
-                        let mut notify: Option<(String, i64)> = None;
-                        {
-                            let mut list = downloads_inner.lock().await;
-                            if let Some(entry) = list.iter_mut().find(|d| d.id == id_inner) {
+        let dl_id_cb = dl_id.to_string();
+        let downloads_cb = Arc::clone(downloads_ref);
+        let app_cb = app.clone();
+        let last_notified = Arc::new(AtomicU64::new(u64::MAX));
+        let res = download::download(
+            &client,
+            &download_url,
+            dest,
+            Arc::clone(cancel),
+            move |prog| {
+                let downloads_inner = Arc::clone(&downloads_cb);
+                let id_inner = dl_id_cb.clone();
+                let app_inner = app_cb.clone();
+                let last_inner = Arc::clone(&last_notified);
+                tokio::spawn(async move {
+                    let mut notify: Option<(String, i64)> = None;
+                    {
+                        let mut list = downloads_inner.lock().await;
+                        if let Some(entry) = list.iter_mut().find(|d| d.id == id_inner) {
+                            if entry.status == "Downloading" {
                                 entry.downloaded = prog.downloaded;
                                 entry.total = prog.total;
                                 entry.bytes_per_second = prog.bytes_per_second;
@@ -2470,67 +2507,270 @@ async fn spawn_download_worker(
                                     })
                                     .unwrap_or(0.0);
                                 let pct = entry.percent.round() as u64;
-                                if entry.status == "Downloading"
-                                    && last_inner.swap(pct, Ordering::Relaxed) != pct
-                                {
+                                if last_inner.swap(pct, Ordering::Relaxed) != pct {
                                     notify = Some((entry.title.clone(), pct as i64));
                                 }
                             }
                         }
-                        if let Some((title, pct)) = notify {
-                            set_download_service(&app_inner, true, &id_inner, "downloading", &title, pct);
-                        }
-                    });
-                },
-            )
-            .await;
-
-            // Finished file: publish to public Download/Playora
-            // (Android). Failure keeps the staging file — status still
-            // Completed, path still points at a real file.
-            let completed = matches!(
-                res,
-                Ok(playora_core::download::DownloadOutcome::Completed { .. })
-            );
-            let public_path = if completed {
-                publish_download_public(&app, &dest).await
-            } else {
-                None
-            };
-
-            let mut done_notice: Option<(String, bool)> = None;
-            {
+                    }
+                    if let Some((title, pct)) = notify {
+                        set_download_service(
+                            &app_inner,
+                            true,
+                            &id_inner,
+                            "downloading",
+                            &title,
+                            pct,
+                        );
+                    }
+                });
+            },
+        )
+        .await;
+        match res {
+            Ok(playora_core::download::DownloadOutcome::Completed { .. }) => {
+                return AttemptOutcome::Completed(dest.clone());
+            }
+            Ok(playora_core::download::DownloadOutcome::Paused { bytes }) => {
                 let mut list = downloads_ref.lock().await;
                 if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
-                    entry.bytes_per_second = 0.0;
-                    match res {
-                        Ok(playora_core::download::DownloadOutcome::Paused { bytes }) => {
-                            entry.downloaded = bytes;
-                            entry.status = "Paused".to_string();
-                        }
-                        Ok(_) => {
-                            entry.percent = 100.0;
-                            entry.status = "Completed".to_string();
-                            if let Some(public) = &public_path {
-                                entry.path = public.to_string_lossy().into_owned();
-                                entry.subtitle = format!("{} · Download/Playora", entry.subtitle);
-                            }
-                            done_notice = Some((entry.title.clone(), true));
-                        }
-                        Err(e) => {
-                            entry.status = format!("Failed: {}", e.user_message());
-                            done_notice = Some((entry.title.clone(), false));
-                        }
+                    entry.downloaded = bytes;
+                }
+                return AttemptOutcome::Paused;
+            }
+            Err(e) => last_err = e.user_message(),
+        }
+    }
+    if cancel.load(Ordering::SeqCst) {
+        AttemptOutcome::Paused
+    } else {
+        AttemptOutcome::Failed(if last_err.is_empty() {
+            "Download failed. Retry to try again.".to_string()
+        } else {
+            last_err
+        })
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[allow(clippy::too_many_arguments)]
+async fn attempt_dash_desktop(
+    downloads_ref: &Arc<Mutex<Vec<UiDownloadItem>>>,
+    proxy_mutex: &Arc<Mutex<Option<LocalStreamProxy>>>,
+    dl_id: &str,
+    dest: &PathBuf,
+    download_url: &str,
+    dl_headers: Vec<(String, String)>,
+    cancel: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+) -> AttemptOutcome {
+    let proxy = {
+        let mut guard = proxy_mutex.lock().await;
+        if guard.is_none() {
+            match LocalStreamProxy::start().await {
+                Ok(p) => *guard = Some(p),
+                Err(e) => return AttemptOutcome::Failed(e),
+            }
+        }
+        match guard.clone() {
+            Some(p) => p,
+            None => return AttemptOutcome::Failed("Stream proxy unavailable".to_string()),
+        }
+    };
+    let (proxy_url, _) = proxy
+        .register(StreamEntry {
+            url: download_url.to_string(),
+            headers: dl_headers,
+            subtitle_url: None,
+        })
+        .await;
+    set_download_status(downloads_ref, dl_id, "Downloading").await;
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    for var in ["LD_LIBRARY_PATH", "LD_PRELOAD", "APPIMAGE", "APPDIR", "OWD"] {
+        cmd.env_remove(var);
+    }
+    cmd.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        &proxy_url,
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+    ])
+    .arg(dest)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped());
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return AttemptOutcome::Failed(format!("Failed to launch ffmpeg: {e}")),
+    };
+    {
+        let mut p = pid_slot.lock().await;
+        *p = child.id();
+    }
+    let out = child.wait_with_output().await;
+    {
+        let mut p = pid_slot.lock().await;
+        *p = None;
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return AttemptOutcome::Paused;
+    }
+    let final_size = tokio::fs::metadata(dest).await.map(|m| m.len()).unwrap_or(0);
+    match out {
+        Ok(o) if o.status.success() && final_size > 0 => {
+            AttemptOutcome::Completed(dest.clone())
+        }
+        Ok(o) => AttemptOutcome::Failed(
+            String::from_utf8_lossy(&o.stderr).trim().to_string(),
+        ),
+        Err(e) => AttemptOutcome::Failed(e.to_string()),
+    }
+}
+
+/// Spawn the download worker in the BACKGROUND and return at once:
+/// the entry already exists (Preparing), the sheet closes instantly,
+/// mirror resolution / queueing / fallback all happen here.
+#[allow(clippy::too_many_arguments)]
+async fn spawn_download_worker(
+    app: tauri::AppHandle,
+    service: Arc<PlayoraService>,
+    downloads_ref: Arc<Mutex<Vec<UiDownloadItem>>>,
+    proxy_mutex: Arc<Mutex<Option<LocalStreamProxy>>>,
+    dl_id: String,
+    dest: PathBuf,
+    req: DownloadRequest,
+    cancel: Arc<AtomicBool>,
+    pid_slot: Arc<Mutex<Option<u32>>>,
+    exited: Arc<AtomicBool>,
+    done: Arc<tokio::sync::Notify>,
+    torrent_stream_ref: Arc<Mutex<Option<torrent_stream::TorrentStreamSession>>>,
+    controls_ref: Arc<Mutex<HashMap<String, DownloadControl>>>,
+) -> Result<(), String> {
+    exited.store(false, Ordering::SeqCst);
+    tokio::spawn(async move {
+        // Queue cap: max 2 active; the rest wait visibly.
+        let permit = loop {
+            if cancel.load(Ordering::SeqCst) {
+                set_download_status(&downloads_ref, &dl_id, "Paused").await;
+                exited.store(true, Ordering::SeqCst);
+                done.notify_waiters();
+                return;
+            }
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                download_semaphore().acquire(),
+            )
+            .await
+            {
+                Ok(Ok(p)) => break p,
+                Ok(Err(_)) => break download_semaphore().acquire().await.unwrap(),
+                Err(_) => {
+                    set_download_status(&downloads_ref, &dl_id, "Waiting").await;
+                }
+            }
+        };
+        set_download_status(&downloads_ref, &dl_id, "Preparing").await;
+        refresh_download_service(&app, &downloads_ref).await;
+
+        // Candidates: chosen source first, then smart-ranked fallbacks.
+        let mut candidates: Vec<Release> = vec![req.release.clone()];
+        for f in &req.fallbacks {
+            if !candidates
+                .iter()
+                .any(|c| c.provider == f.provider && c.filename == f.filename)
+            {
+                candidates.push(f.clone());
+            }
+        }
+        let mut outcome = AttemptOutcome::Failed("No download source available".to_string());
+        for (i, cand) in candidates.iter().enumerate() {
+            if cancel.load(Ordering::SeqCst) {
+                outcome = AttemptOutcome::Paused;
+                break;
+            }
+            if i > 0 {
+                // Visible source switch on the entry itself.
+                let mut list = downloads_ref.lock().await;
+                if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
+                    entry.subtitle = format!(
+                        "{} · Switched source",
+                        cand.quality.as_deref().unwrap_or("Auto")
+                    );
+                    entry.status = "Preparing".to_string();
+                }
+                drop(list);
+            }
+            outcome = attempt_download_candidate(
+                &app,
+                &service,
+                &downloads_ref,
+                &proxy_mutex,
+                &dl_id,
+                &dest,
+                &req,
+                cand,
+                &cancel,
+                &pid_slot,
+                &torrent_stream_ref,
+            )
+            .await;
+            match &outcome {
+                AttemptOutcome::Completed(_) | AttemptOutcome::Paused => break,
+                AttemptOutcome::Failed(_) => continue,
+            }
+        }
+        drop(permit);
+
+        let public_path = match &outcome {
+            AttemptOutcome::Completed(final_dest) => {
+                publish_download_public(&app, final_dest).await
+            }
+            _ => None,
+        };
+        let mut done_notice: Option<(String, bool)> = None;
+        {
+            let mut list = downloads_ref.lock().await;
+            if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
+                entry.bytes_per_second = 0.0;
+                match outcome {
+                    AttemptOutcome::Completed(final_dest) => {
+                        entry.percent = 100.0;
+                        entry.downloaded = entry.total.unwrap_or(entry.downloaded);
+                        entry.status = "Completed".to_string();
+                        entry.path = public_path
+                            .as_ref()
+                            .unwrap_or(&final_dest)
+                            .to_string_lossy()
+                            .into_owned();
+                        done_notice = Some((entry.title.clone(), true));
+                    }
+                    AttemptOutcome::Paused => {
+                        entry.status = "Paused".to_string();
+                    }
+                    AttemptOutcome::Failed(e) => {
+                        entry.status = format!("Failed: {}", plain_failed_status(&format!("Failed: {e}")).trim_start_matches("Failed: "));
+                        done_notice = Some((entry.title.clone(), false));
                     }
                 }
             }
-            refresh_download_service(&app, &downloads_ref).await;
-            if let Some((title, success)) = done_notice {
-                notify_download_done(&app, &title, success);
-            }
-            signal_exit();
-        });
-    }
+        }
+        persist_downloads(&downloads_ref, &controls_ref).await;
+        refresh_download_service(&app, &downloads_ref).await;
+        if let Some((title, success)) = done_notice {
+            notify_download_done(&app, &title, success);
+        }
+        exited.store(true, Ordering::SeqCst);
+        done.notify_waiters();
+    });
     Ok(())
 }
 
@@ -2538,8 +2778,22 @@ async fn spawn_download_worker(
 async fn start_download(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-    req: DownloadRequest,
+    mut req: DownloadRequest,
 ) -> Result<UiDownloadItem, String> {
+    // Canonical isSeries: media_type / release season also count.
+    // A series download NEVER has season/episode 0 (duplicate bug).
+    let media_is_series = matches!(
+        req.media_type.as_deref().map(|m| m.to_ascii_lowercase()).as_deref(),
+        Some("series" | "anime" | "tv" | "show")
+    );
+    req.is_series = req.is_series || media_is_series || req.release.season.is_some();
+    if req.is_series {
+        if req.season == 0 { req.season = req.release.season.filter(|&n| n > 0).unwrap_or(1); }
+        if req.episode == 0 { req.episode = req.release.episode.filter(|&n| n > 0).unwrap_or(1); }
+        if let Some((se, ep)) = parse_season_episode(&req.release.filename) {
+            if req.release.season.is_none() { req.season = se; req.episode = ep; }
+        }
+    }
     let cfg = config::load();
     let custom_dir = cfg.download_dir.as_deref().map(PathBuf::from);
     let base_dir = playora_core::service::resolve_download_dir(custom_dir.as_deref());
@@ -2597,19 +2851,38 @@ async fn start_download(
             .iter()
             .find(|d| {
                 d.path == dest_str
-                    || ctrls
-                        .get(&d.id)
-                        .is_some_and(|c| c.dest.to_string_lossy() == dest_str)
+                    || ctrls.get(&d.id).is_some_and(|c| {
+                        c.dest.to_string_lossy() == dest_str
+                            || same_download_identity(
+                                &d.title, d.season, d.episode, Some(&c.req.release),
+                                &file_stem, req.season, req.episode, Some(&req.release),
+                            )
+                    })
             })
             .cloned();
         match existing {
-            Some(item) if item.status == "Downloading" || item.status == "Completed" => {
+            Some(item)
+                if matches!(item.status.as_str(), "Downloading" | "Preparing" | "Waiting" | "Completed") =>
+            {
+                // Merge generic pair into SxxEyy identity on the one entry.
+                if let Some(entry) = list.iter_mut().find(|d| d.id == item.id) {
+                    if entry.season == 0 && req.season > 0 {
+                        entry.season = req.season;
+                        entry.episode = req.episode;
+                        entry.is_series = true;
+                        entry.title = file_stem.clone();
+                    }
+                }
                 Start::Existing(item)
             }
             Some(item) => {
                 if let Some(entry) = list.iter_mut().find(|d| d.id == item.id) {
-                    entry.status = "Downloading".to_string();
+                    entry.status = "Preparing".to_string();
                     entry.bytes_per_second = 0.0;
+                    entry.season = req.season;
+                    entry.episode = req.episode;
+                    entry.is_series = req.is_series;
+                    entry.title = file_stem.clone();
                     if entry.cover_url.is_none() {
                         entry.cover_url = req.cover_url.clone();
                     }
@@ -2638,9 +2911,12 @@ async fn start_download(
                     total: req.release.size_bytes,
                     percent: 0.0,
                     bytes_per_second: 0.0,
-                    status: "Downloading".to_string(),
+                    status: "Preparing".to_string(),
                     path: dest_str.clone(),
                     cover_url: req.cover_url.clone(),
+                    season: req.season,
+                    episode: req.episode,
+                    is_series: req.is_series,
                 };
                 list.insert(0, item.clone());
                 Start::New(item)
@@ -2689,6 +2965,7 @@ async fn start_download(
         exited,
         done,
         Arc::clone(&state.torrent_stream),
+        Arc::clone(&state.download_controls),
     )
     .await
     {
@@ -2721,7 +2998,7 @@ async fn pause_download_inner(
         let Some(entry) = list.iter_mut().find(|d| d.id == id) else {
             return Err("Download entry not found".to_string());
         };
-        if entry.status != "Downloading" {
+        if !matches!(entry.status.as_str(), "Downloading" | "Preparing" | "Waiting") {
             return Err(format!("Cannot pause download in state: {}", entry.status));
         }
         entry.status = "Paused".to_string();
@@ -2765,13 +3042,13 @@ async fn retry_download_inner(
         let Some(entry) = list.iter_mut().find(|d| d.id == id) else {
             return Err("Download entry not found".to_string());
         };
-        if entry.status == "Downloading" {
+        if matches!(entry.status.as_str(), "Downloading" | "Preparing" | "Waiting") {
             return Err("Download is already active".to_string());
         }
         if entry.status == "Completed" {
             return Err("Download is already completed".to_string());
         }
-        entry.status = "Downloading".to_string();
+        entry.status = "Preparing".to_string();
         entry.bytes_per_second = 0.0;
     }
     let existing = state
@@ -2813,6 +3090,7 @@ async fn retry_download_inner(
         exited,
         done,
         Arc::clone(&state.torrent_stream),
+        Arc::clone(&state.download_controls),
     )
     .await
     {
@@ -2955,10 +3233,20 @@ fn collect_media_files(
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Never scan hidden / torrent work / partial / staging dirs:
+        // season-pack preallocated files there flooded Downloads.
+        if name.starts_with('.') || name.contains("torrent-part") {
+            continue;
+        }
         if path.is_dir() {
             collect_media_files(&path, out, base);
         } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let lower = ext.to_ascii_lowercase();
+            let lower_name = name.to_ascii_lowercase();
+            if lower_name.contains(".part") || lower_name.ends_with(".tmp") {
+                continue;
+            }
             if matches!(lower.as_str(), "mp4" | "mkv" | "webm" | "avi" | "mov") {
                 let meta = entry.metadata().ok();
                 let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -2980,9 +3268,10 @@ fn collect_media_files(
                     .components()
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
                     .collect();
-                let category = if comps
-                    .first()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("Series"))
+                // SxxExx in the name = episode, never labelled Movie.
+                let episode = parse_season_episode(&title);
+                let category = if episode.is_some()
+                    || comps.first().is_some_and(|c| c.eq_ignore_ascii_case("Series"))
                 {
                     "Series".to_string()
                 } else {
@@ -2990,6 +3279,15 @@ fn collect_media_files(
                 };
                 let group = if comps.len() >= 3 {
                     comps[1].clone()
+                } else if episode.is_some() {
+                    // "Dexter - S01E01" -> group "Dexter"
+                    let canon = canonical_title(&title);
+                    title
+                        .split(" - S")
+                        .next()
+                        .filter(|g| !g.is_empty())
+                        .map(|g| g.to_string())
+                        .unwrap_or(canon)
                 } else {
                     title.clone()
                 };
@@ -3007,15 +3305,39 @@ fn collect_media_files(
 }
 
 #[tauri::command]
-async fn get_downloaded_library() -> Result<Vec<LocalMediaFile>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+async fn get_downloaded_library(
+    state: State<'_, AppState>,
+) -> Result<Vec<LocalMediaFile>, String> {
+    restore_downloads(&state).await;
+    // Files owned by download entries: finished dedupe + active/
+    // paused/failed partials must never appear as On-device rows.
+    let (entry_paths, entry_identities): (Vec<String>, Vec<(String, usize, usize)>) = {
+        let list = state.downloads.lock().await;
+        let ctrls = state.download_controls.lock().await;
+        let mut paths: Vec<String> = list.iter().map(|d| d.path.clone()).collect();
+        for c in ctrls.values() {
+            paths.push(c.dest.to_string_lossy().into_owned());
+        }
+        let ids = list
+            .iter()
+            .map(|d| (d.title.clone(), d.season, d.episode))
+            .collect();
+        (paths, ids)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
         let cfg = config::load();
         let custom_dir = cfg.download_dir.as_deref().map(PathBuf::from);
         let base_dir = playora_core::service::resolve_download_dir(custom_dir.as_deref());
         let mut files = Vec::new();
+        // Only completed/published: on Android the public folders;
+        // staging base_dir holds partials, so scan it only off-Android
+        // (desktop downloads land there completed, partials excluded
+        // by .part/hidden rules + entry dedupe below).
+        #[cfg(not(target_os = "android"))]
         collect_media_files(&base_dir, &mut files, &base_dir);
         #[cfg(target_os = "android")]
         {
+            let _ = &base_dir;
             for dir in [public_playora_dir(), public_moviebox_dir()] {
                 let mut public_files = Vec::new();
                 collect_media_files(&dir, &mut public_files, &dir);
@@ -3026,6 +3348,15 @@ async fn get_downloaded_library() -> Result<Vec<LocalMediaFile>, String> {
                 }
             }
         }
+        files.retain(|f| {
+            if entry_paths.iter().any(|p| p == &f.path) {
+                return false;
+            }
+            let (se, ep) = parse_season_episode(&f.title).unwrap_or((0, 0));
+            !entry_identities.iter().any(|(t, s, e)| {
+                same_download_identity(t, *s, *e, None, &f.title, se, ep, None)
+            })
+        });
         files.sort_by(|a, b| b.modified.cmp(&a.modified));
         Ok(files)
     })
@@ -3120,7 +3451,6 @@ async fn open_in_folder(app: tauri::AppHandle, path: String) -> Result<(), Strin
 #[tauri::command]
 async fn get_downloads(state: State<'_, AppState>) -> Result<Vec<UiDownloadItem>, String> {
     restore_downloads(&state).await;
-    persist_downloads(&state.downloads, &state.download_controls).await;
     let list = state.downloads.lock().await;
     Ok(list.clone())
 }
