@@ -10,6 +10,7 @@
 import {
   ArrowLeft,
   Download,
+  Loader2,
   Play,
   Subtitles,
   X,
@@ -47,6 +48,8 @@ interface DetailScreenProps {
   alternativesLoading: boolean
   selectedSubtitleUrl: string | null
   torrentStatus: TorrentStreamStatus | null
+  /** Instant Play feedback: label + source-row key while preparing. */
+  playPreparing: { label: string; releaseKey: string | null } | null
   onSelectEpisode: (season: number, episode: number) => void
   onToggleFavorite: () => void
   onBack: () => void
@@ -76,6 +79,7 @@ export function DetailScreen({
   alternativesLoading,
   selectedSubtitleUrl,
   torrentStatus,
+  playPreparing,
   onSelectEpisode,
   onToggleFavorite,
   onBack,
@@ -197,11 +201,21 @@ export function DetailScreen({
         <button
           type="button"
           onClick={() => onPlay(bestRelease)}
-          disabled={streamsLoading}
-          className="h-9 px-4 rounded-full bg-white text-[#07080b] text-xs font-semibold flex items-center gap-1.5 shrink-0 active:scale-95 transition-transform disabled:opacity-50"
+          disabled={Boolean(playPreparing)}
+          aria-busy={Boolean(playPreparing)}
+          className="h-9 px-4 rounded-full bg-white text-[#07080b] text-xs font-semibold flex items-center gap-1.5 shrink-0 active:scale-95 transition-transform disabled:opacity-70 max-w-[55vw]"
         >
-          <Play className="w-3.5 h-3.5 fill-current" />
-          Play
+          {playPreparing ? (
+            <>
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span className="truncate">{playPreparing.label}</span>
+            </>
+          ) : (
+            <>
+              <Play className="w-3.5 h-3.5 fill-current" />
+              Play
+            </>
+          )}
         </button>
       </div>
 
@@ -275,15 +289,25 @@ export function DetailScreen({
           <button
             type="button"
             onClick={() => onPlay(bestRelease)}
-            disabled={streamsLoading}
-            className="h-11 px-6 rounded-full bg-white text-[#07080b] text-sm font-semibold flex items-center justify-center gap-2 active:scale-[0.97] transition-transform disabled:opacity-60"
+            disabled={Boolean(playPreparing)}
+            aria-busy={Boolean(playPreparing)}
+            className="h-11 px-6 rounded-full bg-white text-[#07080b] text-sm font-semibold flex items-center justify-center gap-2 active:scale-[0.97] transition-transform disabled:opacity-80"
           >
-            <Play className="w-4 h-4 fill-current" />
-            {streamsLoading
-              ? 'Loading…'
-              : isSeries
-                ? `Play S${selectedSeason} · E${selectedEpisode}`
-                : 'Play'}
+            {playPreparing ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                {playPreparing.label}
+              </>
+            ) : (
+              <>
+                <Play className="w-4 h-4 fill-current" />
+                {streamsLoading
+                  ? 'Loading…'
+                  : isSeries
+                    ? `Play S${selectedSeason} · E${selectedEpisode}`
+                    : 'Play'}
+              </>
+            )}
           </button>
 
           <WatchlistMorphButton saved={isFavorited} onClick={onToggleFavorite} />
@@ -391,9 +415,13 @@ export function DetailScreen({
                           />
                         )}
                         <div className="absolute inset-0 bg-black/30 flex items-center justify-center">
-                          <span className="text-[11px] font-mono font-semibold text-white/95 drop-shadow">
-                            {ep.season}×{ep.number}
-                          </span>
+                          {active && playPreparing ? (
+                            <Loader2 className="w-5 h-5 animate-spin text-white drop-shadow" />
+                          ) : (
+                            <span className="text-[11px] font-mono font-semibold text-white/95 drop-shadow">
+                              {ep.season}×{ep.number}
+                            </span>
+                          )}
                         </div>
                       </div>
 
@@ -536,8 +564,13 @@ export function DetailScreen({
                 groups={providerGroups}
                 best={bestRelease ?? null}
                 captionsAvailable={subtitles.length > 0}
+                preparingKey={playPreparing?.releaseKey ?? null}
                 onPick={(rel) => {
-                  onCloseSourcesSheet()
+                  // Sheet stays open while preparing: App closes it on
+                  // a successful launch, and on final failure it stays
+                  // open so another source can be picked. Duplicate
+                  // picks while preparing are ignored.
+                  if (playPreparing) return
                   onPlay(rel)
                 }}
                 onDownloadRelease={(rel) => {
