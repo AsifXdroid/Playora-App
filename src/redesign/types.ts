@@ -6,6 +6,27 @@ export const BROWSE_SNAPSHOT_KEY = 'playora.browse_snapshot_v2'
 export const ANIME_SNAPSHOT_KEY = 'playora.anime_snapshot_v2'
 export const SNAPSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 
+/**
+ * THE canonical series test — use everywhere (detail, play, download
+ * sheet, download start). A title is a series when details say
+ * series/anime, OR details carry seasons, OR the catalog item says
+ * series/anime. Seasons-only checks caused duplicate download entries:
+ * with seasons not yet loaded a series was treated as a movie and
+ * downloaded as S0E0 under a generic title.
+ */
+export function isSeriesMedia(
+  details?: { media_type?: string | null; seasons?: unknown[] | null } | null,
+  item?: { media_type?: string | null } | null,
+): boolean {
+  return (
+    details?.media_type === 'series' ||
+    details?.media_type === 'anime' ||
+    (details?.seasons?.length ?? 0) > 0 ||
+    item?.media_type === 'series' ||
+    item?.media_type === 'anime'
+  )
+}
+
 export function providerLabel(p: string): string {
   switch (p) {
     case 'moviebox':

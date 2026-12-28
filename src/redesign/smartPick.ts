@@ -41,6 +41,31 @@ export function isTorrentRelease(release: Release): boolean {
   return isMagnetUrl(releaseBestUrl(release))
 }
 
+/** Streaming-manifest URL (HLS/DASH): plays fine, cannot be saved as a
+ *  file — picking one as a download fails instantly on Android. */
+function isStreamingManifestUrl(url: string, label = ''): boolean {
+  const u = url.trim().toLowerCase()
+  if (u.startsWith('magnet:')) return false
+  const path = u.split(/[?#]/)[0]
+  if (path.endsWith('.m3u8') || path.endsWith('.mpd')) return true
+  if (/\/(hls|dash)\//.test(path) || path.includes('manifest.mpd')) return true
+  return /\b(hls|dash)\b/.test(label.toLowerCase())
+}
+
+/**
+ * Can this release be downloaded as a file? The backend starts from the
+ * first mirror, so a release whose primary mirror (or filename) is an
+ * HLS/DASH manifest is not downloadable, whatever its other mirrors say.
+ */
+export function isDownloadableRelease(release: Release): boolean {
+  if (isPreviewRelease(release)) return false
+  const name = release.filename.trim().toLowerCase()
+  if (name.endsWith('.m3u8') || name.endsWith('.mpd')) return false
+  const primary = release.mirrors[0]
+  if (!primary) return false
+  return !isStreamingManifestUrl(primary.resolver_url, primary.label)
+}
+
 export interface ScoreOptions {
   /** Download picks: torrents sink unless the user explicitly chose one. */
   forDownload?: boolean
@@ -104,7 +129,12 @@ export interface RankedRelease {
 }
 
 export function rankReleases(releases: Release[], opts: ScoreOptions = {}): RankedRelease[] {
-  const ranked = withoutPreviews(releases)
+  // Downloads: HLS/DASH manifests are excluded entirely — never Best,
+  // never listed — on every platform. Play ranking keeps them.
+  const pool = opts.forDownload
+    ? withoutPreviews(releases).filter(isDownloadableRelease)
+    : withoutPreviews(releases)
+  const ranked = pool
     .map((release) => ({
       release,
       score: scoreRelease(release, opts),
