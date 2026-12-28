@@ -435,7 +435,9 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
             None,
             None,
             "manual_release".to_string(),
-            newer && !cfg!(target_os = "android") && release_url.is_some(),
+            // No asset for this platform in the latest release (e.g. a
+            // mobile-only release): never offer the update here.
+            false,
         ),
     };
 

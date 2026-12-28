@@ -3140,7 +3140,7 @@ static NOTIFICATION_APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
 /// the button is never silently dead.
 #[cfg(target_os = "android")]
 #[no_mangle]
-pub extern "system" fn Java_com_playora_app_DownloadActionBridge_requestDownloadAction(
+pub extern "system" fn Java_com_moviebox_gui_DownloadActionBridge_requestDownloadAction(
     mut env: jni::JNIEnv,
     _obj: jni::objects::JObject,
     action: jni::objects::JString,
@@ -3619,7 +3619,7 @@ fn normalize_default_player(value: &str) -> String {
         "builtin" => "builtin".to_string(),
         "mpv" => "mpv".to_string(),
         "vlc" => "vlc".to_string(),
-        _ => builtin_player_name(),
+        _ => "mpv".to_string(),
     }
 }
 
@@ -3629,10 +3629,16 @@ async fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
         #[cfg(not(target_os = "android"))]
         let cfg = {
             let current = config::load();
-            if !current.builtin_default_migrated {
+            if !current.external_default_migrated {
                 config::update(|c| {
-                    c.default_player = Some(builtin_player_name());
+                    // PC stable rule: default external MPV/VLC (backend
+                    // falls back to whichever is detected); a deliberate
+                    // mpv/vlc choice is kept, forced-builtin is undone.
+                    if !matches!(c.default_player.as_deref(), Some("mpv") | Some("vlc")) {
+                        c.default_player = Some("mpv".to_string());
+                    }
                     c.builtin_default_migrated = true;
+                    c.external_default_migrated = true;
                 })
             } else {
                 current
@@ -3674,7 +3680,7 @@ async fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
                 player::clear_cached_player_executables();
                 found = player::detect();
             }
-            let mut players = vec!["builtin".to_string()];
+            let mut players: Vec<String> = Vec::new();
             for k in found {
                 match k {
                     PlayerKind::Mpv => players.push("mpv".to_string()),
@@ -3682,13 +3688,17 @@ async fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
                     _ => {}
                 }
             }
+            players.push("builtin".to_string());
             players
         };
 
         let dl_dir = playora_core::service::resolve_download_dir(
             cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
         );
+        #[cfg(target_os = "android")]
         let fallback_player = builtin_player_name();
+        #[cfg(not(target_os = "android"))]
+        let fallback_player = "mpv".to_string();
 
         UiSettings {
             default_player: cfg
@@ -4477,7 +4487,7 @@ fn builtin_mpv_stop() -> Result<(), String> {
 fn init_android_player_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("android-player")
         .setup(|app, api| {
-            let handle = api.register_android_plugin("com.playora.app", "PlayerPlugin")?;
+            let handle = api.register_android_plugin("com.moviebox.gui", "PlayerPlugin")?;
             app.manage(AndroidPlayerHandle(handle));
             Ok(())
         })
