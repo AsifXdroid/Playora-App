@@ -34,6 +34,9 @@ pub struct Config {
     pub torrentio_seeded: bool,
     pub peerflix_seeded: bool,
     pub builtin_default_migrated: bool,
+    /// One-time migration back to external default on PC (stable rule:
+    /// inbuilt player crashes there; MPV/VLC default, choice kept).
+    pub external_default_migrated: bool,
     pub default_player: Option<String>,
     pub player_quality: String,
     pub captions_enabled: bool,
@@ -105,6 +108,7 @@ impl Default for Config {
             torrentio_seeded: false,
             peerflix_seeded: false,
             builtin_default_migrated: false,
+            external_default_migrated: false,
             default_player: None,
             player_quality: "auto".to_string(),
             captions_enabled: true,
