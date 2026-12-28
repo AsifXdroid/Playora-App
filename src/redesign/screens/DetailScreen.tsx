@@ -29,7 +29,7 @@ import { WatchlistMorphButton } from '../../components/WatchlistMorphButton'
 import { extractPosterTint, getCachedPosterTint } from '../../utils/posterTint'
 import { bestRelease as pickBest, withoutPreviews } from '../smartPick'
 import { SourceFolding, type ProviderGroup } from '../components/SourceFolding'
-import { providerLabel } from '../types'
+import { isSeriesMedia, providerLabel } from '../types'
 
 interface DetailScreenProps {
   item: CatalogItem
@@ -91,8 +91,7 @@ export function DetailScreen({
   const poster = details?.poster_url ?? item.poster_url
   const year = details?.year ?? item.year
   const mediaType = details?.media_type ?? item.media_type
-  const isSeries =
-    mediaType === 'series' || mediaType === 'anime' || (details?.seasons.length ?? 0) > 0
+  const isSeries = isSeriesMedia(details, item)
 
   const [heroTint, setHeroTint] = useState(() => getCachedPosterTint(poster, title))
   const [showSubs, setShowSubs] = useState(false)
@@ -292,7 +291,11 @@ export function DetailScreen({
           <button
             type="button"
             onClick={() =>
-              onOpenDownload(null, isSeries ? selectedSeason : 0, isSeries ? selectedEpisode : 0)
+              onOpenDownload(
+                null,
+                isSeries ? Math.max(1, selectedSeason) : 0,
+                isSeries ? Math.max(1, selectedEpisode) : 0,
+              )
             }
             aria-label="Download"
             className="w-11 h-11 rounded-full border border-white/18 bg-[#12141b] flex items-center justify-center text-white shrink-0 active:scale-95 transition-transform"
@@ -539,7 +542,11 @@ export function DetailScreen({
                 }}
                 onDownloadRelease={(rel) => {
                   onCloseSourcesSheet()
-                  onOpenDownload(rel, isSeries ? selectedSeason : 0, isSeries ? selectedEpisode : 0)
+                  onOpenDownload(
+                    rel,
+                    isSeries ? Math.max(1, selectedSeason) : 0,
+                    isSeries ? Math.max(1, selectedEpisode) : 0,
+                  )
                 }}
               />
             </div>

@@ -1,11 +1,19 @@
 // LibraryScreen — History + Downloads only (Saved lives behind the
 // heart on Home). History delete = long-press → delete option →
-// confirmation popup; no slide-to-delete, no Clear all. Downloads:
-// no anonymous entries, duplicates merged, active / paused / failed /
-// finished in separate groups, failed cards with a plain reason and
-// Retry + Delete. One action at a time on active downloads, no Cancel.
+// confirmation popup; no slide-to-delete, no Clear all.
+//
+// Downloads bunching rule (exact, user 2026-12-28): ONLY completed
+// episodes go inside a series bunch. Downloading / Preparing / Waiting
+// / Paused / Failed entries always stay top-level visible, never
+// inside a bunch. Completed series = one bunch row (poster, title,
+// N episodes, total size); tap expands the episode list sorted by
+// season/episode, each episode plays (with the sorted completed queue
+// for auto-next) and deletes via the centred confirm. Completed
+// movies are single playable rows. On-device files are deduped
+// against finished downloads and completed series files join the
+// same bunch logic. No plates, no file paths, white not green.
 
-import { Pause, Play, RotateCw, Trash2 } from 'lucide-react'
+import { ChevronDown, Pause, Play, RotateCw, Trash2 } from 'lucide-react'
 import { useMemo, useRef, useState } from 'react'
 import {
   formatBytes,
@@ -29,7 +37,8 @@ interface LibraryScreenProps {
   onPauseDownload: (id: string) => void
   onRetryDownload: (id: string) => void
   onDeleteDownload: (id: string) => void
-  onPlayLocalFile: (file: LocalMediaFile) => void
+  /** Play a finished download; queue = sorted completed episodes for auto-next. */
+  onPlayDownload: (item: UiDownloadItem, queue: UiDownloadItem[]) => void
   onDeleteLocalFile: (path: string) => void
   requestConfirm: (req: ConfirmDeleteRequest) => void
 }
@@ -45,32 +54,229 @@ export function cleanTitle(raw: string): string {
   return t.replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim() || 'Video'
 }
 
+/** Parse SxxExx (or "Season 1 Episode 2") out of a title, if present. */
+export function parseEpisodeTag(
+  raw: string,
+): { season: number; episode: number } | null {
+  const t = cleanTitle(raw)
+  const m =
+    t.match(/\bS(\d{1,2})\s*E(\d{1,3})\b/i) ??
+    t.match(/\bSeason\s+(\d{1,2})\s+Episode\s+(\d{1,3})\b/i)
+  if (!m) return null
+  const season = Number(m[1])
+  const episode = Number(m[2])
+  return season > 0 && episode > 0 ? { season, episode } : null
+}
+
+function episodeOf(d: UiDownloadItem): { season: number; episode: number } | null {
+  if (d.season > 0 && d.episode > 0) return { season: d.season, episode: d.episode }
+  return parseEpisodeTag(d.title)
+}
+
+function isSeriesItem(d: UiDownloadItem): boolean {
+  return d.is_series || episodeOf(d) !== null
+}
+
+/** Series title with the SxxExx tag (and anything after it) removed. */
+export function seriesTitleOf(raw: string): string {
+  const t = cleanTitle(raw)
+  const stripped = t
+    .replace(/\s*[-–—:]?\s*\bS\d{1,2}\s*E\d{1,3}\b.*$/i, '')
+    .replace(/\s*[-–—:]?\s*\bSeason\s+\d{1,2}\s+Episode\s+\d{1,3}\b.*$/i, '')
+    .replace(/[\s\-–—:]+$/, '')
+    .trim()
+  return stripped || t
+}
+
+function canonicalKey(raw: string): string {
+  return seriesTitleOf(raw)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+}
+
 function groupOf(d: UiDownloadItem): DlGroup {
   const s = d.status.toLowerCase()
   if (s.startsWith('fail') || s.startsWith('error')) return 'failed'
   if (s.startsWith('paus')) return 'paused'
   if (s.startsWith('complet') || s.startsWith('done') || d.percent >= 100) return 'finished'
+  // Preparing / Waiting / Downloading — all active, all top-level.
   return 'active'
 }
 
-/** Drop anonymous entries and merge duplicates (same title + quality). */
+function healthRank(d: UiDownloadItem): number {
+  return { finished: 3, active: 2, paused: 1, failed: 0 }[groupOf(d)]
+}
+
+/** Keep the healthier duplicate; ties go to the episode-tagged entry. */
+function healthier(a: UiDownloadItem, b: UiDownloadItem): UiDownloadItem {
+  const ra = healthRank(a)
+  const rb = healthRank(b)
+  if (ra !== rb) return ra > rb ? a : b
+  const ea = episodeOf(a) ? 1 : 0
+  const eb = episodeOf(b) ? 1 : 0
+  if (ea !== eb) return ea > eb ? a : b
+  if (a.percent !== b.percent) return a.percent > b.percent ? a : b
+  return (a.total ?? 0) >= (b.total ?? 0) ? a : b
+}
+
+/**
+ * Drop anonymous entries and merge duplicates by canonical
+ * title + season + episode (quality/provider differences in the
+ * subtitle no longer split one download into two cards). A generic
+ * entry and the S01E01 entry of the same series title are the same
+ * download (the old isSeries bug created both) and merge, keeping
+ * the healthier one with the S01E01 identity. Finished entries never
+ * merge with unfinished ones: the unfinished row stays top-level
+ * visible and the finished episode stays in its bunch.
+ */
 export function cleanDownloads(downloads: UiDownloadItem[]): UiDownloadItem[] {
   const seen = new Map<string, UiDownloadItem>()
   for (const d of downloads) {
     const title = (d.title ?? '').trim()
     if (!title || title.toLowerCase() === 'unknown' || title.toLowerCase() === 'download') continue
-    const key = `${title.toLowerCase()}|${(d.subtitle ?? '').toLowerCase()}`
+    const ep = episodeOf(d)
+    const finished = groupOf(d) === 'finished'
+    const key = `${canonicalKey(title)}|${ep?.season ?? 0}|${ep?.episode ?? 0}|${finished ? 'f' : 'u'}`
     const prev = seen.get(key)
-    if (!prev) {
-      seen.set(key, d)
+    seen.set(key, prev ? healthier(prev, d) : d)
+  }
+  // Generic + S01E01 of the same series title = one download.
+  const out: UiDownloadItem[] = []
+  const byKey = new Map<string, number>()
+  for (const d of seen.values()) {
+    const ep = episodeOf(d)
+    const finished = groupOf(d) === 'finished'
+    const base = `${canonicalKey(d.title)}|${finished ? 'f' : 'u'}`
+    if (!ep) {
+      const idx = byKey.get(`${base}|1|1`)
+      if (idx !== undefined) {
+        const tagged = out[idx]
+        const keep = healthier(tagged, d)
+        out[idx] = {
+          ...keep,
+          title: tagged.title,
+          season: 1,
+          episode: 1,
+          is_series: true,
+          cover_url: keep.cover_url ?? tagged.cover_url ?? d.cover_url,
+        }
+        continue
+      }
+      byKey.set(`${base}|0|0`, out.length)
+      out.push(d)
     } else {
-      // Keep the healthier entry: finished > active > paused > failed.
-      const rank = (x: UiDownloadItem) =>
-        ({ finished: 3, active: 2, paused: 1, failed: 0 })[groupOf(x)]
-      if (rank(d) > rank(prev)) seen.set(key, d)
+      const genericIdx =
+        ep.season === 1 && ep.episode === 1 ? byKey.get(`${base}|0|0`) : undefined
+      if (genericIdx !== undefined) {
+        const generic = out[genericIdx]
+        const keep = healthier(d, generic)
+        out[genericIdx] = {
+          ...keep,
+          title: d.title,
+          season: 1,
+          episode: 1,
+          is_series: true,
+          cover_url: keep.cover_url ?? d.cover_url ?? generic.cover_url,
+        }
+        byKey.set(`${base}|1|1`, genericIdx)
+        byKey.delete(`${base}|0|0`)
+        continue
+      }
+      byKey.set(`${base}|${ep.season}|${ep.episode}`, out.length)
+      out.push(d)
     }
   }
+  return out
+}
+
+/** A finished row: a download entry, or an on-device file shown as one. */
+interface FinishedRow {
+  item: UiDownloadItem
+  localPath: string | null
+}
+
+function localToItem(f: LocalMediaFile): UiDownloadItem {
+  const ep = parseEpisodeTag(f.title)
+  const series = ep !== null || /series|anime/i.test(f.category)
+  return {
+    id: `local:${f.path}`,
+    title: cleanTitle(f.title),
+    subtitle: '',
+    downloaded: f.size_bytes,
+    total: f.size_bytes,
+    percent: 100,
+    bytes_per_second: 0,
+    status: 'Completed',
+    path: f.path,
+    cover_url: null,
+    season: ep?.season ?? 0,
+    episode: ep?.episode ?? 0,
+    is_series: series,
+  }
+}
+
+/** Series title for a local file: its group folder when the file name
+ *  alone carries no show name (e.g. just "S01E01"). */
+function localSeriesTitle(f: LocalMediaFile): string {
+  const fromTitle = seriesTitleOf(f.title)
+  const generic = /^(s\d{1,2}e\d{1,3}|episode\s+\d+|video)$/i.test(fromTitle)
+  const group = (f.group ?? '').trim()
+  if (generic && group && !/^(series|movies?|anime|downloads?|playora|moviebox)$/i.test(group)) {
+    return cleanTitle(group)
+  }
+  return fromTitle
+}
+
+/**
+ * On-device files with finished-download duplicates removed (same
+ * path, or same cleaned title + episode), and duplicates among
+ * themselves collapsed. What remains is truly orphaned files.
+ */
+function dedupeLocalFiles(
+  localFiles: LocalMediaFile[],
+  finished: UiDownloadItem[],
+): LocalMediaFile[] {
+  const finishedPaths = new Set(finished.map((d) => d.path).filter(Boolean))
+  const finishedKeys = new Set(
+    finished.map((d) => {
+      const ep = episodeOf(d)
+      return `${canonicalKey(d.title)}|${ep?.season ?? 0}|${ep?.episode ?? 0}`
+    }),
+  )
+  const seen = new Map<string, LocalMediaFile>()
+  for (const f of localFiles) {
+    if (!f.path || finishedPaths.has(f.path)) continue
+    const ep = parseEpisodeTag(f.title)
+    const titleKey = `${canonicalKey(localSeriesTitle(f))}|${ep?.season ?? 0}|${ep?.episode ?? 0}`
+    // Generic finished entry (no episode tag) also covers its S01E01 file.
+    const genericKey = `${canonicalKey(localSeriesTitle(f))}|0|0`
+    if (finishedKeys.has(titleKey)) continue
+    if (ep?.season === 1 && ep?.episode === 1 && finishedKeys.has(genericKey)) continue
+    const prev = seen.get(titleKey)
+    if (!prev || f.size_bytes > prev.size_bytes) seen.set(titleKey, f)
+  }
   return [...seen.values()]
+}
+
+/** Quality part of the subtitle — "1080p · Torrentio / Addons" shows
+ *  "1080p"; a real file path in the subtitle is never shown. */
+function subtitleQuality(subtitle: string): string | null {
+  const first = (subtitle ?? '').split('·')[0]?.trim() ?? ''
+  if (!first || first.startsWith('/') || /^[a-z]:\\/i.test(first)) return null
+  return first
+}
+
+function episodeLabel(season: number, episode: number): string {
+  return `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`
+}
+
+/** Normalised copy for playback: real season/episode even when they
+ *  only exist as an SxxExx tag in the title. */
+function playableItem(d: UiDownloadItem): UiDownloadItem {
+  const ep = episodeOf(d)
+  if (!ep) return d
+  return { ...d, season: ep.season, episode: ep.episode, is_series: true }
 }
 
 export function LibraryScreen({
@@ -84,11 +290,12 @@ export function LibraryScreen({
   onPauseDownload,
   onRetryDownload,
   onDeleteDownload,
-  onPlayLocalFile,
+  onPlayDownload,
   onDeleteLocalFile,
   requestConfirm,
 }: LibraryScreenProps) {
   const [menuFor, setMenuFor] = useState<UiHistoryItem | null>(null)
+  const [openBunches, setOpenBunches] = useState<Set<string>>(new Set())
   const pressTimer = useRef<number | null>(null)
   const longPressed = useRef(false)
 
@@ -99,12 +306,53 @@ export function LibraryScreen({
     return g
   }, [cleaned])
 
+  // Finished rows = completed downloads + deduped on-device files.
+  const finishedRows = useMemo<FinishedRow[]>(() => {
+    const rows: FinishedRow[] = groups.finished.map((item) => ({ item, localPath: null }))
+    for (const f of dedupeLocalFiles(localFiles, groups.finished)) {
+      const item = localToItem(f)
+      if (item.is_series) item.title = `${localSeriesTitle(f)}${item.season > 0 ? ` - ${episodeLabel(item.season, item.episode)}` : ''}`
+      rows.push({ item, localPath: f.path })
+    }
+    return rows
+  }, [groups.finished, localFiles])
+
+  // Completed series bunch by canonical series title; movies single.
+  const { bunches, finishedMovies } = useMemo(() => {
+    const bySeries = new Map<string, { title: string; rows: FinishedRow[] }>()
+    const movies: FinishedRow[] = []
+    for (const row of finishedRows) {
+      if (isSeriesItem(row.item)) {
+        const key = canonicalKey(row.item.title)
+        const bunch = bySeries.get(key) ?? { title: seriesTitleOf(row.item.title), rows: [] }
+        bunch.rows.push(row)
+        bySeries.set(key, bunch)
+      } else {
+        movies.push(row)
+      }
+    }
+    const bunchList = [...bySeries.entries()].map(([key, bunch]) => ({
+      key,
+      title: bunch.title,
+      rows: [...bunch.rows].sort((a, b) => {
+        const ea = episodeOf(a.item) ?? { season: 0, episode: 0 }
+        const eb = episodeOf(b.item) ?? { season: 0, episode: 0 }
+        return ea.season - eb.season || ea.episode - eb.episode
+      }),
+    }))
+    bunchList.sort((a, b) => a.title.localeCompare(b.title))
+    movies.sort((a, b) => cleanTitle(a.item.title).localeCompare(cleanTitle(b.item.title)))
+    return { bunches: bunchList, finishedMovies: movies }
+  }, [finishedRows])
+
+  const finishedRowCount = bunches.length + finishedMovies.length
   const tabs: { id: LibraryTab; label: string; count: number }[] = [
     { id: 'history', label: 'History', count: history.length },
     {
       id: 'downloads',
       label: 'Downloads',
-      count: groups.active.length + groups.paused.length + groups.failed.length + groups.finished.length + localFiles.length,
+      count:
+        groups.active.length + groups.paused.length + groups.failed.length + finishedRowCount,
     },
   ]
 
@@ -120,25 +368,43 @@ export function LibraryScreen({
     pressTimer.current = null
   }
 
+  const confirmDeleteRow = (row: FinishedRow, label: string) =>
+    requestConfirm({
+      title: 'Delete download?',
+      message: `"${label}" and its file will be deleted from this device.`,
+      onConfirm: () =>
+        row.localPath ? onDeleteLocalFile(row.localPath) : onDeleteDownload(row.item.id),
+    })
+
+  /** Top-level card for active / paused / failed — never bunched. */
   const downloadCard = (d: UiDownloadItem) => {
     const group = groupOf(d)
+    const ep = episodeOf(d)
+    const status = d.status.toLowerCase()
+    const activeLabel = status.startsWith('prepar')
+      ? 'Preparing…'
+      : status.startsWith('wait')
+        ? 'Waiting…'
+        : `${d.percent.toFixed(0)}%${d.bytes_per_second > 0 ? ` · ${formatSpeed(d.bytes_per_second)}` : ''}`
     return (
       <div key={d.id} className="py-3 flex gap-3 border-b border-white/[0.06]">
         <div className="w-11 aspect-2/3 rounded-xl overflow-hidden shrink-0 border border-white/10">
-          <PosterArt title={cleanTitle(d.title)} posterUrl={d.cover_url} showOverlayText={false} />
+          <PosterArt title={seriesTitleOf(d.title)} posterUrl={d.cover_url} showOverlayText={false} />
         </div>
         <div className="min-w-0 flex-1 space-y-1.5">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
-              <p className="text-sm font-medium text-white truncate">{cleanTitle(d.title)}</p>
+              <p className="text-sm font-medium text-white truncate">
+                {ep ? `${seriesTitleOf(d.title)} · ${episodeLabel(ep.season, ep.episode)}` : cleanTitle(d.title)}
+              </p>
               <p className="text-xs text-zinc-400 truncate mt-0.5">
                 {group === 'failed'
                   ? plainDownloadReason(d.status)
                   : [
-                      d.subtitle && !d.subtitle.includes('/') ? d.subtitle : null,
+                      subtitleQuality(d.subtitle),
                       d.total ? formatBytes(d.total) : null,
                       group === 'active'
-                        ? `${d.percent.toFixed(0)}%${d.bytes_per_second > 0 ? ` · ${formatSpeed(d.bytes_per_second)}` : ''}`
+                        ? activeLabel
                         : group === 'paused'
                           ? `Paused · ${d.percent.toFixed(0)}%`
                           : 'Finished',
@@ -185,7 +451,7 @@ export function LibraryScreen({
               </button>
             </div>
           </div>
-          {(group === 'active' || group === 'paused') && (
+          {(group === 'paused' || (group === 'active' && status.startsWith('download'))) && (
             <div className="h-1 rounded-full bg-white/10 overflow-hidden">
               <div
                 className="h-full bg-white rounded-full"
@@ -205,6 +471,142 @@ export function LibraryScreen({
         {items.map(downloadCard)}
       </div>
     ) : null
+
+  /** One completed series bunch; tap expands its episodes. */
+  const bunchRow = (bunch: (typeof bunches)[number]) => {
+    const open = openBunches.has(bunch.key)
+    const cover = bunch.rows.find((r) => r.item.cover_url)?.item.cover_url ?? null
+    const totalSize = bunch.rows.reduce(
+      (sum, r) => sum + (r.item.total ?? r.item.downloaded ?? 0),
+      0,
+    )
+    const queue = bunch.rows.map((r) => playableItem(r.item))
+    return (
+      <div key={bunch.key} className="border-b border-white/[0.06]">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() =>
+            setOpenBunches((prev) => {
+              const next = new Set(prev)
+              if (next.has(bunch.key)) next.delete(bunch.key)
+              else next.add(bunch.key)
+              return next
+            })
+          }
+          className="w-full py-3 flex items-center gap-3 text-left active:opacity-80 transition-opacity"
+        >
+          <div className="w-11 aspect-2/3 rounded-xl overflow-hidden shrink-0 border border-white/10">
+            <PosterArt title={bunch.title} posterUrl={cover} showOverlayText={false} />
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-medium text-white truncate">{bunch.title}</p>
+            <p className="text-xs text-zinc-400 truncate mt-0.5">
+              {bunch.rows.length} episode{bunch.rows.length === 1 ? '' : 's'}
+              {totalSize > 0 ? ` · ${formatBytes(totalSize)}` : ''} · Finished
+            </p>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-zinc-400 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`}
+          />
+        </button>
+        {open && (
+          <div className="pb-2 pl-14 space-y-0.5">
+            {bunch.rows.map((row) => {
+              const ep = episodeOf(row.item)
+              const label = ep
+                ? `${bunch.title} · ${episodeLabel(ep.season, ep.episode)}`
+                : cleanTitle(row.item.title)
+              return (
+                <div
+                  key={row.item.id}
+                  className="py-2 flex items-center gap-2.5 border-b border-white/[0.04] last:border-b-0"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onPlayDownload(playableItem(row.item), queue)}
+                    className="flex items-center gap-2.5 min-w-0 flex-1 text-left active:opacity-80"
+                    aria-label={`Play ${label}`}
+                  >
+                    <span className="w-8 h-8 rounded-full bg-white text-[#08090c] flex items-center justify-center shrink-0">
+                      <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                    </span>
+                    <span className="min-w-0">
+                      <span className="block text-sm font-medium text-white truncate">
+                        {ep ? episodeLabel(ep.season, ep.episode) : cleanTitle(row.item.title)}
+                      </span>
+                      <span className="block text-xs text-zinc-400 truncate">
+                        {[
+                          subtitleQuality(row.item.subtitle),
+                          row.item.total ? formatBytes(row.item.total) : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') || 'Finished'}
+                      </span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => confirmDeleteRow(row, label)}
+                    aria-label={`Delete ${label}`}
+                    className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center text-zinc-400 hover:text-rose-300 shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  /** Completed movie: single row, tap plays. */
+  const finishedMovieRow = (row: FinishedRow) => {
+    const d = row.item
+    const label = cleanTitle(d.title)
+    return (
+      <div key={d.id} className="py-3 flex items-center gap-3 border-b border-white/[0.06]">
+        <button
+          type="button"
+          onClick={() => onPlayDownload(playableItem(d), [playableItem(d)])}
+          className="flex items-center gap-3 min-w-0 flex-1 text-left active:opacity-80"
+          aria-label={`Play ${label}`}
+        >
+          <div className="w-11 aspect-2/3 rounded-xl overflow-hidden shrink-0 border border-white/10">
+            <PosterArt title={label} posterUrl={d.cover_url} showOverlayText={false} />
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-medium text-white truncate">{label}</p>
+            <p className="text-xs text-zinc-400 truncate mt-0.5">
+              {[
+                subtitleQuality(d.subtitle),
+                d.total ? formatBytes(d.total) : null,
+                'Finished',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </p>
+          </div>
+          <span className="w-9 h-9 rounded-full bg-white text-[#08090c] flex items-center justify-center shrink-0">
+            <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => confirmDeleteRow(row, label)}
+          aria-label={`Delete ${label}`}
+          className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center text-zinc-400 hover:text-rose-300 shrink-0"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    )
+  }
+
+  const downloadsEmpty =
+    cleaned.length === 0 && finishedRows.length === 0
 
   return (
     <div className="px-3.5 pt-[max(1rem,env(safe-area-inset-top))] pb-28 space-y-4 max-w-4xl mx-auto">
@@ -282,53 +684,18 @@ export function LibraryScreen({
 
       {tab === 'downloads' && (
         <div className="space-y-4">
-          {cleaned.length === 0 && localFiles.length === 0 ? (
+          {downloadsEmpty ? (
             <p className="py-16 text-center text-sm text-zinc-500">No downloads yet.</p>
           ) : (
             <>
               {groupSection('Downloading', groups.active)}
               {groupSection('Paused', groups.paused)}
               {groupSection('Failed', groups.failed)}
-              {groupSection('Finished', groups.finished)}
-              {localFiles.length > 0 && (
+              {finishedRowCount > 0 && (
                 <div className="space-y-2">
-                  <p className="text-xs uppercase tracking-wider text-zinc-400 px-0.5">On device</p>
-                  {localFiles.map((f) => (
-                    <div
-                      key={f.path}
-                      className="py-3 flex items-center justify-between gap-2.5 border-b border-white/[0.06]"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => onPlayLocalFile(f)}
-                        className="flex items-center gap-3 min-w-0 flex-1 text-left"
-                      >
-                        <span className="w-9 h-9 rounded-full bg-white text-[#08090c] flex items-center justify-center shrink-0">
-                          <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                        </span>
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium text-white truncate">{cleanTitle(f.title)}</p>
-                          <p className="text-xs text-zinc-400 truncate">
-                            {formatBytes(f.size_bytes)} · {f.category}
-                          </p>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          requestConfirm({
-                            title: 'Delete file?',
-                            message: `"${cleanTitle(f.title)}" will be deleted from this device.`,
-                            onConfirm: () => onDeleteLocalFile(f.path),
-                          })
-                        }
-                        aria-label={`Delete ${cleanTitle(f.title)}`}
-                        className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center text-zinc-400 hover:text-rose-300 shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
+                  <p className="text-xs uppercase tracking-wider text-zinc-400 px-0.5">Finished</p>
+                  {bunches.map(bunchRow)}
+                  {finishedMovies.map(finishedMovieRow)}
                 </div>
               )}
             </>
