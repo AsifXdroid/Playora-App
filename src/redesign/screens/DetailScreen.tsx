@@ -164,19 +164,12 @@ export function DetailScreen({
 
   return (
     <div
-      className="relative min-h-full pb-24 transition-colors duration-300"
-      style={{
-        background: `linear-gradient(180deg, rgba(${heroTint}, 0.24) 0%, rgba(${heroTint}, 0.14) 38%, rgba(${heroTint}, 0.08) 72%, #07080b 100%)`,
-      }}
+      className="relative min-h-full pb-24"
+      style={{ background: '#07080b' }}
     >
-      {/* Full-viewport subtle ambient wash from poster color (zero live blur!) */}
-      <div
-        aria-hidden
-        className="pointer-events-none fixed inset-0 z-0"
-        style={{
-          background: `radial-gradient(ellipse 100% 70% at 50% 0%, rgba(${heroTint}, 0.30) 0%, rgba(${heroTint}, 0.12) 48%, rgba(7, 8, 11, 0.92) 100%)`,
-        }}
-      />
+      {/* No ambient wash / tinted page gradient: the backdrop fades into
+          exactly this solid colour, so there is no join to see. Tint
+          lives only inside the backdrop overlay below. */}
 
       {/* Sticky collapsed top bar on scroll (Suno / Neuecast) */}
       <div
@@ -214,12 +207,7 @@ export function DetailScreen({
       </div>
 
       {/* Edge-to-edge top cinematic backdrop */}
-      <div
-        className="relative w-full h-[38vh] min-h-[250px] max-h-[380px] overflow-hidden"
-        style={{
-          background: `radial-gradient(ellipse 90% 80% at 50% 0%, rgba(${heroTint}, 0.34) 0%, #07080b 88%)`,
-        }}
-      >
+      <div className="relative w-full h-[42vh] min-h-[280px] max-h-[420px] overflow-hidden">
         {poster && (
           <img
             src={poster}
@@ -228,18 +216,23 @@ export function DetailScreen({
             referrerPolicy="no-referrer"
             className="w-full h-full object-cover object-top"
             style={{
-              // Blend into the page background: no hard edge / border line.
+              // Long smooth fade into the page colour: fully transparent
+              // well before the container's bottom edge, so no edge exists.
               maskImage:
-                'linear-gradient(180deg, black 0%, black 55%, rgba(0,0,0,0.65) 78%, transparent 100%)',
+                'linear-gradient(180deg, black 0%, black 32%, rgba(0,0,0,0.88) 52%, rgba(0,0,0,0.60) 68%, rgba(0,0,0,0.32) 82%, rgba(0,0,0,0.12) 92%, transparent 100%)',
               WebkitMaskImage:
-                'linear-gradient(180deg, black 0%, black 55%, rgba(0,0,0,0.65) 78%, transparent 100%)',
+                'linear-gradient(180deg, black 0%, black 32%, rgba(0,0,0,0.88) 52%, rgba(0,0,0,0.60) 68%, rgba(0,0,0,0.32) 82%, rgba(0,0,0,0.12) 92%, transparent 100%)',
             }}
           />
         )}
         <div
           className="absolute inset-0"
           style={{
-            background: `linear-gradient(180deg, rgba(0,0,0,0.52) 0%, rgba(0,0,0,0.08) 38%, rgba(${heroTint}, 0.16) 68%, rgba(7,8,11,0.88) 92%, #07080b 100%)`,
+            // Tint wash that resolves to exactly the page colour (#07080b)
+            // and is fully solid before the container ends — below the
+            // container the page is the same solid, so colours match at
+            // every y near the join and no line can form.
+            background: `linear-gradient(180deg, rgba(0,0,0,0.52) 0%, rgba(0,0,0,0.08) 30%, rgba(${heroTint}, 0.14) 52%, rgba(7,8,11,0.55) 70%, rgba(7,8,11,0.88) 84%, #07080b 94%, #07080b 100%)`,
           }}
         />
 

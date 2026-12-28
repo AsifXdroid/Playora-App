@@ -53,6 +53,14 @@ interface SettingsScreenProps {
 
 type SettingsSection = 'main' | 'playback' | 'sources' | 'display'
 
+/** Clean folder name only — never show the whole file path (user rule). */
+function folderDisplayName(dir: string): string {
+  const parts = dir.replace(/\\/g, '/').split('/').filter(Boolean)
+  const base = parts[parts.length - 1] ?? ''
+  if (!base || base.toLowerCase() === 'playora') return 'Playora downloads'
+  return base
+}
+
 const PROVIDERS = ['moviebox', 'fourkhdhub', 'dramachi', 'addons']
 const QUALITIES = ['auto', '480p', '720p', '1080p']
 const SPEEDS = [0.75, 1, 1.25, 1.5, 2]
@@ -489,8 +497,8 @@ export function SettingsScreen({
           {settings?.download_dir && (
             <div className="px-4 py-3">
               <p className="text-xs text-zinc-400">Download folder</p>
-              <p className="text-xs text-zinc-200 font-mono truncate mt-0.5">
-                {settings.download_dir}
+              <p className="text-xs text-zinc-200 truncate mt-0.5">
+                {folderDisplayName(settings.download_dir)}
               </p>
             </div>
           )}
