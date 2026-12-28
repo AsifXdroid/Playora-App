@@ -516,7 +516,7 @@ export function SettingsScreen({
                 ? `v${updateInfo.latest_version} available`
                 : updateInfo
                   ? `Up to date · v${updateInfo.current_version}`
-                  : 'Playora Mobile · v1.1.1'}
+                  : 'Playora Mobile · v1.2.0'}
             </p>
           </div>
           {updateInfo?.update_available ? (
