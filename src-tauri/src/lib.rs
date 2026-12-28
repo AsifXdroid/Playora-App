@@ -3328,7 +3328,7 @@ async fn get_downloaded_library(
         let cfg = config::load();
         let custom_dir = cfg.download_dir.as_deref().map(PathBuf::from);
         let base_dir = playora_core::service::resolve_download_dir(custom_dir.as_deref());
-        let mut files = Vec::new();
+        let mut files: Vec<LocalMediaFile> = Vec::new();
         // Only completed/published: on Android the public folders;
         // staging base_dir holds partials, so scan it only off-Android
         // (desktop downloads land there completed, partials excluded
@@ -3339,7 +3339,7 @@ async fn get_downloaded_library(
         {
             let _ = &base_dir;
             for dir in [public_playora_dir(), public_moviebox_dir()] {
-                let mut public_files = Vec::new();
+                let mut public_files: Vec<LocalMediaFile> = Vec::new();
                 collect_media_files(&dir, &mut public_files, &dir);
                 for f in public_files {
                     if !files.iter().any(|x| x.path == f.path) {
