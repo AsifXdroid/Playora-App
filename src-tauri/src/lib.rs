@@ -3985,6 +3985,15 @@ pub struct PlayerState {
     pub closed: bool,
     /// "Up next" countdown running — keep polling for next_requested.
     pub auto_next_pending: bool,
+    /// Android: current source failed (HTTP 403/404/410/5xx,
+    /// network, decoder, ...). The player stays open showing
+    /// "Trying another source…"; the frontend auto-falls back and
+    /// swaps via a fresh launch, or reports all-fail through
+    /// episode_load_failed. Not consumed on read — dedupe by
+    /// playback_error_seq. Desktop: always false/None/0.
+    pub playback_failed: bool,
+    pub playback_error_code: Option<String>,
+    pub playback_error_seq: u64,
     /// In-player prefs as the native Android player last reported
     /// them. Desktop returns the defaults below — the desktop player
     /// persists its own changes straight into the shared prefs via
@@ -3996,6 +4005,28 @@ pub struct PlayerState {
     pub quality: String,
     pub brightness: f32,
     pub aspect: String,
+}
+
+/// Frontend all-fail report for the in-player episode swap /
+/// source fallback: the Android player stays open and shows a
+/// plain-words card with Retry / Stay here instead of closing.
+/// Desktop has no such overlay — no-op.
+#[tauri::command]
+async fn episode_load_failed(app: tauri::AppHandle, message: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
+        let payload = serde_json::json!({ "message": message });
+        let res: Result<(), _> = handle.0.run_mobile_plugin("episodeLoadFailed", payload);
+        res.map_err(|e| format!("Could not report episode load failure: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        let _ = message;
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -4040,6 +4071,18 @@ async fn get_player_state(
                         .get("autoNextPending")
                         .and_then(|x: &serde_json::Value| x.as_bool())
                         .unwrap_or(false),
+                    playback_failed: v
+                        .get("playbackFailed")
+                        .and_then(|x: &serde_json::Value| x.as_bool())
+                        .unwrap_or(false),
+                    playback_error_code: v
+                        .get("playbackErrorCode")
+                        .and_then(|x: &serde_json::Value| x.as_str())
+                        .map(|x| x.to_string()),
+                    playback_error_seq: v
+                        .get("playbackErrorSeq")
+                        .and_then(|x: &serde_json::Value| x.as_u64())
+                        .unwrap_or(0),
                     speed: v
                         .get("speed")
                         .and_then(|x: &serde_json::Value| x.as_f64())
@@ -4078,6 +4121,9 @@ async fn get_player_state(
                     ended: false,
                     closed: false,
                     auto_next_pending: false,
+                    playback_failed: false,
+                    playback_error_code: None,
+                    playback_error_seq: 0,
                     speed: 1.0,
                     captions_enabled: true,
                     caption_theme: "default".to_string(),
@@ -4103,6 +4149,9 @@ async fn get_player_state(
                     ended: false,
                     closed: false,
                     auto_next_pending: false,
+                    playback_failed: false,
+                    playback_error_code: None,
+                    playback_error_seq: 0,
                     speed: 1.0,
                     captions_enabled: true,
                     caption_theme: "default".to_string(),
@@ -4120,6 +4169,9 @@ async fn get_player_state(
                     ended: false,
                     closed: false,
                     auto_next_pending: false,
+                    playback_failed: false,
+                    playback_error_code: None,
+                    playback_error_seq: 0,
                     speed: 1.0,
                     captions_enabled: true,
                     caption_theme: "default".to_string(),
@@ -4194,6 +4246,9 @@ async fn get_player_state(
             ended,
             closed: false,
             auto_next_pending: false,
+            playback_failed: false,
+            playback_error_code: None,
+            playback_error_seq: 0,
             // Desktop reports defaults: the desktop player persists
             // its own changes via onUpdatePrefs, and the frontend
             // only applies these fields on Android.
@@ -4521,6 +4576,7 @@ pub fn run() {
             get_player_prefs,
             save_player_prefs,
             get_player_state,
+            episode_load_failed,
             get_desktop_tracks,
             desktop_player_control,
             prepare_video_embed,
