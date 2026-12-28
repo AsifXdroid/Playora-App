@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="src/assets/playora-logo.webp" alt="Playora Logo" width="88" />
+  <img src="src-tauri/icons/icon.png" alt="Playora Logo" width="88" />
   <h1>Playora</h1>
   <p>
     <strong>Minimal-dark Android streaming, torrent playback, and offline media app built with Tauri 2, React, Rust (<code>playora-core</code>), and Media3 / ExoPlayer.</strong>
