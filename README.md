@@ -2,14 +2,17 @@
   <img src="src/assets/playora-logo.webp" alt="Playora Logo" width="88" />
   <h1>Playora</h1>
   <p>
-    <strong>Cross-platform streaming, torrent playback, Live TV, and offline media app built with Tauri 2, React, Rust, and Android Media3.</strong>
+    <strong>Minimal-dark Android streaming, torrent playback, and offline media app built with Tauri 2, React, Rust (<code>playora-core</code>), and Media3 / ExoPlayer.</strong>
   </p>
   <p>
-    <img src="https://img.shields.io/badge/version-1.1.0-white?style=flat-square" alt="Version 1.1.0" />
+    <img src="https://img.shields.io/badge/version-1.2.0-white?style=flat-square" alt="Version 1.2.0" />
     <img src="https://img.shields.io/badge/Tauri-2.x-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri 2" />
     <img src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black" alt="React 19" />
     <img src="https://img.shields.io/badge/Rust-1.92%2B-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
-    <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20Android-34D399?style=flat-square" alt="Platforms" />
+    <img src="https://img.shields.io/badge/Platform-Android-34D399?style=flat-square&logo=android&logoColor=white" alt="Android" />
+  </p>
+  <p>
+    Looking for the dedicated <strong>Windows &amp; Linux</strong> desktop app? Check out <a href="https://github.com/AsifXdroid/Playora-Pc"><strong>AsifXdroid/Playora-Pc</strong></a>.
   </p>
 </div>
 
@@ -17,56 +20,35 @@
 
 ## Overview
 
-Playora brings unified search, multi-provider streaming with automatic fallback, in-app torrent streaming, Live TV (M3U/M3U8), and offline downloads into a single Liquid Glass interface across **Linux (Wayland & X11)**, **Windows**, and **Android**.
+As of **`v1.2.0`**, **Playora-App** focuses on the **Android mobile experience** powered by the rebuilt **`playora-core`** Rust engine, a lightweight minimal-dark UI built for smooth scrolling even on low-spec devices, and native **Media3 / ExoPlayer** playback.
+
+The **Windows & Linux** desktop client now lives in its own repository: [**AsifXdroid/Playora-Pc**](https://github.com/AsifXdroid/Playora-Pc).
 
 ## Key Features
 
-### Built-in In-App Video Player
-- **Desktop (Linux Wayland/X11 & Windows):**
-  - Full-window HTML5 `<video>` player powered by **`hls.js`** (HLS `.m3u8`), **`dashjs`** (MPEG-DASH `.mpd`), and **`LocalStreamProxy`** (`src-tauri/src/stream_proxy.rs`).
-  - **On-the-fly FFmpeg remuxing & probing:** Automatically probes MKV/AVI/TS streams via `ffprobe` and remuxes containers/audio (AC-3, E-AC-3, DTS, TrueHD → AAC) via `ffmpeg` with seek support, audio track switching, and embedded subtitle extraction.
-  - **Customisable UI:** Choose accent colors (`White`, `Sky`, `Amber`, `Rose`, `Emerald`), control bar themes (`Liquid Glass`, `Minimal`, `Solid`), seek step (`5s`–`30s`), aspect ratio (`Fit`, `Zoom`, `Fill`), video filters (Brightness, Contrast, Saturation), and subtitle styles (`Default`, `Yellow`, `Boxed`, `Cinema`).
-  - **Audio Boost & Extras:** Web Audio `GainNode` volume boost up to **200%**, Picture-in-Picture, true OS fullscreen, auto-next episode countdown, and one-click external **`mpv`** / **`vlc`** fallback.
-- **Android:**
-  - Native **Media3 / ExoPlayer** (`PlayerActivity.kt`) with Jellyfin FFmpeg audio decoder extension, Picture-in-Picture, swipe brightness & volume boost gestures, track/quality switching, and auto-next episode.
+### Native Android Playback
+- **Media3 / ExoPlayer (`PlayerActivity.kt`):** Hardware-accelerated playback with Jellyfin FFmpeg audio decoder support, Picture-in-Picture, swipe brightness & volume gestures, track/quality switching, and auto-next episode.
+- **Background Torrent Streaming:** Powered by `librqbit` (`src-tauri/src/torrent_stream.rs`) with sequential piece prioritization, background peer discovery, and Wi-Fi-only gating on cellular connections.
+- **Resumable Offline Downloads:** Android foreground download service with option confirmation sheet (`DownloadSheet.tsx`), batch episode selection, and local HTTP Range playback.
 
-### Streaming, Torrents & Live TV
-- **Unified Search & Browse:** Aggregates MovieBox, 4KHDHub, Dramachi, and Stremio addons (`moviebox-core`) with automatic provider switching when a source only has a 15-minute preview or no streams.
-- **In-App Torrent Streaming:** Powered by `librqbit` (`src-tauri/src/torrent_stream.rs`) with sequential piece prioritization and Wi-Fi-only gating on cellular connections.
-- **Live TV:** Import `.m3u` / `.m3u8` playlists and watch channels directly in the built-in player.
-- **Downloads & Offline Library:** Resumable background downloads (with Android foreground service) and an offline library playable directly via HTTP Range streaming.
-- **Watch History & Favorites:** Tracks progress across episodes and movies with Continue Watching and Favorites shelves.
+### Smart Source Classification & Minimal-Dark UI
+- **Cross-Provider Search & Auto-Switch:** Aggregates **MovieBox**, **4KHDHub**, **Dramachi**, and **Stremio / Torrentio addons** via `playora-core` with automatic provider fallback when a source only has a 15-minute preview or no streams.
+- **Smart Source Picker (`src/redesign/smartPick.ts`):** Ranks Hindi audio first, scores quality (`4K`/`1080p`/`720p`) and file size (`1.5–5 GB` sweet spot), favors healthy torrent seeders, filters out MovieBox `[Preview]` clips, and excludes non-downloadable HLS/DASH manifests.
+- **Source Folding (`src/redesign/components/SourceFolding.tsx`):** Pins the cross-provider **Best** release at the top, accounts for every provider (`checking` / `found` / `none`) without layout jumping, folds past 6 options, and hides files over `8 GB` behind `Show larger files`.
+- **Fast Mobile-First Screens:** `Home` (hero + **Continue Watching**, **Trending**, **Movies**, **Series**, **Anime** rows + Explore grid), `Saved`, `Library` (History & Downloads), `Detail` (ambient poster-tinted hero with auto-loaded sources), and `Settings`.
+- **Cache-First Loading:** Instant snapshot/poster caching tuned for low-RAM devices.
 
 ---
 
-## Preview & Architecture
+## Architecture
 
 ```mermaid
 flowchart LR
-    UI["React + Tailwind + Liquid Glass UI"] -->|"Tauri Commands / Events"| Core["Rust Backend (src-tauri + moviebox-core)"]
-    Core -->|"HTTP Range / HLS / DASH / FFmpeg Remux"| Proxy["LocalStreamProxy (127.0.0.1)"]
-    Proxy -->|"Desktop Built-in"| WebPlayer["HTML5 + hls.js + dashjs Player"]
-    Proxy -->|"Android Built-in"| AndroidPlayer["Media3 / ExoPlayer (PlayerActivity.kt)"]
-    Core -->|"Optional Fallback"| External["MPV / VLC"]
+    UI["React 19 + Minimal-Dark Mobile UI<br/>(src/redesign/)"] -->|"Tauri Commands / Events"| Core["Rust Backend<br/>(src-tauri + playora-core)"]
+    Core -->|"HTTP Range / Proxy"| Proxy["LocalStreamProxy (127.0.0.1)"]
+    Proxy -->|"Native Playback"| AndroidPlayer["Media3 / ExoPlayer<br/>(PlayerActivity.kt)"]
     Core -->|"Magnet Streams"| Torrent["librqbit Engine"]
 ```
-
-> **Tip:** Add screenshots or GIFs of the Home, Detail, and Player views under `docs/previews/` and link them here to showcase the UI on GitHub.
-
----
-
-## Desktop Player Keyboard Shortcuts
-
-| Key | Action |
-| :--- | :--- |
-| `Space` / `K` | Play / Pause |
-| `←` / `→` or `J` / `L` | Seek backward / forward (configurable step) |
-| `↑` / `↓` | Volume up / down (up to 200%) |
-| `M` | Mute / Unmute |
-| `F` | Toggle OS Fullscreen |
-| `C` | Toggle Captions |
-| `[` / `]` | Decrease / Increase playback speed |
-| `Esc` | Close settings, exit fullscreen, or close player |
 
 ---
 
@@ -74,45 +56,32 @@ flowchart LR
 
 ### Prerequisites
 - **Node.js** 20+ & **npm**
-- **Rust** toolchain (`1.92.0+` recommended)
-- **Linux system dependencies** (for Tauri / WebKitGTK):
-  - Arch / CachyOS: `webkit2gtk-4.1`, `gtk3`, `ffmpeg` (optional, for MKV/AC-3/DTS remuxing in the built-in player)
-  - Ubuntu / Debian: `libwebkit2gtk-4.1-dev`, `libappindicator3-dev`, `librsvg2-dev`, `patchelf`, `ffmpeg`
-- **Android builds:** Android SDK, NDK `r26d`, Java 17, and Rust target `aarch64-linux-android`
+- **Rust** toolchain (`1.92.0+` recommended) with `aarch64-linux-android` target
+- **Android SDK**, **NDK**, and **JDK 17/21**
 
-### Run in Development
+### Build & Test
 
 ```bash
+# Install dependencies
 npm ci
-npm run tauri dev
-```
 
-### Build Production Bundles
-
-```bash
-# Desktop (AppImage / deb / exe)
-npm run tauri build
-
-# Android APK (arm64)
-npm run tauri android build -- --target aarch64 --apk
-```
-
-### Run Checks & Tests
-
-```bash
 # Frontend typecheck + production bundle
 npm run build
 
-# Rust backend unit tests
-cd src-tauri && cargo test
+# Rust core unit tests (212 tests)
+cd playora-core && cargo test
+
+# Build Android APK (arm64)
+npm run tauri android build -- --target aarch64 --apk
 ```
 
 ---
 
-## Preview & Release Channels
+## Release & Preview Channels
 
-- **Preview APKs (`muse` branch):** Every push to `muse` triggers `.github/workflows/android-preview.yml`, building a signed preview APK (`VITE_MOVIEBOX_PREVIEW=1`) uploaded as a GitHub Actions workflow artifact. Preview builds include the **Tester previews** section in Settings for in-app preview updates.
-- **Desktop & Stable Releases:** Handled by `.github/workflows/desktop-release.yml` and `.github/workflows/android-release.yml`.
+- **Stable Android Releases (`main` / `v*` tags):** Published by `.github/workflows/android-release.yml` as `Playora-Android-<version>.apk` (mobile-only since `v1.2.0`).
+- **Preview APKs (`muse` branch):** Built by `.github/workflows/android-preview.yml` as GitHub Actions workflow artifacts for tester previews.
+- **PC Releases (Windows & Linux):** Moved to [**AsifXdroid/Playora-Pc**](https://github.com/AsifXdroid/Playora-Pc).
 
 ---
 
@@ -120,20 +89,22 @@ cd src-tauri && cargo test
 
 ```text
 Playora-App/
-├── src/                        # React + TypeScript frontend
-│   ├── App.tsx                 # Main app shell, navigation, detail & settings views
-│   ├── api/moviebox.ts         # Tauri IPC bindings
-│   └── components/
-│       ├── BuiltinVideoPlayer.tsx  # Customisable desktop HTML5/HLS/DASH/FFmpeg player
-│       ├── LiquidGlass.tsx     # Liquid Glass surface component
-│       └── ...
-├── src-tauri/                  # Tauri 2 Rust backend & Android native layer
-│   ├── src/lib.rs              # Tauri commands & playback routing
-│   ├── src/stream_proxy.rs     # Local HTTP proxy, Range server, FFmpeg remux/probe, VTT converter
-│   ├── src/torrent_stream.rs   # librqbit in-app torrent streaming server
-│   └── gen/android/            # Android Kotlin plugin & ExoPlayer PlayerActivity
-├── moviebox-core/              # Core Rust library (providers, matcher, downloader, history)
-└── docs/                       # Architecture & player notes
+├── src/
+│   ├── App.tsx                       # Mobile app shell, navigation & background torrent pill
+│   ├── api/moviebox.ts               # Tauri IPC bindings
+│   ├── components/                   # PosterArt, WatchlistMorphButton, TorrentStatusWidgets
+│   └── redesign/
+│       ├── types.ts                  # Types & canonical isSeriesMedia()
+│       ├── smartPick.ts              # Cross-provider scoring, preview & manifest filters
+│       ├── components/               # SourceFolding, DownloadSheet, SqueezingDock, FilterPill, ...
+│       └── screens/                  # Home, Browse, Detail, Saved, Library, Settings
+├── src-tauri/
+│   ├── src/lib.rs                    # Tauri commands & playback routing
+│   ├── src/stream_proxy.rs           # Local HTTP proxy & Range server
+│   ├── src/torrent_stream.rs         # librqbit in-app torrent streaming server
+│   └── gen/android/                  # Android Kotlin plugin & Media3 ExoPlayer activity
+├── playora-core/                     # Core Rust library (providers, matcher, cache, history)
+└── .github/workflows/                # android-release.yml & android-preview.yml
 ```
 
 ---
