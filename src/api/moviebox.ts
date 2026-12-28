@@ -167,9 +167,13 @@ export interface UiDownloadItem {
   total: number | null
   percent: number
   bytes_per_second: number
+  /** "Preparing" | "Waiting" | "Downloading" | "Paused" | "Completed" | "Failed: …" */
   status: string
   path: string
   cover_url: string | null
+  season: number
+  episode: number
+  is_series: boolean
 }
 
 export interface LocalMediaFile {
@@ -493,6 +497,11 @@ export async function startDownload(req: {
   episode: number
   release: Release
   cover_url?: string | null
+  subject_id?: string | null
+  year?: string | null
+  media_type?: string | null
+  /** Ranked downloadable alternatives the backend may fall back to. */
+  fallbacks?: Release[]
 }): Promise<UiDownloadItem> {
   return invoke<UiDownloadItem>('start_download', { req })
 }
