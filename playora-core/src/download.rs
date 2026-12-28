@@ -16,7 +16,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 const MAX_ATTEMPTS: usize = 4;
 const SEGMENT_THRESHOLD: u64 = 8 * 1024 * 1024;
-const MAX_SEGMENTS: usize = 16;
+const MAX_SEGMENTS: usize = 4; // sanity cap: host blocking on batch
 pub const DEFAULT_STREAM_NAME: &str = "Playora_Stream";
 
 pub fn safe_file_stem(value: &str) -> String {
@@ -791,11 +791,7 @@ async fn download_segment(
 
 fn segment_count(total: u64) -> usize {
     if total < 32 * 1024 * 1024 {
-        4
-    } else if total < 128 * 1024 * 1024 {
-        8
-    } else if total < 512 * 1024 * 1024 {
-        12
+        2
     } else {
         MAX_SEGMENTS
     }
@@ -993,10 +989,11 @@ mod tests {
 
     #[test]
     fn test_segment_count_scaling() {
-        assert_eq!(segment_count(16 * 1024 * 1024), 4);
-        assert_eq!(segment_count(64 * 1024 * 1024), 8);
-        assert_eq!(segment_count(256 * 1024 * 1024), 12);
-        assert_eq!(segment_count(1024 * 1024 * 1024), 16);
+        // Sanity cap (host blocking on batch): max 4 segments.
+        assert_eq!(segment_count(16 * 1024 * 1024), 2);
+        assert_eq!(segment_count(64 * 1024 * 1024), 4);
+        assert_eq!(segment_count(256 * 1024 * 1024), 4);
+        assert_eq!(segment_count(1024 * 1024 * 1024), 4);
     }
 
     #[tokio::test]
@@ -1075,7 +1072,7 @@ mod tests {
 
         let part_file = sidecar_path(&dest_file, "part");
         let meta_file = sidecar_path(&dest_file, "part.json");
-        let seg_len = (total_size / 4) as u64;
+        let seg_len = (total_size / 2) as u64;
         let mut pre_buf = vec![0u8; total_size];
         pre_buf[..seg_len as usize].copy_from_slice(&payload[..seg_len as usize]);
         tokio::fs::write(&part_file, &pre_buf).await.unwrap();
@@ -1085,8 +1082,8 @@ mod tests {
                 etag: None,
                 last_modified: None,
                 total: Some(total_size as u64),
-                segments: Some(4),
-                segment_progress: vec![seg_len, 0, 0, 0],
+                segments: Some(2),
+                segment_progress: vec![seg_len, 0],
             },
         )
         .await
@@ -1100,7 +1097,7 @@ mod tests {
         assert!(
             matches!(res, Ok(DownloadOutcome::Completed { bytes }) if bytes == total_size as u64)
         );
-        assert_eq!(max_workers, 4);
+        assert_eq!(max_workers, 2);
         let saved = tokio::fs::read(&dest_file).await.unwrap();
         assert_eq!(saved.len(), total_size);
         assert_eq!(saved, *payload);
