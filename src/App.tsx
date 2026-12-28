@@ -95,6 +95,7 @@ import {
   BROWSE_SNAPSHOT_KEY,
   SNAPSHOT_MAX_AGE_MS,
   isMagnetUrl,
+  isSeriesMedia,
   releaseBestUrl,
   type BrowseFilter,
   type LibraryTab,
@@ -207,6 +208,19 @@ export default function App() {
     setDownloads(dls.filter((d) => !deletedDownloadIdsRef.current.has(d.id)))
   }, [])
   const [localFiles, setLocalFiles] = useState<LocalMediaFile[]>([])
+  // Downloaded-episode playback queue (auto-next through a bunch).
+  const [localQueue, setLocalQueue] = useState<{
+    items: UiDownloadItem[]
+    index: number
+    startedAt: number
+  } | null>(null)
+  const localQueueGenRef = useRef(0)
+  const localQueueSeenActiveRef = useRef(false)
+  const clearLocalQueue = useCallback(() => {
+    localQueueGenRef.current++
+    localQueueSeenActiveRef.current = false
+    setLocalQueue(null)
+  }, [])
   const [settings, setSettings] = useState<UiSettings | null>(null)
   const [playerPrefs, setPlayerPrefs] = useState<PlayerPrefs | null>(null)
   const [addons, setAddons] = useState<UiAddon[]>([])
@@ -386,7 +400,7 @@ export default function App() {
 
   // Poll downloads while any are active (Library badge) or Downloads is open
   const hasActiveDownloads = downloads.some((d) =>
-    d.status.toLowerCase().startsWith('download'),
+    /^(download|prepar|wait)/.test(d.status.toLowerCase()),
   )
   useEffect(() => {
     if (!inTauri) return
@@ -395,7 +409,13 @@ export default function App() {
       void getDownloads().then(applyDownloads).catch(() => {})
     }, 2000)
     return () => window.clearInterval(id)
-  }, [inTauri, activeTab, libraryTab, hasActiveDownloads])
+  }, [inTauri, activeTab, libraryTab, hasActiveDownloads, applyDownloads])
+
+  // Fresh library (downloads + on-device files) whenever Library opens,
+  // so bunching/dedupe never runs on stale lists.
+  useEffect(() => {
+    if (inTauri && activeTab === 'library') void refreshLibrary()
+  }, [inTauri, activeTab, refreshLibrary])
 
   // Failed downloads auto-remove after 7 days ignored (first-seen tracked
   // locally; backend entries carry no timestamp).
@@ -543,18 +563,22 @@ export default function App() {
         const d = await (prefetched ?? getMediaDetails(item.id.provider, item.id.value))
         if (seq !== detailSeqRef.current) return
         setDetails(d)
-        const isSeries = d.media_type === 'series' || d.media_type === 'anime' || d.seasons.length > 0
+        const isSeries = isSeriesMedia(d, item)
         if (isSeries) {
           const se =
-            initialSeason !== undefined && d.seasons.some((s) => s.number === initialSeason)
-              ? initialSeason
-              : (d.seasons[0]?.number ?? 1)
+            d.seasons.length === 0
+              ? Math.max(1, initialSeason ?? 1)
+              : initialSeason !== undefined && d.seasons.some((s) => s.number === initialSeason)
+                ? initialSeason
+                : (d.seasons[0]?.number ?? 1)
           const seasonObj = d.seasons.find((s) => s.number === se) ?? d.seasons[0]
           const ep =
-            initialEpisode !== undefined &&
-            seasonObj?.episodes.some((e) => e.number === initialEpisode)
-              ? initialEpisode
-              : (seasonObj?.episodes[0]?.number ?? 1)
+            d.seasons.length === 0
+              ? Math.max(1, initialEpisode ?? 1)
+              : initialEpisode !== undefined &&
+                  seasonObj?.episodes.some((e) => e.number === initialEpisode)
+                ? initialEpisode
+                : (seasonObj?.episodes[0]?.number ?? 1)
           setSelectedSeason(se)
           setSelectedEpisode(ep)
           // Auto-start stream & alternatives search immediately so Play/Sources is instant!
@@ -696,6 +720,7 @@ export default function App() {
   const handlePlay = useCallback(
     async (pickedRelease?: Release) => {
       if (!selectedItem || !inTauri) return
+      clearLocalQueue()
       let activeStreams = streams
       const allReleases = () => [
         ...(activeStreams?.releases ?? []),
@@ -723,11 +748,9 @@ export default function App() {
         return
       }
       const rawUrl = releaseBestUrl(release)
-      const isSeries =
-        (details?.media_type ?? selectedItem.media_type) !== 'movie' &&
-        (details?.seasons.length ?? 0) > 0
-      const se = isSeries ? selectedSeason : 0
-      const ep = isSeries ? selectedEpisode : 0
+      const isSeries = isSeriesMedia(details, selectedItem)
+      const se = isSeries ? Math.max(1, selectedSeason) : 0
+      const ep = isSeries ? Math.max(1, selectedEpisode) : 0
       const hist = history.find(
         (h) =>
           h.subject_id === selectedItem.id.value &&
@@ -753,7 +776,11 @@ export default function App() {
             details?.id.value ??
             selectedItem.id.value
           const tCover = details?.poster_url ?? selectedItem.poster_url
-          const tType = details?.media_type ?? selectedItem.media_type
+          const tType = isSeries
+            ? details?.media_type === 'anime' || selectedItem.media_type === 'anime'
+              ? 'anime'
+              : 'series'
+            : (details?.media_type ?? selectedItem.media_type)
           const tYear = details?.year ?? selectedItem.year
           const tResume = hist?.progress_seconds ?? null
           // Move torrent startup into background pill immediately so user can keep browsing!
@@ -820,7 +847,11 @@ export default function App() {
             selectedItem.id.value,
           title: details?.title ?? selectedItem.title,
           cover_url: details?.poster_url ?? selectedItem.poster_url,
-          media_type: details?.media_type ?? selectedItem.media_type,
+          media_type: isSeries
+            ? details?.media_type === 'anime' || selectedItem.media_type === 'anime'
+              ? 'anime'
+              : 'series'
+            : (details?.media_type ?? selectedItem.media_type),
           year: details?.year ?? selectedItem.year,
           season: se,
           episode: ep,
@@ -868,6 +899,7 @@ export default function App() {
       loadStreams,
       showToast,
       refreshLibrary,
+      clearLocalQueue,
     ],
   )
 
@@ -911,75 +943,270 @@ export default function App() {
   }, [details, inTauri, showToast])
 
   // Download confirmed from the options sheet (slide-to-download).
-  // Single episode/movie uses the chosen release; batch re-picks the
-  // smart Best per episode, keeping the chosen quality/language and
-  // Hindi preference, direct files before torrents.
+  // Instant add: the sheet has already closed; the current episode's
+  // entry is created immediately (backend returns it at once, status
+  // Preparing), other ticked episodes are fetched + added in the
+  // background. Every start carries subject/year/media_type and
+  // ranked downloadable fallbacks (HLS/DASH excluded) so the backend
+  // can re-resolve and cascade instead of failing on a stale link.
   const handleDownloadChoice = useCallback(
-    async (choice: DownloadChoice) => {
+    (choice: DownloadChoice) => {
       if (!selectedItem || !inTauri) return
+      const series = isSeriesMedia(details, selectedItem)
       const title = details?.title ?? selectedItem.title
       const cover = details?.poster_url ?? selectedItem.poster_url
-      let started = 0
-      let skipped = 0
-      for (const ep of choice.episodes) {
-        try {
-          let rel: Release | null = choice.release
-          const isCurrent =
-            ep.season === (downloadSheet?.season ?? selectedSeason) &&
-            ep.number === (downloadSheet?.episode ?? selectedEpisode)
-          if (!isCurrent || choice.episodes.length > 1) {
-            const res = await getEpisodeStreams(
-              details?.id.provider ?? selectedItem.id.provider,
-              details?.id.value ?? selectedItem.id.value,
-              ep.season,
-              ep.number,
-              details?.dubs?.map((x) => x.subject_id) ?? [],
-              {
-                title,
-                year: details?.year ?? selectedItem.year,
-                mediaType: details?.media_type ?? selectedItem.media_type,
-                autoSwitch: true,
-              },
-            )
-            rel = bestRelease(res.releases, {
-              forDownload: true,
-              preferredQuality: choice.release.quality,
-              preferredLanguage: choice.release.language,
-              hasCaptions: res.subtitles.length > 0,
-            })
+      const year = details?.year ?? selectedItem.year
+      const mediaType = series
+        ? details?.media_type === 'anime' || selectedItem.media_type === 'anime'
+          ? 'anime'
+          : 'series'
+        : (details?.media_type ?? selectedItem.media_type)
+      const currentSeason = series
+        ? Math.max(1, downloadSheet?.season ?? selectedSeason)
+        : 0
+      const currentEpisode = series
+        ? Math.max(1, downloadSheet?.episode ?? selectedEpisode)
+        : 0
+      const rawEpisodes = series
+        ? choice.episodes.length > 0
+          ? choice.episodes
+          : [{ season: currentSeason, number: currentEpisode }]
+        : [{ season: 0, number: 0 }]
+      const episodes = [
+        ...new Map(
+          rawEpisodes.map((e) => {
+            const ep = series
+              ? { season: Math.max(1, e.season), number: Math.max(1, e.number) }
+              : { season: 0, number: 0 }
+            return [`${ep.season}:${ep.number}`, ep] as const
+          }),
+        ).values(),
+      ]
+
+      const subjectFor = (
+        rel: Release,
+        candidates: SwitchCandidate[],
+        servedId: string | null | undefined,
+      ) =>
+        candidates.find((a) => a.provider === rel.provider)?.details.id.value ??
+        servedId ??
+        details?.id.value ??
+        selectedItem.id.value
+      const fallbacksFor = (rel: Release, pool: Release[]) =>
+        rankReleases(pool, {
+          forDownload: true,
+          preferredQuality: rel.quality,
+          preferredLanguage: rel.language,
+        })
+          .map((r) => r.release)
+          .filter(
+            (r) =>
+              !(
+                r.provider === rel.provider &&
+                r.filename === rel.filename &&
+                (r.size_bytes ?? 0) === (rel.size_bytes ?? 0)
+              ),
+          )
+          .slice(0, 5)
+      const startOne = async (
+        ep: { season: number; number: number },
+        rel: Release,
+        pool: Release[],
+        candidates: SwitchCandidate[],
+        servedId: string | null | undefined,
+      ) => {
+        await startDownload({
+          provider: rel.provider,
+          title,
+          is_series: series,
+          season: ep.season,
+          episode: ep.number,
+          release: rel,
+          cover_url: cover,
+          subject_id: subjectFor(rel, candidates, servedId),
+          year,
+          media_type: mediaType,
+          fallbacks: fallbacksFor(rel, pool),
+        })
+        void getDownloads().then(applyDownloads).catch(() => {})
+      }
+
+      showToast('Added to Downloads')
+      setLibraryTab('downloads')
+      let failures = 0
+      const noteFailure = () => {
+        failures++
+        showToast(
+          failures === 1
+            ? 'One download could not be added — try another source'
+            : `${failures} downloads could not be added`,
+        )
+      }
+
+      const current = episodes.find(
+        (e) => e.season === currentSeason && e.number === currentEpisode,
+      )
+      const rest = episodes.filter((e) => e !== current)
+      if (current) {
+        const pool = [
+          ...(streams?.releases ?? []),
+          ...alternatives.flatMap((a) => a.releases),
+        ]
+        void startOne(current, choice.release, pool, alternatives, streams?.served_id).catch(
+          noteFailure,
+        )
+      }
+      if (rest.length > 0) {
+        void (async () => {
+          for (const ep of rest) {
+            try {
+              const res = await getEpisodeStreams(
+                details?.id.provider ?? selectedItem.id.provider,
+                details?.id.value ?? selectedItem.id.value,
+                ep.season,
+                ep.number,
+                details?.dubs?.map((x) => x.subject_id) ?? [],
+                { title, year, mediaType, autoSwitch: true },
+              )
+              const pool = [
+                ...res.releases,
+                ...res.alternatives.flatMap((a) => a.releases),
+              ]
+              const rel = bestRelease(pool, {
+                forDownload: true,
+                preferredQuality: choice.release.quality,
+                preferredLanguage: choice.release.language,
+                hasCaptions: res.subtitles.length > 0,
+              })
+              if (!rel) {
+                noteFailure()
+                continue
+              }
+              await startOne(ep, rel, pool, res.alternatives, res.served_id)
+            } catch {
+              noteFailure()
+            }
           }
-          if (!rel) {
-            skipped++
-            continue
-          }
-          await startDownload({
-            provider: rel.provider,
-            title,
-            is_series: ep.season > 0,
-            season: ep.season,
-            episode: ep.number,
-            release: rel,
-            cover_url: cover,
-          })
-          started++
-        } catch {
-          skipped++
+          void getDownloads().then(applyDownloads).catch(() => {})
+        })()
+      }
+    },
+    [
+      selectedItem,
+      details,
+      inTauri,
+      showToast,
+      downloadSheet,
+      selectedSeason,
+      selectedEpisode,
+      streams,
+      alternatives,
+      applyDownloads,
+    ],
+  )
+
+  // Play a finished download. A bunch episode carries the sorted
+  // completed queue; polling the player state auto-plays the next
+  // episode on ended / next_requested, and backing out (closed
+  // without ended) clears the queue.
+  const playDownloadAt = useCallback(
+    async (items: UiDownloadItem[], index: number) => {
+      const item = items[index]
+      if (!item) {
+        clearLocalQueue()
+        return
+      }
+      if (!item.path) {
+        clearLocalQueue()
+        showToast('Downloaded file not found')
+        return
+      }
+      const gen = ++localQueueGenRef.current
+      localQueueSeenActiveRef.current = false
+      setLocalQueue({ items, index, startedAt: Date.now() })
+      const next = items[index + 1]
+      const prev = items[index - 1]
+      try {
+        await playMedia({
+          player: 'builtin',
+          provider: 'moviebox',
+          subject_id: item.id,
+          title: item.title,
+          cover_url: item.cover_url,
+          media_type: item.is_series || item.season > 0 ? 'series' : 'movie',
+          year: null,
+          season: item.season,
+          episode: item.episode,
+          release: null,
+          direct_url: item.path,
+          subtitle_url: null,
+          auto_next: playerPrefs?.auto_next ?? true,
+          captions_enabled: playerPrefs?.captions_enabled ?? true,
+          caption_theme: playerPrefs?.caption_theme ?? 'default',
+          caption_size: playerPrefs?.caption_size ?? 100,
+          brightness: playerPrefs?.brightness ?? -1,
+          volume: playerPrefs?.volume ?? 1,
+          speed: playerPrefs?.speed ?? 1,
+          aspect: playerPrefs?.aspect ?? 'fit',
+          quality: playerPrefs?.quality ?? 'auto',
+          next_season: next?.season ?? null,
+          next_episode: next?.episode ?? null,
+          prev_season: prev?.season ?? null,
+          prev_episode: prev?.episode ?? null,
+        })
+        void refreshLibrary()
+      } catch (e) {
+        if (gen === localQueueGenRef.current) {
+          clearLocalQueue()
+          showToast(String(e))
         }
       }
-      if (started > 0) {
-        showToast(
-          started === 1
-            ? 'Added to Downloads'
-            : `Added ${started} episodes to Downloads${skipped ? ` · ${skipped} skipped` : ''}`,
-        )
-        setLibraryTab('downloads')
-      } else {
-        showToast('Could not start download — try another source')
-      }
-      void getDownloads().then(applyDownloads).catch(() => {})
     },
-    [selectedItem, details, inTauri, showToast, downloadSheet, selectedSeason, selectedEpisode],
+    [playerPrefs, showToast, refreshLibrary, clearLocalQueue],
   )
+
+  const handlePlayDownload = useCallback(
+    (item: UiDownloadItem, queue: UiDownloadItem[]) => {
+      const items = queue.length > 0 ? queue : [item]
+      const index = Math.max(
+        0,
+        items.findIndex((q) => q.id === item.id && q.path === item.path),
+      )
+      void playDownloadAt(items, index)
+    },
+    [playDownloadAt],
+  )
+
+  useEffect(() => {
+    if (!inTauri || !localQueue) return
+    const gen = localQueueGenRef.current
+    const { items, index, startedAt } = localQueue
+    const id = window.setInterval(() => {
+      void getPlayerState()
+        .then((st) => {
+          if (gen !== localQueueGenRef.current) return
+          // Ignore stale ended/closed from the previous player session
+          // until this one has actually been seen playing.
+          if (Date.now() - startedAt < 2000) return
+          if (!st.ended && !st.closed && !st.next_requested && !st.prev_requested) {
+            localQueueSeenActiveRef.current = true
+            return
+          }
+          if (!localQueueSeenActiveRef.current) return
+          if (st.next_requested || st.ended) {
+            if (index + 1 < items.length) void playDownloadAt(items, index + 1)
+            else clearLocalQueue()
+          } else if (st.prev_requested) {
+            if (index > 0) void playDownloadAt(items, index - 1)
+            else clearLocalQueue()
+          } else if (st.closed) {
+            clearLocalQueue()
+          }
+        })
+        .catch(() => {})
+    }, 1000)
+    return () => window.clearInterval(id)
+  }, [inTauri, localQueue, playDownloadAt, clearLocalQueue])
 
   // Scroll handler — drives the signature LEFT-SQUEEZING navbar + collapsing Detail bar
   const handleScroll = useCallback(() => {
@@ -1216,22 +1443,7 @@ export default function App() {
                 await refreshLibrary()
               })().catch((e) => showToast(String(e)))
             }}
-            onPlayLocalFile={(file) => {
-              void playMedia({
-                player: 'builtin',
-                provider: 'moviebox',
-                subject_id: file.path,
-                title: file.title,
-                cover_url: null,
-                media_type: file.category === 'Series' ? 'series' : 'movie',
-                year: null,
-                season: 0,
-                episode: 0,
-                release: null,
-                direct_url: file.path,
-                subtitle_url: null,
-              }).catch((e) => showToast(String(e)))
-            }}
+            onPlayDownload={handlePlayDownload}
             onDeleteLocalFile={(path) => {
               void deleteLocalFile(path)
                 .then(() => getDownloadedLibrary().then(setLocalFiles))
@@ -1322,7 +1534,7 @@ export default function App() {
           onExpand={() => setDockSqueezed(false)}
           onOpenSearch={() => setSearchOpen(true)}
           libraryBadge={
-            downloads.filter((d) => d.status.toLowerCase().startsWith('download')).length
+            downloads.filter((d) => /^(download|prepar|wait)/.test(d.status.toLowerCase())).length
           }
           hasTorrentPill={Boolean(bgTorrent)}
         />
@@ -1341,6 +1553,7 @@ export default function App() {
           }}
           onPlayReady={() => {
             if (!bgTorrent.streamUrl) return
+            clearLocalQueue()
             const bt = bgTorrent
             setBgTorrent(null)
             torrentProgressStore.setStatus(null)
@@ -1407,10 +1620,18 @@ export default function App() {
       {downloadSheet && selectedItem && (
         <DownloadSheet
           title={details?.title ?? selectedItem.title}
-          isSeries={(details?.seasons.length ?? 0) > 0}
+          isSeries={isSeriesMedia(details, selectedItem)}
           seasons={details?.seasons ?? []}
-          initialSeason={downloadSheet.season}
-          initialEpisode={downloadSheet.episode}
+          initialSeason={
+            isSeriesMedia(details, selectedItem)
+              ? Math.max(1, downloadSheet.season)
+              : downloadSheet.season
+          }
+          initialEpisode={
+            isSeriesMedia(details, selectedItem)
+              ? Math.max(1, downloadSheet.episode)
+              : downloadSheet.episode
+          }
           releases={[...(streams?.releases ?? []), ...alternatives.flatMap((a) => a.releases)]}
           releasesLoading={streamsLoading}
           captionsAvailable={(streams?.subtitles.length ?? 0) > 0}
