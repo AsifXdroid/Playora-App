@@ -17,6 +17,7 @@ import {
   deleteDownload,
   deleteLocalFile,
   downloadAppUpdate,
+  episodeLoadFailed,
   findAlternatives,
   getAddons,
   getDownloadedLibrary,
@@ -131,6 +132,77 @@ function saveSnapshot(key: string, items: CatalogItem[]) {
   } catch {
     // ignore quota errors
   }
+}
+
+/** Stable identity of a source row, shared with SourceFolding's spinner. */
+function releaseKeyOf(rel: Release): string {
+  return `${rel.provider}:${rel.filename}:${rel.size_bytes ?? 0}`
+}
+
+/** Plain progress words shown on Play the instant it is tapped. */
+function preparingLabel(rel: Release | null | undefined): string {
+  if (!rel) return 'Finding best source…'
+  if (rel.provider === 'fourkhdhub') return 'Checking 4KHDHub mirrors…'
+  if (isMagnetUrl(releaseBestUrl(rel))) return 'Finding peers…'
+  return 'Preparing…'
+}
+
+/**
+ * Next/prev episode in the order episodes are listed (season by
+ * season, crossing boundaries). Season 0 specials keep their listed
+ * place: if the current episode is S0, next is whatever follows it.
+ */
+function episodeNeighbours(
+  details: MediaDetails | null,
+  season: number,
+  episode: number,
+): { next: { season: number; episode: number } | null; prev: { season: number; episode: number } | null } {
+  const flat = (details?.seasons ?? []).flatMap((s) =>
+    s.episodes.map((e) => ({ season: e.season ?? s.number, episode: e.number })),
+  )
+  const i = flat.findIndex((e) => e.season === season && e.episode === episode)
+  if (i < 0) return { next: null, prev: null }
+  return { next: flat[i + 1] ?? null, prev: flat[i - 1] ?? null }
+}
+
+/**
+ * One streaming playback session: the player is open (or loading) for
+ * this title/episode and the frontend poll resolves next/prev/
+ * auto-next and playback failures inside the player. Mutable by
+ * design — the poll reads/writes it without re-rendering the app.
+ */
+interface PlaybackSession {
+  gen: number
+  season: number
+  episode: number
+  /** Last launch time; stale player flags are ignored right after it. */
+  startedAt: number
+  seenActive: boolean
+  resolving: boolean
+  /** Target that failed to load; in-player Retry re-runs exactly this. */
+  pendingTarget: { season: number; episode: number } | null
+  /** Retry counts only after the request flag was seen cleared. */
+  retryArmed: boolean
+  /** Playback-failure auto-fallbacks used for this episode (cap 5). */
+  failureAttempts: number
+  handledNextKey: string | null
+  handledPrevKey: string | null
+  handledEndedKey: string | null
+  handledFailedKey: string | null
+  handledRetryKey: string | null
+}
+
+interface PlayInternalOpts {
+  season?: number
+  episode?: number
+  /** Explicit streams for a target episode (null = load already failed). */
+  streamsOverride?: StreamsResponse | null
+  alternativesOverride?: SwitchCandidate[]
+  subtitleOverride?: string | null
+  /** Launch swaps inside the open player: torrent awaited, no bg pill. */
+  inPlayer?: boolean
+  /** new/advance = fresh session; fallback = same episode, keep attempts. */
+  sessionMode?: 'new' | 'advance' | 'fallback'
 }
 
 export default function App() {
@@ -256,7 +328,73 @@ export default function App() {
     season: number
     episode: number
     resumeSeconds: number | null
+    nextSeason: number | null
+    nextEpisode: number | null
+    prevSeason: number | null
+    prevEpisode: number | null
   } | null>(null)
+  // Instant Play feedback: set synchronously on the first tap, before
+  // any await, so Play/episode/source rows spin at once and duplicate
+  // taps are ignored while a launch is preparing.
+  const [playPreparing, setPlayPreparing] = useState<{
+    label: string
+    releaseKey: string | null
+  } | null>(null)
+  const playPreparingRef = useRef(false)
+
+  // Streaming playback session (next/prev/auto-next/failure fallback
+  // resolved inside the player). Refs + a generation state to run the
+  // poll effect; the session object itself is mutated by the poll.
+  const sessionRef = useRef<PlaybackSession | null>(null)
+  const sessionGenRef = useRef(0)
+  const [sessionGen, setSessionGen] = useState(0)
+  const endSession = useCallback(() => {
+    if (!sessionRef.current) return
+    sessionRef.current = null
+    setSessionGen(++sessionGenRef.current)
+  }, [])
+  const startSession = useCallback((season: number, episode: number) => {
+    const gen = ++sessionGenRef.current
+    sessionRef.current = {
+      gen,
+      season,
+      episode,
+      startedAt: Date.now(),
+      seenActive: false,
+      resolving: false,
+      pendingTarget: null,
+      retryArmed: false,
+      failureAttempts: 0,
+      handledNextKey: null,
+      handledPrevKey: null,
+      handledEndedKey: null,
+      handledFailedKey: null,
+      handledRetryKey: null,
+    }
+    setSessionGen(gen)
+  }, [])
+  // Same-episode relaunch (failure fallback): keep the session and its
+  // attempt count, just restart the stale-flag clock.
+  const touchSession = useCallback(
+    (season: number, episode: number) => {
+      const s = sessionRef.current
+      if (!s) {
+        startSession(season, episode)
+        return
+      }
+      s.season = season
+      s.episode = episode
+      s.startedAt = Date.now()
+      s.pendingTarget = null
+      s.retryArmed = false
+      s.handledNextKey = null
+      s.handledPrevKey = null
+      s.handledEndedKey = null
+      s.handledFailedKey = null
+      s.handledRetryKey = null
+    },
+    [startSession],
+  )
 
   const detailSeqRef = useRef(0)
   const playTriedRef = useRef<Set<string>>(new Set())
@@ -539,6 +677,7 @@ export default function App() {
   // Open Detail (consumes prefetch if started; lazy-loads sources only on demand)
   const openDetail = useCallback(
     async (item: CatalogItem, initialSeason?: number, initialEpisode?: number) => {
+      endSession()
       const seq = ++detailSeqRef.current
       setSelectedItem(item)
       setDetails(null)
@@ -594,16 +733,17 @@ export default function App() {
         if (seq === detailSeqRef.current) setDetailsLoading(false)
       }
     },
-    [inTauri, showToast],
+    [inTauri, showToast, endSession],
   )
 
   const closeDetail = useCallback(() => {
+    endSession()
     detailSeqRef.current++
     setSelectedItem(null)
     setSourcesSheetOpen(false)
     setDetailScrolled(false)
     setDockSqueezed(false)
-  }, [])
+  }, [endSession])
 
   // Fetch streams on demand (Play / Sources sheet)
   const loadStreams = useCallback(
@@ -716,15 +856,26 @@ export default function App() {
     if (!streams) void loadStreams(undefined, undefined, undefined, undefined, true)
   }, [loadStreams, streams])
 
-  // Play handler (supports direct streams and magnet torrents)
-  const handlePlay = useCallback(
-    async (pickedRelease?: Release) => {
-      if (!selectedItem || !inTauri) return
-      clearLocalQueue()
-      let activeStreams = streams
+  // Internal launch path. The guarded handlePlay entry below owns the
+  // instant-feedback state; the fallback cascade recurses in here so
+  // retries are never blocked by the duplicate-tap guard. In-player
+  // launches (next/prev/auto-next/failure fallback) reuse this with
+  // inPlayer: torrents are awaited and swapped inside the player
+  // instead of going to the background pill. Returns true when the
+  // player (or torrent pill / external app) took over.
+  const playInternalRef = useRef<
+    ((picked?: Release, opts?: PlayInternalOpts) => Promise<boolean>) | null
+  >(null)
+  const playInternal = useCallback(
+    async (pickedRelease?: Release, opts: PlayInternalOpts = {}): Promise<boolean> => {
+      if (!selectedItem || !inTauri) return false
+      const inPlayer = opts.inPlayer ?? false
+      let activeStreams =
+        opts.streamsOverride !== undefined ? opts.streamsOverride : streams
+      const activeAlternatives = opts.alternativesOverride ?? alternatives
       const allReleases = () => [
         ...(activeStreams?.releases ?? []),
-        ...alternatives.flatMap((a) => a.releases),
+        ...activeAlternatives.flatMap((a) => a.releases),
       ]
       let release =
         pickedRelease ??
@@ -733,78 +884,150 @@ export default function App() {
               hasCaptions: activeStreams.subtitles.length > 0,
             }) ?? undefined)
           : undefined)
-      if (!release) {
-        activeStreams = await loadStreams(undefined, undefined, undefined, undefined, true)
+      if (!release && opts.streamsOverride === undefined) {
+        activeStreams = await loadStreams(
+          undefined,
+          undefined,
+          opts.season,
+          opts.episode,
+          true,
+        )
         release = activeStreams
           ? (bestRelease(allReleases(), {
               hasCaptions: activeStreams.subtitles.length > 0,
             }) ?? undefined)
           : undefined
       }
-      if (release) playTriedRef.current.add(`${release.provider}:${release.filename}`)
       if (!release) {
-        showToast('No playable stream found')
-        setSourcesSheetOpen(true)
-        return
+        if (!inPlayer) {
+          showToast('No playable stream found')
+          setSourcesSheetOpen(true)
+        }
+        return false
+      }
+      playTriedRef.current.add(`${release.provider}:${release.filename}`)
+      if (!inPlayer) {
+        setPlayPreparing({
+          label: preparingLabel(release),
+          releaseKey: releaseKeyOf(release),
+        })
       }
       const rawUrl = releaseBestUrl(release)
       const isSeries = isSeriesMedia(details, selectedItem)
-      const se = isSeries ? Math.max(1, selectedSeason) : 0
-      const ep = isSeries ? Math.max(1, selectedEpisode) : 0
+      // Season 0 specials are real episodes; only movies are 0/0.
+      const se = isSeries ? (opts.season ?? selectedSeason) : 0
+      const ep = isSeries ? Math.max(1, opts.episode ?? selectedEpisode) : 0
+      const neighbours = isSeries
+        ? episodeNeighbours(details, se, ep)
+        : { next: null, prev: null }
       const hist = history.find(
         (h) =>
           h.subject_id === selectedItem.id.value &&
           h.season === se &&
           h.episode === ep,
       )
+      const altCand = activeAlternatives.find((a) => a.provider === release.provider)
+      const subUrl =
+        opts.subtitleOverride !== undefined ? opts.subtitleOverride : selectedSubtitleUrl
+      const baseReq = {
+        player: 'builtin',
+        provider: release.provider,
+        subject_id:
+          altCand?.details.id.value ??
+          activeStreams?.served_id ??
+          details?.id.value ??
+          selectedItem.id.value,
+        title: details?.title ?? selectedItem.title,
+        cover_url: details?.poster_url ?? selectedItem.poster_url,
+        media_type: isSeries
+          ? details?.media_type === 'anime' || selectedItem.media_type === 'anime'
+            ? 'anime'
+            : 'series'
+          : (details?.media_type ?? selectedItem.media_type),
+        year: details?.year ?? selectedItem.year,
+        season: se,
+        episode: ep,
+        resume_seconds: hist?.progress_seconds ?? null,
+        // Next/prev always passed: without them the player disables
+        // its next/previous buttons.
+        next_season: neighbours.next?.season ?? null,
+        next_episode: neighbours.next?.episode ?? null,
+        prev_season: neighbours.prev?.season ?? null,
+        prev_episode: neighbours.prev?.episode ?? null,
+        auto_next: playerPrefs?.auto_next ?? true,
+        captions_enabled: playerPrefs?.captions_enabled ?? true,
+        caption_theme: playerPrefs?.caption_theme ?? 'default',
+        caption_size: playerPrefs?.caption_size ?? 100,
+        brightness: playerPrefs?.brightness ?? -1,
+        volume: playerPrefs?.volume ?? 1,
+        speed: playerPrefs?.speed ?? 1,
+        aspect: playerPrefs?.aspect ?? 'fit',
+        quality: playerPrefs?.quality ?? 'auto',
+        all_releases: allReleases(),
+      }
+      const onLaunched = () => {
+        if (!inPlayer) setSourcesSheetOpen(false)
+        const mode = opts.sessionMode ?? (inPlayer ? 'advance' : 'new')
+        if (mode === 'fallback') touchSession(se, ep)
+        else startSession(se, ep)
+        void refreshLibrary()
+      }
       try {
-        let directUrl: string | null = null
-        let subUrl = selectedSubtitleUrl
         if (isMagnetUrl(rawUrl) && rawUrl) {
+          if (inPlayer) {
+            // Torrent best inside the player: wait for peers here
+            // (player already shows loading), then swap the stream
+            // in place — no background pill, stays landscape.
+            const info = await startTorrentStream(rawUrl, {
+              fileIdx: release.file_idx ?? null,
+              season: se || null,
+              episode: ep || null,
+              resumeSeconds: hist?.progress_seconds ?? null,
+            })
+            await playMedia({
+              ...baseReq,
+              release: null,
+              direct_url: info.stream_url,
+              subtitle_url: subUrl ?? info.subtitle_url,
+            })
+            onLaunched()
+            return true
+          }
           const onWifi = await isWifiConnected().catch(() => true)
           if (!onWifi) {
             await openMagnet(rawUrl)
             showToast('Opened torrent in external app (mobile data)')
-            return
+            setSourcesSheetOpen(false)
+            return true
           }
-          const tTitle = details?.title ?? selectedItem.title
-          const altCand = alternatives.find((a) => a.provider === release.provider)
-          const tProvider = release.provider
-          const tSubjectId =
-            altCand?.details.id.value ??
-            activeStreams?.served_id ??
-            details?.id.value ??
-            selectedItem.id.value
-          const tCover = details?.poster_url ?? selectedItem.poster_url
-          const tType = isSeries
-            ? details?.media_type === 'anime' || selectedItem.media_type === 'anime'
-              ? 'anime'
-              : 'series'
-            : (details?.media_type ?? selectedItem.media_type)
-          const tYear = details?.year ?? selectedItem.year
-          const tResume = hist?.progress_seconds ?? null
           // Move torrent startup into background pill immediately so user can keep browsing!
           setBgTorrent({
-            title: tTitle,
+            title: baseReq.title,
             ready: false,
             streamUrl: null,
             subtitleUrl: subUrl,
-            provider: tProvider,
-            subjectId: tSubjectId,
-            coverUrl: tCover,
-            mediaType: tType,
-            year: tYear,
+            provider: release.provider,
+            subjectId: baseReq.subject_id,
+            coverUrl: baseReq.cover_url,
+            mediaType: baseReq.media_type,
+            year: baseReq.year,
             season: se,
             episode: ep,
-            resumeSeconds: tResume,
+            resumeSeconds: hist?.progress_seconds ?? null,
+            nextSeason: neighbours.next?.season ?? null,
+            nextEpisode: neighbours.next?.episode ?? null,
+            prevSeason: neighbours.prev?.season ?? null,
+            prevEpisode: neighbours.prev?.episode ?? null,
           })
+          setSourcesSheetOpen(false)
           showToast('Searching in the background…')
           const gen = ++torrentGenRef.current
+          const tSubjectId = baseReq.subject_id
           void startTorrentStream(rawUrl, {
             fileIdx: release.file_idx ?? null,
             season: se || null,
             episode: ep || null,
-            resumeSeconds: tResume,
+            resumeSeconds: hist?.progress_seconds ?? null,
           })
             .then((info) => {
               if (gen !== torrentGenRef.current) return
@@ -834,55 +1057,30 @@ export default function App() {
                 showToast(String(err))
               }
             })
-          return
+          return true
         }
-        const altCand = alternatives.find((a) => a.provider === release.provider)
         await playMedia({
-          player: 'builtin',
-          provider: release.provider,
-          subject_id:
-            altCand?.details.id.value ??
-            activeStreams?.served_id ??
-            details?.id.value ??
-            selectedItem.id.value,
-          title: details?.title ?? selectedItem.title,
-          cover_url: details?.poster_url ?? selectedItem.poster_url,
-          media_type: isSeries
-            ? details?.media_type === 'anime' || selectedItem.media_type === 'anime'
-              ? 'anime'
-              : 'series'
-            : (details?.media_type ?? selectedItem.media_type),
-          year: details?.year ?? selectedItem.year,
-          season: se,
-          episode: ep,
-          release: directUrl ? null : release,
-          direct_url: directUrl,
+          ...baseReq,
+          release,
+          direct_url: null,
           subtitle_url: subUrl,
-          resume_seconds: hist?.progress_seconds ?? null,
-          auto_next: playerPrefs?.auto_next ?? true,
-          captions_enabled: playerPrefs?.captions_enabled ?? true,
-          caption_theme: playerPrefs?.caption_theme ?? 'default',
-          caption_size: playerPrefs?.caption_size ?? 100,
-          brightness: playerPrefs?.brightness ?? -1,
-          volume: playerPrefs?.volume ?? 1,
-          speed: playerPrefs?.speed ?? 1,
-          aspect: playerPrefs?.aspect ?? 'fit',
-          quality: playerPrefs?.quality ?? 'auto',
-          all_releases: allReleases(),
         })
-        void refreshLibrary()
+        onLaunched()
+        return true
       } catch (e) {
         // Never a dead error: fall back to the next working source.
         const next = rankReleases(allReleases(), {
           hasCaptions: (activeStreams?.subtitles.length ?? 0) > 0,
         }).find((r) => !playTriedRef.current.has(`${r.release.provider}:${r.release.filename}`))
         if (next && playTriedRef.current.size < 5) {
-          showToast(`Switched to ${providerLabel(next.release.provider)}`)
-          setSwitchNote(`Switched to ${providerLabel(next.release.provider)}`)
-          void handlePlayRef.current?.(next.release)
-        } else {
-          showToast(String(e))
+          if (!inPlayer) {
+            showToast(`Switched to ${providerLabel(next.release.provider)}`)
+            setSwitchNote(`Switched to ${providerLabel(next.release.provider)}`)
+          }
+          return (await playInternalRef.current?.(next.release, opts)) ?? false
         }
+        if (!inPlayer) showToast(String(e))
+        return false
       }
     },
     [
@@ -899,11 +1097,320 @@ export default function App() {
       loadStreams,
       showToast,
       refreshLibrary,
+      startSession,
+      touchSession,
+    ],
+  )
+  playInternalRef.current = playInternal
+
+  // Play entry (direct streams and magnet torrents). The preparing
+  // guard + label are set synchronously on the first tap, before any
+  // await: Play spins instantly and duplicate taps do nothing. The
+  // sources sheet stays open while preparing; playInternal closes it
+  // on a successful launch and leaves it open on final failure.
+  const handlePlay = useCallback(
+    async (pickedRelease?: Release) => {
+      if (!selectedItem || !inTauri) return
+      if (playPreparingRef.current) return
+      playPreparingRef.current = true
+      clearLocalQueue()
+      endSession()
+      const initial =
+        pickedRelease ??
+        (streams
+          ? (bestRelease(
+              [...streams.releases, ...alternatives.flatMap((a) => a.releases)],
+              { hasCaptions: streams.subtitles.length > 0 },
+            ) ?? undefined)
+          : undefined)
+      setPlayPreparing({
+        label: preparingLabel(initial),
+        releaseKey: initial ? releaseKeyOf(initial) : null,
+      })
+      try {
+        await playInternal(pickedRelease, { sessionMode: 'new' })
+      } finally {
+        playPreparingRef.current = false
+        setPlayPreparing(null)
+      }
+    },
+    [
+      selectedItem,
+      inTauri,
+      streams,
+      alternatives,
+      playInternal,
       clearLocalQueue,
+      endSession,
     ],
   )
 
   handlePlayRef.current = handlePlay
+
+  // Fresh streams + alternatives for one episode, alternatives awaited
+  // with an 8s race so a slow provider can't stall an in-player
+  // next/prev. Late alternatives still merge into the sheet state.
+  const loadEpisodePool = useCallback(
+    async (se: number, ep: number) => {
+      setSelectedSeason(se)
+      setSelectedEpisode(ep)
+      setStreams(null)
+      setAlternatives([])
+      const cleanAlts = (alts: SwitchCandidate[]) =>
+        alts
+          .map((a) => ({ ...a, releases: withoutPreviews(a.releases) }))
+          .filter((a) => a.releases.length > 0)
+      const altPromise = findAlternatives(
+        details?.title ?? selectedItem?.title ?? '',
+        details?.year ?? selectedItem?.year ?? null,
+        details?.media_type ?? selectedItem?.media_type ?? 'series',
+        se,
+        ep,
+      ).catch(() => [] as SwitchCandidate[])
+      void altPromise.then((alts) => {
+        const s = sessionRef.current
+        const matches =
+          s &&
+          ((s.season === se && s.episode === ep) ||
+            (s.pendingTarget?.season === se && s.pendingTarget?.episode === ep))
+        if (!matches) return
+        setAlternatives((prev) => {
+          const merged = [...prev]
+          for (const a of cleanAlts(alts)) {
+            const i = merged.findIndex((x) => x.provider === a.provider)
+            if (i >= 0) merged[i] = a
+            else merged.push(a)
+          }
+          return merged
+        })
+      })
+      const altTimeout = new Promise<SwitchCandidate[]>((resolve) => {
+        window.setTimeout(() => resolve([]), 8000)
+      })
+      const [res, altsRaw] = await Promise.all([
+        loadStreams(selectedItem ?? undefined, details, se, ep, false),
+        Promise.race([altPromise, altTimeout]),
+      ])
+      const alts = cleanAlts(altsRaw)
+      for (const a of res?.alternatives ?? []) {
+        if (a.provider === res?.served_by) continue
+        const clean = { ...a, releases: withoutPreviews(a.releases) }
+        if (clean.releases.length === 0) continue
+        if (!alts.some((x) => x.provider === clean.provider)) alts.push(clean)
+      }
+      setAlternatives(alts)
+      const pool = [...(res?.releases ?? []), ...alts.flatMap((a) => a.releases)]
+      return { res, alts, pool }
+    },
+    [selectedItem, details, loadStreams],
+  )
+
+  // Resolve a target episode and swap it into the open player.
+  // resetTried: new episode / manual Retry start with a clean slate;
+  // playback-failure fallback keeps the tried set so it moves on to
+  // the next untried source. On failure the player shows the error
+  // (episodeLoadFailed) and pendingTarget keeps the target for Retry.
+  const resolveInPlayer = useCallback(
+    async (
+      target: { season: number; episode: number },
+      session: PlaybackSession,
+      resetTried: boolean,
+    ) => {
+      session.resolving = true
+      session.pendingTarget = target
+      session.retryArmed = false
+      const sameEpisode =
+        target.season === session.season && target.episode === session.episode
+      try {
+        if (resetTried) {
+          playTriedRef.current = new Set()
+          session.failureAttempts = 0
+        }
+        const { res, alts, pool } = await loadEpisodePool(target.season, target.episode)
+        // Session ended/replaced while loading (backed out, new play):
+        // do not relaunch the player behind the user's back.
+        if (sessionRef.current !== session) return
+        const best = bestRelease(
+          pool.filter(
+            (r) => !playTriedRef.current.has(`${r.provider}:${r.filename}`),
+          ),
+          { hasCaptions: (res?.subtitles.length ?? 0) > 0 },
+        )
+        if (!best) throw new Error('no-source')
+        const subtitle = res?.subtitles[0]?.url ?? null
+        setSelectedSubtitleUrl(subtitle)
+        const ok = await playInternal(best, {
+          season: target.season,
+          episode: target.episode,
+          streamsOverride: res,
+          alternativesOverride: alts,
+          subtitleOverride: subtitle,
+          inPlayer: true,
+          sessionMode: sameEpisode ? 'fallback' : 'advance',
+        })
+        if (!ok) throw new Error('launch-failed')
+        session.pendingTarget = null
+      } catch {
+        if (sessionRef.current !== session) return
+        // Plain words only — never a raw player error code. The
+        // session + pending target stay so in-player Retry re-runs
+        // this exact target (fresh, tried set cleared).
+        void episodeLoadFailed(
+          sameEpisode
+            ? 'No working source found for this episode. Check your connection and try again.'
+            : `No working source found for S${target.season} E${target.episode}. Check your connection and try again.`,
+        ).catch(() => {})
+      } finally {
+        session.resolving = false
+      }
+    },
+    [loadEpisodePool, playInternal],
+  )
+
+  // Playback failed inside the player (e.g. HTTP 403 at 00:00): the
+  // player stays open showing "Trying another source…". Fresh
+  // re-resolve, then best untried release/provider, launched in place.
+  // After 5 failed fallbacks the player gets the plain error + Retry.
+  const fallbackCurrentEpisode = useCallback(
+    async (session: PlaybackSession) => {
+      if (session.failureAttempts >= 5) {
+        session.pendingTarget = { season: session.season, episode: session.episode }
+        session.retryArmed = false
+        void episodeLoadFailed(
+          'No working source found for this episode. Check your connection and try again.',
+        ).catch(() => {})
+        return
+      }
+      session.failureAttempts++
+      await resolveInPlayer(
+        { season: session.season, episode: session.episode },
+        session,
+        false,
+      )
+    },
+    [resolveInPlayer],
+  )
+
+  // Latest closures for the session poll (interval stays stable).
+  const sessionActionsRef = useRef({
+    resolveInPlayer,
+    fallbackCurrentEpisode,
+    neighbours: (se: number, ep: number) => episodeNeighbours(details, se, ep),
+    autoNext: true,
+  })
+  sessionActionsRef.current = {
+    resolveInPlayer,
+    fallbackCurrentEpisode,
+    neighbours: (se: number, ep: number) => episodeNeighbours(details, se, ep),
+    autoNext: playerPrefs?.auto_next ?? true,
+  }
+
+  // Streaming session poll: next/prev/auto-next and playback failures
+  // are resolved inside the player (stays landscape, never bounces to
+  // the detail page). Ends when the player is closed, the detail is
+  // closed, or a new play replaces it.
+  useEffect(() => {
+    if (!inTauri || !sessionRef.current) return
+    const gen = sessionGen
+    const tick = async () => {
+      const s = sessionRef.current
+      if (!s || s.gen !== gen) return
+      let st
+      try {
+        st = await getPlayerState()
+      } catch {
+        return
+      }
+      if (sessionRef.current !== s) return
+      const now = Date.now()
+      const age = now - s.startedAt
+      // Re-arm handled flags once the player reports them cleared.
+      if (!st.next_requested) s.handledNextKey = null
+      if (!st.prev_requested) s.handledPrevKey = null
+      if (!st.ended) s.handledEndedKey = null
+      if (!st.playback_failed) s.handledFailedKey = null
+      if (!st.next_requested && !st.prev_requested) {
+        s.handledRetryKey = null
+        if (s.pendingTarget) s.retryArmed = true
+      }
+      if (
+        st.position_seconds > 0 ||
+        (!st.ended &&
+          !st.closed &&
+          !st.next_requested &&
+          !st.prev_requested &&
+          !st.playback_failed)
+      ) {
+        s.seenActive = true
+      }
+      if (s.resolving) {
+        // Backing out mid-resolve ends the session; resolveInPlayer
+        // checks the session before relaunching.
+        if (st.closed && (s.seenActive || age > 2500)) endSession()
+        return
+      }
+      const actions = sessionActionsRef.current
+      // Playback failure first, even before seen-active (403 at
+      // 00:00). Only a short grace for the flag reset on new intent;
+      // the handled key is per-launch so a relaunch failing again is
+      // a new occurrence.
+      if (st.playback_failed && age > 700) {
+        const key = `failed:${s.startedAt}`
+        if (s.handledFailedKey !== key) {
+          s.handledFailedKey = key
+          void actions.fallbackCurrentEpisode(s)
+          return
+        }
+        // Already handled for this launch: fall through so an
+        // in-player Retry (request flag) still gets through even if
+        // the failure flag stays set in the error state.
+      }
+      // Ignore stale next/prev/ended/closed flags right after launch.
+      if (age < 2000) return
+      // In-player Retry re-sets the request flag: re-run the pending
+      // target fresh (tried set cleared inside resolveInPlayer).
+      if (s.pendingTarget && s.retryArmed && (st.next_requested || st.prev_requested)) {
+        const key = `retry:${s.pendingTarget.season}:${s.pendingTarget.episode}:${s.startedAt}`
+        if (s.handledRetryKey !== key) {
+          s.handledRetryKey = key
+          void actions.resolveInPlayer(s.pendingTarget, s, true)
+        }
+        return
+      }
+      if (st.next_requested) {
+        const target = actions.neighbours(s.season, s.episode).next
+        const key = `next:${s.season}:${s.episode}:${s.startedAt}`
+        if (target && s.handledNextKey !== key) {
+          s.handledNextKey = key
+          void actions.resolveInPlayer(target, s, true)
+          return
+        }
+      }
+      if (st.prev_requested) {
+        const target = actions.neighbours(s.season, s.episode).prev
+        const key = `prev:${s.season}:${s.episode}:${s.startedAt}`
+        if (target && s.handledPrevKey !== key) {
+          s.handledPrevKey = key
+          void actions.resolveInPlayer(target, s, true)
+          return
+        }
+      }
+      if (st.ended && actions.autoNext) {
+        const target = actions.neighbours(s.season, s.episode).next
+        const key = `ended:${s.season}:${s.episode}:${s.startedAt}`
+        if (target && s.handledEndedKey !== key) {
+          s.handledEndedKey = key
+          void actions.resolveInPlayer(target, s, true)
+          return
+        }
+      }
+      if (st.closed && (s.seenActive || age > 2500)) {
+        endSession()
+      }
+    }
+    const id = window.setInterval(() => void tick(), 1000)
+    return () => window.clearInterval(id)
+  }, [inTauri, sessionGen, endSession])
 
   // Resume from history
   const handleResumeHistory = useCallback(
@@ -1111,6 +1618,7 @@ export default function App() {
   // without ended) clears the queue.
   const playDownloadAt = useCallback(
     async (items: UiDownloadItem[], index: number) => {
+      endSession()
       const item = items[index]
       if (!item) {
         clearLocalQueue()
@@ -1162,7 +1670,7 @@ export default function App() {
         }
       }
     },
-    [playerPrefs, showToast, refreshLibrary, clearLocalQueue],
+    [playerPrefs, showToast, refreshLibrary, clearLocalQueue, endSession],
   )
 
   const handlePlayDownload = useCallback(
@@ -1315,6 +1823,7 @@ export default function App() {
             alternativesLoading={alternativesLoading}
             selectedSubtitleUrl={selectedSubtitleUrl}
             torrentStatus={torrentStatus}
+            playPreparing={playPreparing}
             onSelectEpisode={(se, ep) => {
               setSelectedSeason(se)
               setSelectedEpisode(ep)
@@ -1554,6 +2063,7 @@ export default function App() {
           onPlayReady={() => {
             if (!bgTorrent.streamUrl) return
             clearLocalQueue()
+            endSession()
             const bt = bgTorrent
             setBgTorrent(null)
             torrentProgressStore.setStatus(null)
@@ -1571,6 +2081,10 @@ export default function App() {
               direct_url: bt.streamUrl,
               subtitle_url: bt.subtitleUrl,
               resume_seconds: bt.resumeSeconds,
+              next_season: bt.nextSeason,
+              next_episode: bt.nextEpisode,
+              prev_season: bt.prevSeason,
+              prev_episode: bt.prevEpisode,
               auto_next: playerPrefs?.auto_next ?? true,
               captions_enabled: playerPrefs?.captions_enabled ?? true,
               caption_theme: playerPrefs?.caption_theme ?? 'default',
@@ -1578,10 +2092,13 @@ export default function App() {
               brightness: playerPrefs?.brightness ?? -1,
               volume: playerPrefs?.volume ?? 1,
               speed: playerPrefs?.speed ?? 1,
-          aspect: playerPrefs?.aspect ?? 'fit',
+              aspect: playerPrefs?.aspect ?? 'fit',
               quality: playerPrefs?.quality ?? 'auto',
             })
-              .then(() => refreshLibrary())
+              .then(() => {
+                startSession(bt.season, bt.episode)
+                return refreshLibrary()
+              })
               .catch((e) => showToast(String(e)))
           }}
           onStop={() => {
