@@ -930,7 +930,7 @@ export default function App() {
       const subUrl =
         opts.subtitleOverride !== undefined ? opts.subtitleOverride : selectedSubtitleUrl
       const baseReq = {
-        player: 'builtin',
+        player: settings?.default_player ?? 'builtin',
         provider: release.provider,
         subject_id:
           altCand?.details.id.value ??
@@ -1636,7 +1636,7 @@ export default function App() {
       const prev = items[index - 1]
       try {
         await playMedia({
-          player: 'builtin',
+          player: settings?.default_player ?? 'builtin',
           provider: 'moviebox',
           subject_id: item.id,
           title: item.title,
@@ -2068,7 +2068,7 @@ export default function App() {
             setBgTorrent(null)
             torrentProgressStore.setStatus(null)
             void playMedia({
-              player: 'builtin',
+              player: settings?.default_player ?? 'builtin',
               provider: bt.provider,
               subject_id: bt.subjectId,
               title: bt.title,
