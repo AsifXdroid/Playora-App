@@ -126,6 +126,18 @@ html[data-player-transparent="true"] .linear-canvas > :not([data-builtin-player=
      is pure memory cost when nothing is animating. */
 }
 
+/* Solid fallback for not-yet-ready glass hosts (first paint, and the
+   permanent look without WebGL2): rim shadow only, NO live backdrop
+   blur. Dozens of simultaneous backdrop-filters over scrolling content
+   is what hung phones; the component fallback classes bring the
+   semi-opaque solid tint instead. */
+[data-glass-host]:not([data-glass-ready]) {
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 1px 0 rgba(0, 0, 0, 0.35),
+    0 8px 24px -6px rgba(0, 0, 0, 0.5);
+}
+
 /* Directional specular bezel border (1px stroke only via mask-composite) */
 .liquid-glass::before {
   content: '';
@@ -432,7 +444,6 @@ html[data-player-transparent="true"] .linear-canvas > :not([data-builtin-player=
   --page-slide-dur: 250ms;
   --page-fade-dur: 250ms;
   --page-slide-distance: 8px;
-  --page-blur: 3px;
   --page-stagger: 0ms;
   --page-exit-enabled: 1;
   --page-slide-ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -514,9 +525,10 @@ html[data-player-transparent="true"] .linear-canvas > :not([data-builtin-player=
 
 /* ── transitions.dev 08 page side-by-side ───────────────────
    Sliding between two full pages that live side-by-side
-   (list ↔ detail). Wired via PAGE_TRANSITION in App.tsx with
-   the same values (250ms, 8px, 3px cross-blur); the classes
-   stay available for plain-DOM surfaces. */
+   (list ↔ detail): slide + fade only, NO filter blur — a
+   whole-page blur re-rasterizes every frame and hangs phones.
+   The live navigation uses PAGE_VARIANTS in App.tsx with the
+   same values; these classes stay for plain-DOM surfaces. */
 .t-page-slide {
   position: relative;
 }
@@ -532,19 +544,16 @@ html[data-player-transparent="true"] .linear-canvas > :not([data-builtin-player=
   opacity: 0;
   pointer-events: none;
   transform: translateX(calc(var(--t-page-from-x, 0px) * var(--page-exit-enabled)));
-  filter: blur(calc(var(--page-blur) * var(--page-exit-enabled)));
   transition:
     opacity   var(--page-fade-dur)  var(--page-fade-ease),
-    transform var(--page-slide-dur) var(--page-slide-ease),
-    filter    var(--page-slide-dur) var(--page-slide-ease);
-  will-change: opacity, transform, filter;
+    transform var(--page-slide-dur) var(--page-slide-ease);
+  will-change: opacity, transform;
 }
 .t-page-slide[data-page="1"] .t-page[data-page-id="1"],
 .t-page-slide[data-page="2"] .t-page[data-page-id="2"] {
   opacity: 1;
   pointer-events: auto;
   transform: translateX(0);
-  filter: blur(0);
   transition-delay: var(--page-stagger);
 }
 @media (prefers-reduced-motion: reduce) {
@@ -695,4 +704,156 @@ html[data-player-transparent="true"] .linear-canvas > :not([data-builtin-player=
 @media (prefers-reduced-motion: reduce) {
   .t-digit-group .t-digit { animation: none !important; }
   .t-digit-group .t-digit-old { display: none; }
+}
+
+/* ============================================================================
+   BitChord-inspired Material Dark Surface System (low-spec friendly)
+   - Layered translucent dark surfaces + crisp 1px inner highlights
+   - Dynamic poster-driven hero tint via --hero-tint (R, G, B)
+   - Zero backdrop-filter on scrolling cards; blur only on static chrome
+     when data-perf="balanced". On data-perf="low", ALL backdrop blurs
+     collapse to zero GPU cost.
+   ============================================================================ */
+:root {
+  --bc-bg: #08090c;
+  --bc-surface-1: rgba(20, 22, 29, 0.86);
+  --bc-surface-2: rgba(28, 31, 41, 0.9);
+  --bc-surface-solid: #14161d;
+  --bc-border: rgba(255, 255, 255, 0.09);
+  --bc-highlight: rgba(255, 255, 255, 0.14);
+  --bc-blur: 0px; /* fake glass only: no live blur anywhere */
+  --hero-tint: 124, 132, 236;
+}
+
+[data-perf='low'] {
+  --bc-surface-1: rgba(18, 20, 26, 0.96);
+  --bc-surface-2: rgba(24, 27, 35, 0.98);
+  --bc-blur: 0px;
+}
+
+[data-perf='low'] *,
+[data-perf='low'] *::before,
+[data-perf='low'] *::after {
+}
+
+[data-perf='low'] .poster-shimmer {
+  animation: none !important;
+}
+
+.bc-surface {
+  background: var(--bc-surface-1);
+  border: 1px solid var(--bc-border);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.06);
+}
+
+.bc-nav-pill {
+  background: rgba(18, 20, 27, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.1),
+    0 10px 28px rgba(0, 0, 0, 0.42);
+}
+
+[data-perf='low'] .bc-nav-pill {
+  background: rgba(18, 20, 27, 0.97);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.08);
+}
+
+/* Cheap dynamic artwork-tinted hero wash (no live blur!) */
+.bc-hero-tint {
+  background:
+    radial-gradient(ellipse 95% 65% at 50% 0%, rgba(var(--hero-tint), 0.34) 0%, rgba(var(--hero-tint), 0.1) 48%, transparent 78%),
+    linear-gradient(180deg, rgba(var(--hero-tint), 0.14) 0%, #08090c 68%);
+}
+
+/* Offscreen poster cards skip layout/paint on low-RAM Android devices */
+.cv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: 150px 225px;
+}
+
+/* Open UI: Neuecast (1255459263) slim sticky bar shown when scrolling Detail */
+.bc-sticky-bar {
+  background: rgba(10, 11, 16, 0.88);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
+}
+
+[data-perf='low'] .bc-sticky-bar {
+  background: #101218;
+}
+
+/* Open UI: Apple TV (1060580978) zero-shift + -> checkmark morph */
+.bc-morph-line {
+  transition: transform 0.26s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.16s ease;
+  transform-origin: center;
+}
+.bc-watchlist-btn.is-saved .bc-morph-plus {
+  transform: scale(0) rotate(90deg);
+  opacity: 0;
+}
+.bc-watchlist-btn .bc-morph-check {
+  transform: scale(0.4) rotate(-35deg);
+  opacity: 0;
+}
+.bc-watchlist-btn.is-saved .bc-morph-check {
+  transform: scale(1) rotate(0deg);
+  opacity: 1;
+}
+
+/* Open UI: SqueezingDock pill + Must accordion + hidden scrollbars */
+.bc-dock-pill {
+  background: rgba(16, 18, 25, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 10px 30px rgba(0, 0, 0, 0.5);
+}
+
+[data-perf='low'] .bc-dock-pill {
+  background: #14161e;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.accordion-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.accordion-body.open {
+  grid-template-rows: 1fr;
+}
+.accordion-inner {
+  overflow: hidden;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  scrollbar-width: none;
+}
+
+/* Fake glass (KWGT-screenshot look, zero extra load): translucent dark
+   fill + 1px light border + soft inner top highlight. Floating surfaces
+   only — pill, search circle, sheets, menus, toasts, torrent pill.
+   Never list items/cards. No backdrop-filter anywhere in the app. */
+.bc-glass {
+  background: rgba(18, 20, 27, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.10),
+    0 18px 44px rgba(0, 0, 0, 0.55);
+}
+
+/* Search pops out of the search circle (grow from bottom-right) */
+@keyframes bc-search-pop {
+  from { opacity: 0; transform: scale(0.92) translateY(14px); transform-origin: 92% 100%; }
+  to { opacity: 1; transform: scale(1) translateY(0); transform-origin: 92% 100%; }
+}
+.bc-search-pop { animation: bc-search-pop 0.24s cubic-bezier(0.22, 1, 0.36, 1); }
+
+@keyframes bc-sheet-up {
+  from { opacity: 0; transform: translateY(18px); }
+  to { opacity: 1; transform: translateY(0); }
 }

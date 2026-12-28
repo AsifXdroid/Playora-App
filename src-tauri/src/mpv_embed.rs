@@ -132,25 +132,41 @@ unsafe impl Send for LibMpv {}
 unsafe impl Sync for LibMpv {}
 
 fn candidate_libmpv_paths() -> Vec<PathBuf> {
+    const NAMES: &[&str] = &["libmpv.so.2", "libmpv.so.1", "libmpv.so"];
     let mut out = Vec::new();
+    let push_dir = |out: &mut Vec<PathBuf>, dir: &std::path::Path| {
+        for name in NAMES {
+            out.push(dir.join(name));
+        }
+    };
     if let Ok(mpv_path) = std::env::var("MOVIEBOX_MPV_PATH") {
         let p = PathBuf::from(mpv_path);
         if let Some(dir) = p.parent() {
-            out.push(dir.join("lib").join("libmpv.so.2"));
-            out.push(dir.join("libmpv.so.2"));
+            push_dir(&mut out, &dir.join("lib"));
+            push_dir(&mut out, dir);
             if let Some(parent) = dir.parent() {
-                out.push(parent.join("lib").join("libmpv.so.2"));
+                push_dir(&mut out, &parent.join("lib"));
             }
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            out.push(dir.join("lib").join("libmpv.so.2"));
-            out.push(dir.join("resources").join("mpv").join("lib").join("libmpv.so.2"));
+            // Tauri Linux AppImage resource layouts (usr/bin/moviebox-ui -> usr/lib/<productName>/mpv/lib)
+            if let Some(prefix) = dir.parent() {
+                push_dir(&mut out, &prefix.join("lib").join("Playora").join("mpv").join("lib"));
+                push_dir(
+                    &mut out,
+                    &prefix.join("lib").join("moviebox-ui").join("mpv").join("lib"),
+                );
+            }
+            push_dir(&mut out, &dir.join("resources").join("mpv").join("lib"));
+            push_dir(&mut out, &dir.join("mpv").join("lib"));
+            push_dir(&mut out, &dir.join("lib"));
         }
     }
-    out.push(PathBuf::from("libmpv.so.2"));
-    out.push(PathBuf::from("libmpv.so"));
+    for name in NAMES {
+        out.push(PathBuf::from(name));
+    }
     out
 }
 
@@ -158,20 +174,29 @@ impl LibMpv {
     fn load() -> Result<&'static Self, String> {
         static LIB: OnceLock<Result<LibMpv, String>> = OnceLock::new();
         let res = LIB.get_or_init(|| unsafe {
-            let mut last_err = String::from("libmpv.so.2 not found");
+            let mut errors = Vec::new();
             let mut loaded = None;
             for path in candidate_libmpv_paths() {
                 match libloading::Library::new(&path) {
                     Ok(lib) => {
+                        eprintln!("[mpv_embed] loaded libmpv from {}", path.display());
                         loaded = Some(lib);
                         break;
                     }
                     Err(e) => {
-                        last_err = format!("{}: {e}", path.display());
+                        errors.push(format!("{}: {e}", path.display()));
                     }
                 }
             }
-            let lib = loaded.ok_or(last_err)?;
+            let lib = loaded.ok_or_else(|| {
+                let msg = if errors.is_empty() {
+                    "libmpv not found".to_string()
+                } else {
+                    format!("libmpv not found ({})", errors.join("; "))
+                };
+                eprintln!("[mpv_embed] {msg}");
+                msg
+            })?;
 
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {{

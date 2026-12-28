@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
-use moviebox_tui::config;
+use playora_core::config;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "android")]
 use tauri::Manager;
@@ -128,27 +128,35 @@ pub struct UpdateSettings {
 }
 
 #[tauri::command]
-pub fn get_update_settings() -> UpdateSettings {
-    let cfg = config::load();
-    UpdateSettings {
-        auto_update: cfg.auto_update,
-        last_update_check: cfg.last_update_check,
-    }
+pub async fn get_update_settings() -> Result<UpdateSettings, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = config::load();
+        UpdateSettings {
+            auto_update: cfg.auto_update,
+            last_update_check: cfg.last_update_check,
+        }
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-pub fn save_update_settings(auto_update: bool) -> Result<UpdateSettings, String> {
-    let cfg = config::update(|cfg| {
-        cfg.auto_update = auto_update;
-    });
-    Ok(UpdateSettings {
-        auto_update: cfg.auto_update,
-        last_update_check: cfg.last_update_check,
+pub async fn save_update_settings(auto_update: bool) -> Result<UpdateSettings, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = config::update(|cfg| {
+            cfg.auto_update = auto_update;
+        });
+        UpdateSettings {
+            auto_update: cfg.auto_update,
+            last_update_check: cfg.last_update_check,
+        }
     })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 pub(crate) fn github_client() -> Result<reqwest::Client, String> {
-    moviebox_tui::net::http_client_builder_base()
+    playora_core::net::http_client_builder_base()
         .user_agent("Playora")
         .timeout(std::time::Duration::from_secs(30))
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -162,7 +170,7 @@ pub(crate) fn github_client() -> Result<reqwest::Client, String> {
 /// fails a truly stalled connection — 60s with no bytes at all — while
 /// a slow-but-moving download is allowed to finish.
 pub(crate) fn github_download_client() -> Result<reqwest::Client, String> {
-    moviebox_tui::net::http_client_builder_base()
+    playora_core::net::http_client_builder_base()
         .user_agent("Playora")
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(60))
@@ -427,7 +435,9 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
             None,
             None,
             "manual_release".to_string(),
-            newer && !cfg!(target_os = "android") && release_url.is_some(),
+            // No asset for this platform in the latest release (e.g. a
+            // mobile-only release): never offer the update here.
+            false,
         ),
     };
 
@@ -584,7 +594,7 @@ pub async fn download_app_update(
         let tmp_verify = tmp_path.clone();
         let fname_verify = filename.clone();
         let verify_res = tokio::task::spawn_blocking(move || {
-            moviebox_tui::updater::verify::verify_checksum(&tmp_verify, &sums_text, &fname_verify)
+            playora_core::util::verify_checksum(&tmp_verify, &sums_text, &fname_verify)
         })
         .await
         .map_err(|e| format!("Checksum verification failed: {e}"))?;

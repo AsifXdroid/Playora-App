@@ -1,0 +1,122 @@
+use super::MetadataHit;
+use crate::crosswalk::CanonicalIds;
+use crate::providers::matcher::parse_year;
+use crate::providers::models::MediaType;
+use serde::Deserialize;
+use std::time::Duration;
+
+const TMDB_BASE: &str = "https://api.themoviedb.org/3";
+const TMDB_IMG_W500: &str = "https://image.tmdb.org/t/p/w500";
+const TMDB_IMG_ORIG: &str = "https://image.tmdb.org/t/p/original";
+
+#[derive(Debug, Deserialize)]
+struct TmdbSearchResp {
+    #[serde(default)]
+    results: Vec<TmdbEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbEntry {
+    id: u64,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    release_date: Option<String>,
+    #[serde(default)]
+    first_air_date: Option<String>,
+    #[serde(default)]
+    poster_path: Option<String>,
+    #[serde(default)]
+    backdrop_path: Option<String>,
+    #[serde(default)]
+    overview: Option<String>,
+    #[serde(default)]
+    vote_average: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbExternalIds {
+    imdb_id: Option<String>,
+    tvdb_id: Option<u64>,
+}
+
+fn apply_auth(req: reqwest::RequestBuilder, key: &str) -> (reqwest::RequestBuilder, bool) {
+    // Support both v4 Bearer tokens (long JWT/token) and v3 api_key query param.
+    if key.len() > 40 || key.contains('.') {
+        (req.bearer_auth(key), true)
+    } else {
+        (req.query(&[("api_key", key)]), false)
+    }
+}
+
+pub async fn lookup_best(
+    client: &reqwest::Client,
+    api_key: &str,
+    title: &str,
+    year: Option<i32>,
+    media_type: MediaType,
+) -> Option<MetadataHit> {
+    let endpoint_kind = if media_type == MediaType::Movie {
+        "movie"
+    } else {
+        "tv"
+    };
+    let search_url = format!("{TMDB_BASE}/search/{endpoint_kind}");
+    let mut req = client.get(&search_url).query(&[("query", title)]);
+    if let Some(y) = year {
+        let param = if endpoint_kind == "movie" {
+            "year"
+        } else {
+            "first_air_date_year"
+        };
+        req = req.query(&[(param, &y.to_string())]);
+    }
+    let (req, _) = apply_auth(req, api_key);
+    let resp = tokio::time::timeout(Duration::from_secs(4), req.send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let parsed = resp.json::<TmdbSearchResp>().await.ok()?;
+    let entry = parsed.results.into_iter().next()?;
+    let tmdb_id = entry.id.to_string();
+
+    let ext_url = format!("{TMDB_BASE}/{endpoint_kind}/{tmdb_id}/external_ids");
+    let (ext_req, _) = apply_auth(client.get(&ext_url), api_key);
+    let ext = tokio::time::timeout(Duration::from_secs(3), ext_req.send())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|r| r.status().is_success());
+    let ext_ids = match ext {
+        Some(r) => r.json::<TmdbExternalIds>().await.ok(),
+        None => None,
+    };
+
+    let raw_title = entry.title.or(entry.name)?;
+    let raw_date = entry.release_date.or(entry.first_air_date);
+    let parsed_year = parse_year(raw_date.as_deref()).map(|y| y.to_string());
+
+    Some(MetadataHit {
+        title: raw_title,
+        alt_titles: Vec::new(),
+        media_type,
+        year: parsed_year,
+        poster_url: entry.poster_path.map(|p| format!("{TMDB_IMG_W500}{p}")),
+        backdrop_url: entry.backdrop_path.map(|p| format!("{TMDB_IMG_ORIG}{p}")),
+        overview: entry.overview,
+        season_count: None,
+        episode_count: None,
+        rating: entry.vote_average.map(|v| format!("{v:.1}")),
+        ids: CanonicalIds {
+            tmdb: Some(tmdb_id),
+            imdb: ext_ids.as_ref().and_then(|e| e.imdb_id.clone()).filter(|s| s.starts_with("tt")),
+            tvdb: ext_ids.as_ref().and_then(|e| e.tvdb_id.map(|v| v.to_string())),
+            ..Default::default()
+        },
+    })
+}

@@ -13,13 +13,24 @@ export interface ProviderMediaId {
   value: string
 }
 
+export interface CanonicalIds {
+  imdb?: string
+  tmdb?: string
+  tvdb?: string
+  anilist?: string
+  mal?: string
+  kitsu?: string
+  anidb?: string
+}
+
 export interface CatalogItem {
   id: ProviderMediaId
   title: string
-  media_type: 'movie' | 'series'
+  media_type: 'movie' | 'series' | 'anime'
   year: string | null
   poster_url: string | null
   season_count: number | null
+  ids?: CanonicalIds
 }
 
 export interface Episode {
@@ -43,7 +54,7 @@ export interface AudioTrackOption {
 export interface MediaDetails {
   id: ProviderMediaId
   title: string
-  media_type: 'movie' | 'series'
+  media_type: 'movie' | 'series' | 'anime'
   year: string | null
   description: string | null
   tagline: string | null
@@ -57,6 +68,7 @@ export interface MediaDetails {
   genres: string[]
   seasons: Season[]
   dubs: AudioTrackOption[]
+  ids?: CanonicalIds
 }
 
 export interface SourceMirror {
@@ -155,9 +167,13 @@ export interface UiDownloadItem {
   total: number | null
   percent: number
   bytes_per_second: number
+  /** "Preparing" | "Waiting" | "Downloading" | "Paused" | "Completed" | "Failed: …" */
   status: string
   path: string
   cover_url: string | null
+  season: number
+  episode: number
+  is_series: boolean
 }
 
 export interface LocalMediaFile {
@@ -343,6 +359,8 @@ export interface PlayerPrefs {
   brightness: number
   volume: number
   speed: number
+  /** Aspect/fit preference: fit | zoom | fill. */
+  aspect: string
   auto_next: boolean
   /** Desktop built-in player volume boost, 100 = off, up to 200. */
   volume_boost_pct: number
@@ -366,10 +384,19 @@ export interface PlayerState {
   next_requested: boolean
   prev_requested: boolean
   ended: boolean
-  /** Android player closed (backed out / next / prev). Desktop: false. */
+  /** Android player closed (user closed it; next/prev swaps inside
+   * the player). Desktop: false. */
   closed: boolean
   /** "Up next" countdown running — keep polling for next_requested. */
   auto_next_pending: boolean
+  /** Android: current source failed (e.g. http_403, network,
+   * unsupported). Player stays open on "Trying another source…" —
+   * auto-fall back to another source, or call episodeLoadFailed
+   * when every source failed. Not consumed on read: dedupe by
+   * playback_error_seq. Desktop: false/null/0. */
+  playback_failed: boolean
+  playback_error_code: string | null
+  playback_error_seq: number
   /** In-player prefs as the native Android player last reported them
    * (speed, captions, quality, brightness). Desktop returns the
    * defaults — only apply these on Android. */
@@ -378,10 +405,19 @@ export interface PlayerState {
   caption_theme: string
   quality: string
   brightness: number
+  aspect: string
 }
 
 export async function getPlayerState(): Promise<PlayerState> {
   return invoke<PlayerState>('get_player_state')
+}
+
+/** Report that the requested next/prev episode (or every fallback
+ * source for the current episode) could not load. The Android
+ * player stays open and shows a plain-words card with Retry /
+ * Stay here. Message must be plain words — never raw error codes. */
+export async function episodeLoadFailed(message: string): Promise<void> {
+  return invoke<void>('episode_load_failed', { message })
 }
 
 export async function saveWatchProgress(
@@ -430,6 +466,7 @@ export async function playMedia(req: {
   volume?: number
   speed?: number
   quality?: string
+  aspect?: string
   all_releases?: Release[] | null
 }): Promise<string> {
   return invoke<string>('play_media', { req })
@@ -477,6 +514,11 @@ export async function startDownload(req: {
   episode: number
   release: Release
   cover_url?: string | null
+  subject_id?: string | null
+  year?: string | null
+  media_type?: string | null
+  /** Ranked downloadable alternatives the backend may fall back to. */
+  fallbacks?: Release[]
 }): Promise<UiDownloadItem> {
   return invoke<UiDownloadItem>('start_download', { req })
 }
@@ -872,4 +914,24 @@ export async function builtinMpvCommand(action: string, value?: unknown): Promis
 
 export async function builtinMpvStop(): Promise<void> {
   await invoke('builtin_mpv_stop')
+}
+
+export interface SourceHealthSnapshot {
+  provider: string
+  label: string
+  state: 'closed' | 'open' | 'half_open'
+  ewma_latency_ms: number
+  success_count: number
+  failure_count: number
+  consecutive_failures: number
+  cooldown_remaining_secs: number
+  last_error: string | null
+}
+
+export async function getSourceHealth(): Promise<SourceHealthSnapshot[]> {
+  return invoke<SourceHealthSnapshot[]>('get_source_health')
+}
+
+export async function clearHistory(): Promise<void> {
+  return invoke<void>('clear_history')
 }

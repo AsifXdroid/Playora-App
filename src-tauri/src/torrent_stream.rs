@@ -522,7 +522,7 @@ impl TorrentStreamSession {
         duration_seconds: Option<u64>,
         resume_seconds: Option<u64>,
     ) -> Result<(Self, TorrentStreamInfo), String> {
-        let magnet_owned = moviebox_tui::providers::models::append_public_trackers(magnet);
+        let magnet_owned = playora_core::providers::models::append_public_trackers(magnet);
         let magnet = magnet_owned.as_str();
         let start_deadline = std::time::Instant::now() + START_DEADLINE;
         let handle = match session
@@ -597,7 +597,7 @@ impl TorrentStreamSession {
         }
         // Storage guard (downloads already had one): streaming writes
         // the file to cache, so refuse plainly if it cannot fit.
-        if let Some(free) = moviebox_tui::download::free_space_bytes(dir) {
+        if let Some(free) = playora_core::download::free_space_bytes(dir) {
             if file_len > free {
                 return Err(format!(
                     "Not enough space on this device: this file is {:.1} GB and only {:.1} GB is free. Free up space and try again.",
@@ -970,7 +970,7 @@ async fn download_torrent_inner<F>(
 where
     F: Fn(TorrentStreamStatus) + Send + Sync,
 {
-    let magnet_owned = moviebox_tui::providers::models::append_public_trackers(magnet);
+    let magnet_owned = playora_core::providers::models::append_public_trackers(magnet);
     let magnet = magnet_owned.as_str();
     // No-peers timeout: 10 minutes with nobody sharing and zero bytes
     // fails plainly (Retry keeps the partials) instead of hanging

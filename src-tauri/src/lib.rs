@@ -15,30 +15,29 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
-#[cfg(target_os = "android")]
 use std::sync::OnceLock;
 
 use stream_proxy::{LocalStreamProxy, StreamEntry};
 
-use moviebox_tui::config;
-use moviebox_tui::download::{self, safe_file_stem};
-use moviebox_tui::favorites::{FavoriteItem, FavoritesManager};
-use moviebox_tui::history::{HistoryManager, WatchHistoryItem};
-use moviebox_tui::player;
+use playora_core::config;
+use playora_core::download::{self, safe_file_stem};
+use playora_core::favorites::{FavoriteItem, FavoritesManager};
+use playora_core::history::{HistoryManager, WatchHistoryItem};
+use playora_core::player;
 // PlayerKind is only used by the desktop external-player path
 // (cfg'd out on Android) — gate the import so the Android build
 // does not warn about an unused import.
 #[cfg(not(target_os = "android"))]
-use moviebox_tui::player::PlayerKind;
-use moviebox_tui::providers::addons::client::AddonClient;
-use moviebox_tui::providers::addons::models::{addon_preset, InstalledAddon};
-use moviebox_tui::providers::matcher::{parse_year, pin_key};
-use moviebox_tui::providers::models::{
+use playora_core::player::PlayerKind;
+use playora_core::providers::addons::client::AddonClient;
+use playora_core::providers::addons::models::{addon_preset, InstalledAddon};
+use playora_core::providers::matcher::{parse_year, pin_key};
+use playora_core::providers::models::{
     CatalogItem, MediaDetails, MediaType, NoProviderInfo, ProviderKind, Release, ResolutionIntent,
     SubtitleOption, SwitchCandidate, SwitchOutcome, SwitchReason,
 };
-use moviebox_tui::providers::tv::{Channel, M3UParser};
-use moviebox_tui::service::{MovieBoxService, SwitchProgress, SwitchProgressCallback};
+use playora_core::providers::tv::{Channel, M3UParser};
+use playora_core::service::{PlayoraService, SwitchProgress, SwitchProgressCallback};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 use tokio::sync::Mutex;
@@ -61,6 +60,12 @@ pub struct UiDownloadItem {
     /// (serde default) — they fall back to the neutral tile.
     #[serde(default)]
     pub cover_url: Option<String>,
+    #[serde(default)]
+    pub season: usize,
+    #[serde(default)]
+    pub episode: usize,
+    #[serde(default)]
+    pub is_series: bool,
 }
 
 #[derive(Clone)]
@@ -110,10 +115,77 @@ fn downloads_persist_path() -> Option<PathBuf> {
     config::data_dir().map(|d| d.join("downloads.json"))
 }
 
+static PERSIST_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+
+
+/// Parse SxxExx from a title/filename (Dexter - S01E01, S1E2, 1x02).
+fn parse_season_episode(text: &str) -> Option<(usize, usize)> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b's' {
+            let rest = &lower[i + 1..];
+            let mut parts = rest.splitn(2, 'e');
+            if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                let season: String = a.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let episode: String = b.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if a.len() == season.len() && !season.is_empty() && !episode.is_empty() {
+                    if let (Ok(se), Ok(ep)) = (season.parse(), episode.parse()) {
+                        if se > 0 && ep > 0 { return Some((se, ep)); }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Canonical series title: strip any " - SxxEyy" suffix, normalise.
+fn canonical_title(title: &str) -> String {
+    let mut t = title.trim().to_string();
+    if let Some((se, ep)) = parse_season_episode(&t) {
+        for pat in [format!(" - S{se:02}E{ep:02}"), format!(" S{se:02}E{ep:02}"),
+                    format!(" - S{se}E{ep}"), format!(" S{se}E{ep}")] {
+            if let Some(idx) = t.to_ascii_lowercase().find(&pat.to_ascii_lowercase()) {
+                t.truncate(idx);
+                break;
+            }
+        }
+    }
+    t.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+fn magnet_infohash(release: &Release) -> Option<String> {
+    release.mirrors.iter().find_map(|m| {
+        let u = m.resolver_url.to_ascii_lowercase();
+        u.split("urn:btih:").nth(1).map(|h| h.chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>())
+            .filter(|h| !h.is_empty())
+    })
+}
+
+/// Download identity: canonical title + season + episode. A generic
+/// series entry (season/episode 0, the old isSeries bug) matches the
+/// S01E01 entry for the same title/magnet so the pair merges to one.
+fn same_download_identity(a_title: &str, a_se: usize, a_ep: usize, a_rel: Option<&Release>,
+                          b_title: &str, b_se: usize, b_ep: usize, b_rel: Option<&Release>) -> bool {
+    if canonical_title(a_title) != canonical_title(b_title) { return false; }
+    if a_se == b_se && a_ep == b_ep { return true; }
+    // One side generic (0/0): same title + (same magnet or other is S01E01-ish series)
+    let generic = (a_se == 0 && a_ep == 0) || (b_se == 0 && b_ep == 0);
+    if !generic { return false; }
+    match (a_rel.and_then(magnet_infohash), b_rel.and_then(magnet_infohash)) {
+        (Some(x), Some(y)) => x == y,
+        _ => true, // same canonical title, one generic: the duplicate pair
+    }
+}
+
 async fn persist_downloads(
     downloads: &Arc<Mutex<Vec<UiDownloadItem>>>,
     controls: &Arc<Mutex<HashMap<String, DownloadControl>>>,
 ) {
+    // Serialize persists + atomic tmp/rename: a poll racing a delete
+    // must never resurrect a deleted entry after restart.
+    let _guard = PERSIST_LOCK.get_or_init(|| Mutex::new(())).lock().await;
     let Some(path) = downloads_persist_path() else {
         return;
     };
@@ -134,7 +206,10 @@ async fn persist_downloads(
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string(&persisted) {
-        let _ = std::fs::write(&path, json);
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }
 
@@ -200,9 +275,30 @@ async fn restore_downloads(state: &AppState) {
     // each class wins.) get_downloads persists the cleaned list.
     let mut by_dest: Vec<(String, PersistedDownload)> = Vec::new();
     for mut p in persisted {
-        if p.item.status == "Downloading" {
+        if matches!(p.item.status.as_str(), "Downloading" | "Preparing" | "Waiting") {
             p.item.status = "Paused".to_string();
             p.item.bytes_per_second = 0.0;
+        }
+        // Fill series identity from the request / title (old entries
+        // predate the fields; generic Dexter pair merges below).
+        if p.item.season == 0 && p.req.season > 0 { p.item.season = p.req.season; }
+        if p.item.episode == 0 && p.req.episode > 0 { p.item.episode = p.req.episode; }
+        if p.item.season == 0 {
+            if let Some((se, ep)) = parse_season_episode(&p.item.title) {
+                p.item.season = se; p.item.episode = ep;
+            }
+        }
+        p.item.is_series = p.item.is_series || p.req.is_series || p.item.season > 0;
+        // Completed entry whose file is gone (deleted outside the app /
+        // publish failed): drop it instead of a forever-finished ghost.
+        if p.item.status == "Completed"
+            && !std::path::Path::new(&p.item.path).exists()
+            && !std::path::Path::new(&p.dest).exists()
+        {
+            continue;
+        }
+        if p.item.status == "Completed" && !std::path::Path::new(&p.item.path).exists() {
+            p.item.path = p.dest.clone();
         }
         // Old builds stored raw OS errors as the status — normalise to
         // plain words at restore. Only the displayed text changes; id
@@ -229,9 +325,26 @@ async fn restore_downloads(state: &AppState) {
                 1
             }
         };
-        match by_dest.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, kept)) if rank(&kept.item.status) >= rank(&p.item.status) => {}
-            Some((_, kept)) => *kept = p,
+        // Merge by dest OR canonical identity (generic + S01E01 pair).
+        // Prefer Completed, then the entry WITH season/episode, then rank.
+        let score = |x: &PersistedDownload| -> (u8, u8) {
+            (rank(&x.item.status), u8::from(x.item.season > 0))
+        };
+        match by_dest.iter_mut().find(|(k, kept)| {
+            *k == key || same_download_identity(
+                &kept.item.title, kept.item.season, kept.item.episode, Some(&kept.req.release),
+                &p.item.title, p.item.season, p.item.episode, Some(&p.req.release))
+        }) {
+            Some((_, kept)) if score(kept) >= score(&p) => {
+                // Keep healthier entry but adopt SxxEyy identity/title.
+                if kept.item.season == 0 && p.item.season > 0 {
+                    kept.item.season = p.item.season;
+                    kept.item.episode = p.item.episode;
+                    kept.item.is_series = true;
+                    kept.item.title = p.item.title.clone();
+                }
+            }
+            Some((k, kept)) => { *k = key; *kept = p; }
             None => by_dest.push((key, p)),
         }
     }
@@ -292,7 +405,7 @@ pub struct DesktopPlaybackState {
 }
 
 pub struct AppState {
-    pub service: Arc<MovieBoxService>,
+    pub service: Arc<PlayoraService>,
     pub downloads: Arc<Mutex<Vec<UiDownloadItem>>>,
     pub download_controls: Arc<Mutex<HashMap<String, DownloadControl>>>,
     pub proxy: Arc<Mutex<Option<LocalStreamProxy>>>,
@@ -415,6 +528,8 @@ pub struct PlayRequest {
     #[serde(default)]
     pub quality: Option<String>,
     #[serde(default)]
+    pub aspect: Option<String>,
+    #[serde(default)]
     pub all_releases: Option<Vec<Release>>,
 }
 
@@ -430,6 +545,18 @@ pub struct DownloadRequest {
     /// details cover). Old saved requests have none (serde default).
     #[serde(default)]
     pub cover_url: Option<String>,
+    /// Provider subject id + context so retry can re-fetch FRESH
+    /// stream URLs instead of reusing a stale signed link.
+    #[serde(default)]
+    pub subject_id: Option<String>,
+    #[serde(default)]
+    pub year: Option<String>,
+    #[serde(default)]
+    pub media_type: Option<String>,
+    /// Next-best releases (smart-ranked by frontend) for source
+    /// fallback when the chosen source/mirrors fail.
+    #[serde(default)]
+    pub fallbacks: Vec<Release>,
 }
 
 fn parse_provider(p: Option<&str>) -> ProviderKind {
@@ -529,9 +656,17 @@ fn enabled_providers(cfg: &config::Config) -> Vec<ProviderKind> {
 fn parse_media_type(value: Option<&str>) -> Option<MediaType> {
     match value?.trim().to_ascii_lowercase().as_str() {
         "series" | "tv" | "show" => Some(MediaType::Series),
+        "anime" => Some(MediaType::Anime),
         "movie" | "film" => Some(MediaType::Movie),
         _ => None,
     }
+}
+
+#[tauri::command]
+async fn get_source_health(
+    state: State<'_, AppState>,
+) -> Result<Vec<playora_core::router::SourceHealthSnapshot>, String> {
+    Ok(state.service.source_health())
 }
 
 fn switch_reason_str(reason: SwitchReason) -> &'static str {
@@ -571,6 +706,8 @@ async fn streams_response_from_outcome(
 ) -> StreamsResponse {
     match outcome {
         SwitchOutcome::Stayed { releases } => {
+            let releases: Vec<Release> =
+                releases.into_iter().filter(|r| !r.is_preview()).collect();
             let mut subtitles = Vec::new();
             if preferred == ProviderKind::MovieBox {
                 let rid = releases
@@ -602,7 +739,11 @@ async fn streams_response_from_outcome(
             reason,
             alternatives,
         } => StreamsResponse {
-            releases: candidate.releases,
+            releases: candidate
+                .releases
+                .into_iter()
+                .filter(|r| !r.is_preview())
+                .collect(),
             subtitles: Vec::new(),
             served_by: candidate.provider.cache_key().to_string(),
             served_id: Some(candidate.details.id.value),
@@ -626,10 +767,10 @@ async fn streams_response_from_outcome(
             info,
             preview_releases,
         } => {
-            // The preview releases ride along so the frontend can offer
-            // "Play the 15-min preview anyway" (§6, preview-only case).
+            // Previews are never offered (user, 2026-12-28).
+            let _ = preview_releases;
             let mut resp = empty_streams_response(preferred, preferred_id.to_string());
-            resp.releases = preview_releases;
+            resp.releases = Vec::new();
             resp.no_provider = Some(info);
             resp
         }
@@ -696,7 +837,7 @@ async fn get_episode_streams(
                     Some(progress),
                 )
                 .await;
-            return Ok(streams_response_from_outcome(
+            let mut resp = streams_response_from_outcome(
                 &state,
                 outcome,
                 kind,
@@ -705,7 +846,17 @@ async fn get_episode_streams(
                 season,
                 episode,
             )
-            .await);
+            .await;
+            if resp.subtitles.is_empty() && !resp.releases.is_empty() {
+                let wyzie = state
+                    .service
+                    .fetch_wyzie_subtitles(title, year_num, media, season, episode, None)
+                    .await;
+                if !wyzie.is_empty() {
+                    resp.subtitles = wyzie;
+                }
+            }
+            return Ok(resp);
         }
     }
 
@@ -729,6 +880,26 @@ async fn get_episode_streams(
             .await
         {
             subtitles = caps;
+        }
+    }
+
+    if subtitles.is_empty() {
+        if let Some(ref title_val) = title {
+            let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+            let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
+            let wyzie = state
+                .service
+                .fetch_wyzie_subtitles(title_val, year_num, media, season, episode, None)
+                .await;
+            if !wyzie.is_empty() {
+                subtitles = wyzie
+                    .into_iter()
+                    .map(|w| playora_core::providers::models::SubtitleOption {
+                        name: w.name,
+                        url: w.url,
+                    })
+                    .collect();
+            }
         }
     }
 
@@ -770,50 +941,59 @@ async fn find_alternatives(
 /// Per-title provider pin ("Always use X for this title", design §5).
 /// Stored in config, keyed by normalised title + year + type.
 #[tauri::command]
-fn set_provider_pin(
+async fn set_provider_pin(
     title: String,
     year: Option<String>,
     media_type: Option<String>,
     provider: String,
 ) -> Result<(), String> {
-    let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
-    let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
-    let key = pin_key(&title, year_num, media);
-    let kind = parse_provider(Some(&provider));
-    config::update(|cfg| {
-        cfg.provider_pins.insert(key, kind);
-    });
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
+        let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+        let key = pin_key(&title, year_num, media);
+        let kind = parse_provider(Some(&provider));
+        config::update(|cfg| {
+            cfg.provider_pins.insert(key, kind);
+        });
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn clear_provider_pin(
+async fn clear_provider_pin(
     title: String,
     year: Option<String>,
     media_type: Option<String>,
 ) -> Result<(), String> {
-    let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
-    let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
-    let key = pin_key(&title, year_num, media);
-    config::update(|cfg| {
-        cfg.provider_pins.remove(&key);
-    });
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
+        let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+        let key = pin_key(&title, year_num, media);
+        config::update(|cfg| {
+            cfg.provider_pins.remove(&key);
+        });
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn get_provider_pin(
+async fn get_provider_pin(
     title: String,
     year: Option<String>,
     media_type: Option<String>,
 ) -> Result<Option<String>, String> {
-    let cfg = config::load();
-    let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
-    let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
-    Ok(cfg
-        .provider_pins
-        .get(&pin_key(&title, year_num, media))
-        .map(|k| k.cache_key().to_string()))
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = config::load();
+        let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
+        let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+        cfg.provider_pins
+            .get(&pin_key(&title, year_num, media))
+            .map(|k| k.cache_key().to_string())
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 // --- Chunk 3: Stremio addon presets, magnet intents ---------
 // There is no in-app addon installer beyond this: addons used to be
@@ -851,8 +1031,10 @@ fn ui_addons() -> Vec<UiAddon> {
 }
 
 #[tauri::command]
-fn get_addons() -> Vec<UiAddon> {
-    ui_addons()
+async fn get_addons() -> Result<Vec<UiAddon>, String> {
+    tauri::async_runtime::spawn_blocking(ui_addons)
+        .await
+        .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
@@ -883,22 +1065,26 @@ async fn install_addon_preset(
 }
 
 #[tauri::command]
-fn remove_addon(manifest_url: String) -> Result<Vec<UiAddon>, String> {
-    let normalized = AddonClient::normalize_manifest_url(&manifest_url);
-    let mut addons = config::load_addons();
-    if addons
-        .iter()
-        .any(|a| AddonClient::normalize_manifest_url(&a.manifest_url) == normalized && a.is_core())
-    {
-        return Err("The built-in Cinemeta addon cannot be removed".to_string());
-    }
-    let before = addons.len();
-    addons.retain(|a| AddonClient::normalize_manifest_url(&a.manifest_url) != normalized);
-    if addons.len() == before {
-        return Err("Addon is not installed".to_string());
-    }
-    config::save_addons(&addons);
-    Ok(ui_addons())
+async fn remove_addon(manifest_url: String) -> Result<Vec<UiAddon>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let normalized = AddonClient::normalize_manifest_url(&manifest_url);
+        let mut addons = config::load_addons();
+        if addons
+            .iter()
+            .any(|a| AddonClient::normalize_manifest_url(&a.manifest_url) == normalized && a.is_core())
+        {
+            return Err("The built-in Cinemeta addon cannot be removed".to_string());
+        }
+        let before = addons.len();
+        addons.retain(|a| AddonClient::normalize_manifest_url(&a.manifest_url) != normalized);
+        if addons.len() == before {
+            return Err("Addon is not installed".to_string());
+        }
+        config::save_addons(&addons);
+        Ok(ui_addons())
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -938,7 +1124,7 @@ async fn open_magnet(app: tauri::AppHandle, magnet_uri: String) -> Result<String
         // Desktop: hand the magnet to the OS handler (the user's torrent
         // client, if one is installed). open::that fails when nothing
         // handles the scheme — that is the graceful "no app" case.
-        moviebox_tui::net::open_external_url(&magnet).map_err(|_| {
+        playora_core::net::open_external_url(&magnet).map_err(|_| {
             "No torrent app installed — install one to play this torrent"
                 .to_string()
         })?;
@@ -968,7 +1154,7 @@ async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), Str
     #[cfg(not(target_os = "android"))]
     {
         let _ = app;
-        moviebox_tui::net::open_external_url(&url).map_err(|e| format!("Could not open link: {e}"))
+        playora_core::net::open_external_url(&url).map_err(|e| format!("Could not open link: {e}"))
     }
 }
 
@@ -1157,6 +1343,7 @@ async fn play_media(
             "volume": req.volume,
             "speed": req.speed,
             "quality": req.quality,
+            "aspect": req.aspect,
             "qualityOptions": quality_options_json,
         });
         let resp: serde_json::Value = handle
@@ -1747,7 +1934,7 @@ async fn play_media(
                 if let Some(ref sf) = state_file_wait {
                     if let Ok(raw) = std::fs::read_to_string(sf) {
                         if let Ok(st) = serde_json::from_str::<
-                            moviebox_tui::history::PendingPlaybackState,
+                            playora_core::history::PendingPlaybackState,
                         >(&raw)
                         {
                             mpv_completed = st.completed;
@@ -1909,7 +2096,7 @@ async fn refresh_download_service(
                 )
             })
         };
-        pick(&|d: &UiDownloadItem| d.status == "Downloading")
+        pick(&|d: &UiDownloadItem| matches!(d.status.as_str(), "Downloading" | "Preparing" | "Waiting"))
             .map(|(id, title, percent)| ("downloading", id, title, percent))
             .or_else(|| {
                 pick(&|d: &UiDownloadItem| d.status == "Paused")
@@ -2013,350 +2200,266 @@ fn migrate_public_download_folder() {
     let _ = std::fs::remove_dir(&old_dir);
 }
 
-async fn spawn_download_worker(
-    app: tauri::AppHandle,
-    service: Arc<MovieBoxService>,
-    downloads_ref: Arc<Mutex<Vec<UiDownloadItem>>>,
-    // Underscore-prefixed: on Android their only uses (the ffmpeg /
-    // proxy DASH-download path) are cfg'd out, so without the prefix
-    // the Android build warns about unused parameters.
-    _proxy_mutex: Arc<Mutex<Option<LocalStreamProxy>>>,
-    dl_id: String,
-    dest: PathBuf,
-    req: DownloadRequest,
-    cancel: Arc<AtomicBool>,
-    _pid_slot: Arc<Mutex<Option<u32>>>,
-    exited: Arc<AtomicBool>,
-    done: Arc<tokio::sync::Notify>,
-    torrent_stream_ref: Arc<Mutex<Option<torrent_stream::TorrentStreamSession>>>,
-) -> Result<(), String> {
-    exited.store(false, Ordering::SeqCst);
-    let signal_exit: Arc<dyn Fn() + Send + Sync> = {
-        let exited = Arc::clone(&exited);
-        let done = Arc::clone(&done);
-        Arc::new(move || {
-            exited.store(true, Ordering::SeqCst);
-            done.notify_waiters();
-        })
-    };
-    let mirror = match req.release.mirrors.first() {
-        Some(m) => m,
-        None => {
-            signal_exit();
-            return Err("No download mirror available".to_string());
+/// Max simultaneous downloads. Batch episodes queue as "Waiting"
+/// instead of hammering the host with parallel workers + segments
+/// (429/403 blocks). Segment count is also capped in download.rs.
+fn download_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(2))
+}
+
+async fn set_download_status(
+    downloads_ref: &Arc<Mutex<Vec<UiDownloadItem>>>,
+    dl_id: &str,
+    status: &str,
+) {
+    let mut list = downloads_ref.lock().await;
+    if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
+        entry.status = status.to_string();
+        if status != "Downloading" {
+            entry.bytes_per_second = 0.0;
         }
-    };
-    // Torrent source: download it with the same engine that streams
-    // it. (This used to refuse outright — the user's "torrent video
-    // cannot be downloaded".) Progress, pause/retry, background
-    // service and public-folder publish all match direct downloads.
-    if mirror
-        .resolver_url
-        .trim_start()
-        .to_ascii_lowercase()
-        .starts_with("magnet:")
-    {
-        let magnet = mirror.resolver_url.trim().to_string();
-        let signal_exit = Arc::clone(&signal_exit);
-        tokio::spawn(async move {
-            let dl_id_cb = dl_id.clone();
-            let downloads_cb = Arc::clone(&downloads_ref);
+    }
+}
+
+/// Fresh stream URLs for retry/start: re-fetch the provider's releases
+/// so an expired signed link is replaced, never reused. Returns the
+/// matching fresh release (same filename, else same quality/language,
+/// else first direct), or None to fall back to the captured release.
+async fn fresh_release(
+    service: &Arc<PlayoraService>,
+    req: &DownloadRequest,
+    release: &Release,
+) -> Option<Release> {
+    if release.provider == ProviderKind::FourKHdHub || release.is_torrent() {
+        return None; // 4K re-resolves mirrors; magnets don't expire
+    }
+    let subject = req.subject_id.as_deref().filter(|s| !s.is_empty())?;
+    let fetched = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        service.episode_streams_typed(release.provider, subject, req.season, req.episode),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let clean: Vec<Release> = fetched
+        .into_iter()
+        .filter(|r| !r.is_preview() && !r.mirrors.is_empty())
+        .collect();
+    clean
+        .iter()
+        .find(|r| r.filename == release.filename)
+        .or_else(|| {
+            clean.iter().find(|r| {
+                r.quality == release.quality && r.language == release.language && !r.is_torrent()
+            })
+        })
+        .or_else(|| clean.iter().find(|r| !r.is_torrent()))
+        .cloned()
+}
+
+enum AttemptOutcome {
+    Completed(PathBuf),
+    Paused,
+    Failed(String),
+}
+
+/// One candidate release attempt: every mirror, fresh URL, timeouts.
+/// Never first-mirror-only.
+#[allow(clippy::too_many_arguments)]
+async fn attempt_download_candidate(
+    app: &tauri::AppHandle,
+    service: &Arc<PlayoraService>,
+    downloads_ref: &Arc<Mutex<Vec<UiDownloadItem>>>,
+    _proxy_mutex: &Arc<Mutex<Option<LocalStreamProxy>>>,
+    dl_id: &str,
+    dest: &PathBuf,
+    req: &DownloadRequest,
+    release_in: &Release,
+    cancel: &Arc<AtomicBool>,
+    _pid_slot: &Arc<Mutex<Option<u32>>>,
+    torrent_stream_ref: &Arc<Mutex<Option<torrent_stream::TorrentStreamSession>>>,
+) -> AttemptOutcome {
+    let release = fresh_release(service, req, release_in)
+        .await
+        .unwrap_or_else(|| release_in.clone());
+    if cancel.load(Ordering::SeqCst) {
+        return AttemptOutcome::Paused;
+    }
+    // Torrent candidate.
+    if release.is_torrent() {
+        let Some(magnet) = release
+            .mirrors
+            .iter()
+            .map(|m| m.resolver_url.trim().to_string())
+            .find(|u| u.to_ascii_lowercase().starts_with("magnet:"))
+        else {
+            return AttemptOutcome::Failed("No download mirror available".to_string());
+        };
+        set_download_status(downloads_ref, dl_id, "Downloading").await;
+        let cached = {
+            let guard = torrent_stream_ref.lock().await;
+            guard
+                .as_ref()
+                .and_then(|sess| sess.cached_file_if_complete(&magnet))
+        };
+        let res = if let Some(cached_path) = cached {
+            let ext = cached_path
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "mp4".to_string());
+            let final_dest = dest.with_extension(ext);
+            match tokio::fs::copy(&cached_path, &final_dest).await {
+                Ok(_) => Ok(final_dest),
+                Err(e) => {
+                    let landed = tokio::fs::metadata(&final_dest)
+                        .await
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    if landed > 0 {
+                        Ok(final_dest)
+                    } else {
+                        Err(torrent_stream::save_failed_message(&e))
+                    }
+                }
+            }
+        } else {
+            let dl_id_cb = dl_id.to_string();
+            let downloads_cb = Arc::clone(downloads_ref);
             let app_cb = app.clone();
             let last_notified = Arc::new(AtomicU64::new(u64::MAX));
-            // Watched-then-download: reuse the stream cache when the
-            // same magnet already downloaded in full; never run two
-            // sessions on one magnet.
-            let cached = {
-                let guard = torrent_stream_ref.lock().await;
-                guard
-                    .as_ref()
-                    .and_then(|sess| sess.cached_file_if_complete(&magnet))
-            };
-            let res = if let Some(cached_path) = cached {
-                let ext = cached_path
-                    .extension()
-                    .map(|e| e.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "mp4".to_string());
-                let final_dest = dest.with_extension(ext);
-                match tokio::fs::copy(&cached_path, &final_dest).await {
-                    Ok(_) => Ok(final_dest),
-                    Err(e) => {
-                        // A finished file already at the destination is
-                        // a success, not a failure — verify instead of
-                        // trusting the copy error.
-                        let landed = tokio::fs::metadata(&final_dest)
-                            .await
-                            .map(|m| m.len())
-                            .unwrap_or(0);
-                        if landed > 0 {
-                            Ok(final_dest)
-                        } else {
-                            Err(torrent_stream::save_failed_message(&e))
-                        }
-                    }
-                }
-            } else {
-                torrent_stream::download_torrent_file(
-                    &magnet,
-                    &dest,
-                    torrent_stream::FileChoice {
-                        file_idx: req.release.file_idx,
-                        season: if req.season > 0 {
-                            Some(req.season)
-                        } else {
-                            None
-                        },
-                        episode: if req.episode > 0 {
-                            Some(req.episode)
-                        } else {
-                            None
-                        },
-                    },
-                    Arc::clone(&cancel),
-                    move |st| {
-                        let downloads_inner = Arc::clone(&downloads_cb);
-                        let id_inner = dl_id_cb.clone();
-                        let app_inner = app_cb.clone();
-                        let last_inner = Arc::clone(&last_notified);
-                        tokio::spawn(async move {
-                            let mut notify: Option<(String, i64)> = None;
-                            {
-                                let mut list = downloads_inner.lock().await;
-                                if let Some(entry) = list.iter_mut().find(|d| d.id == id_inner) {
-                                    if entry.status == "Downloading" {
-                                        entry.downloaded = st.downloaded_bytes;
-                                        if let Some(total) = st.file_size_bytes.filter(|&t| t > 0) {
-                                            entry.total = Some(total);
-                                            entry.percent = ((st.downloaded_bytes as f64
-                                                / total as f64)
-                                                * 100.0)
-                                                .min(100.0);
-                                        }
-                                        entry.bytes_per_second = st.download_speed_bps as f64;
-                                        entry.subtitle = if st.peers_connected == 0
-                                            && st.downloaded_bytes == 0
-                                        {
-                                            "Torrent · No peers yet".to_string()
-                                        } else {
-                                            format!("Torrent · {} peers", st.peers_connected)
-                                        };
-                                        let pct = entry.percent.round() as u64;
-                                        if last_inner.swap(pct, Ordering::Relaxed) != pct {
-                                            notify = Some((entry.title.clone(), pct as i64));
-                                        }
+            torrent_stream::download_torrent_file(
+                &magnet,
+                dest,
+                torrent_stream::FileChoice {
+                    file_idx: release.file_idx,
+                    season: (req.season > 0).then_some(req.season),
+                    episode: (req.episode > 0).then_some(req.episode),
+                },
+                Arc::clone(cancel),
+                move |st| {
+                    let downloads_inner = Arc::clone(&downloads_cb);
+                    let id_inner = dl_id_cb.clone();
+                    let app_inner = app_cb.clone();
+                    let last_inner = Arc::clone(&last_notified);
+                    tokio::spawn(async move {
+                        let mut notify: Option<(String, i64)> = None;
+                        {
+                            let mut list = downloads_inner.lock().await;
+                            if let Some(entry) = list.iter_mut().find(|d| d.id == id_inner) {
+                                if entry.status == "Downloading" {
+                                    entry.downloaded = st.downloaded_bytes;
+                                    if let Some(total) = st.file_size_bytes.filter(|&t| t > 0) {
+                                        entry.total = Some(total);
+                                        entry.percent = ((st.downloaded_bytes as f64
+                                            / total as f64)
+                                            * 100.0)
+                                            .min(100.0);
+                                    }
+                                    entry.bytes_per_second = st.download_speed_bps as f64;
+                                    let pct = entry.percent.round() as u64;
+                                    if last_inner.swap(pct, Ordering::Relaxed) != pct {
+                                        notify = Some((entry.title.clone(), pct as i64));
                                     }
                                 }
                             }
-                            if let Some((title, pct)) = notify {
-                                set_download_service(&app_inner, true, &id_inner, "downloading", &title, pct);
-                            }
-                        });
-                    },
+                        }
+                        if let Some((title, pct)) = notify {
+                            set_download_service(
+                                &app_inner,
+                                true,
+                                &id_inner,
+                                "downloading",
+                                &title,
+                                pct,
+                            );
+                        }
+                    });
+                },
+            )
+            .await
+        };
+        return match res {
+            Ok(final_dest) => AttemptOutcome::Completed(final_dest),
+            Err(e) if e == "Paused" || cancel.load(Ordering::SeqCst) => AttemptOutcome::Paused,
+            Err(e) => AttemptOutcome::Failed(e),
+        };
+    }
+
+    // Direct candidate: resolve every mirror (4KHDHub resolution in
+    // background with timeout; other providers use fresh mirror URLs).
+    let mut urls: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    if release.provider == ProviderKind::FourKHdHub {
+        set_download_status(downloads_ref, dl_id, "Preparing").await;
+        let Some(client) = service.fourk_client.as_ref() else {
+            return AttemptOutcome::Failed("4KHDHub unavailable".to_string());
+        };
+        // resolve_release already probes all mirrors + retry wave;
+        // bound it so Preparing never hangs forever.
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            client.resolve_release(&release, ResolutionIntent::Download),
+        )
+        .await
+        {
+            Ok(Ok(src)) => urls.push((src.url, src.headers)),
+            Ok(Err(e)) => return AttemptOutcome::Failed(e.user_message().to_string()),
+            Err(_) => {
+                return AttemptOutcome::Failed(
+                    "4KHDHub mirror search timed out. Retry to try again.".to_string(),
+                )
+            }
+        }
+    } else {
+        for m in &release.mirrors {
+            let u = m.resolver_url.trim().to_string();
+            if !u.is_empty() && !urls.iter().any(|(x, _)| *x == u) {
+                urls.push((u, m.headers.clone()));
+            }
+        }
+    }
+    if urls.is_empty() {
+        return AttemptOutcome::Failed("No download mirror available".to_string());
+    }
+
+    let mut last_err = String::new();
+    for (download_url, dl_headers) in urls {
+        if cancel.load(Ordering::SeqCst) {
+            return AttemptOutcome::Paused;
+        }
+        let is_dash = player::is_dash_url(&download_url)
+            || download_url.to_ascii_lowercase().contains(".m3u8");
+        if is_dash {
+            #[cfg(target_os = "android")]
+            {
+                last_err =
+                    "This source can't be downloaded on Android — pick a direct MP4/MKV or torrent source"
+                        .to_string();
+                continue;
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                match attempt_dash_desktop(
+                    downloads_ref,
+                    _proxy_mutex,
+                    dl_id,
+                    dest,
+                    &download_url,
+                    dl_headers,
+                    cancel,
+                    _pid_slot,
                 )
                 .await
-            };
-            let public_path = match &res {
-                Ok(final_dest) => publish_download_public(&app, final_dest).await,
-                Err(_) => None,
-            };
-            let mut done_notice: Option<(String, bool)> = None;
-            {
-                let mut list = downloads_ref.lock().await;
-                if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
-                    entry.bytes_per_second = 0.0;
-                    match res {
-                        Ok(final_dest) => {
-                            entry.percent = 100.0;
-                            entry.downloaded = entry.total.unwrap_or(entry.downloaded);
-                            entry.status = "Completed".to_string();
-                            entry.path = public_path
-                                .as_ref()
-                                .unwrap_or(&final_dest)
-                                .to_string_lossy()
-                                .into_owned();
-                            if public_path.is_some() {
-                                entry.subtitle = format!("{} · Download/Playora", entry.subtitle);
-                            }
-                            done_notice = Some((entry.title.clone(), true));
-                        }
-                        Err(e) if e == "Paused" => {
-                            entry.status = "Paused".to_string();
-                        }
-                        Err(e) => {
-                            entry.status = format!("Failed: {e}");
-                            done_notice = Some((entry.title.clone(), false));
-                        }
-                    }
+                {
+                    AttemptOutcome::Completed(p) => return AttemptOutcome::Completed(p),
+                    AttemptOutcome::Paused => return AttemptOutcome::Paused,
+                    AttemptOutcome::Failed(e) => last_err = e,
                 }
+                continue;
             }
-            refresh_download_service(&app, &downloads_ref).await;
-            if let Some((title, success)) = done_notice {
-                notify_download_done(&app, &title, success);
-            }
-            signal_exit();
-        });
-        return Ok(());
-    }
-    let download_url = if req.release.provider == ProviderKind::FourKHdHub {
-        let client = service
-            .fourk_client
-            .as_ref()
-            .ok_or_else(|| "4KHDHub unavailable".to_string())?;
-        client
-            .resolve_release(&req.release, ResolutionIntent::Download)
-            .await
-            .map_err(|e| e.user_message())?
-            .url
-    } else {
-        mirror.resolver_url.clone()
-    };
-    let dl_headers = mirror.headers.clone();
-    let is_dash =
-        player::is_dash_url(&download_url) || download_url.to_ascii_lowercase().contains(".m3u8");
-
-    if is_dash {
-        #[cfg(target_os = "android")]
-        {
-            let mut list = downloads_ref.lock().await;
-            if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
-                entry.bytes_per_second = 0.0;
-                entry.status = "Failed: DASH/HLS download is not supported on Android; pick a direct MP4/MKV source or stream in VLC/MX Player".to_string();
-            }
-            drop(list);
-            refresh_download_service(&app, &downloads_ref).await;
-            return Err(
-                "This source can't be downloaded on Android — pick a direct MP4/MKV or torrent source, or stream it instead"
-                    .to_string(),
-            );
         }
-        #[cfg(not(target_os = "android"))]
-        {
-            let proxy = {
-                let mut guard = _proxy_mutex.lock().await;
-                if guard.is_none() {
-                    *guard = Some(LocalStreamProxy::start().await?);
-                }
-                guard.clone().ok_or("Stream proxy unavailable")?
-            };
-            let (proxy_url, _) = proxy
-                .register(StreamEntry {
-                    url: download_url,
-                    headers: dl_headers,
-                    subtitle_url: None,
-                })
-                .await;
-
-            let signal_exit = Arc::clone(&signal_exit);
-            tokio::spawn(async move {
-                let mut cmd = tokio::process::Command::new("ffmpeg");
-                for var in ["LD_LIBRARY_PATH", "LD_PRELOAD", "APPIMAGE", "APPDIR", "OWD"] {
-                    cmd.env_remove(var);
-                }
-                cmd.args([
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    &proxy_url,
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "0:a:0?",
-                    "-c",
-                    "copy",
-                    "-movflags",
-                    "+faststart",
-                ])
-                .arg(&dest)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped());
-
-                let child_res = cmd.spawn();
-                let mut ok = false;
-                let mut err_msg = String::new();
-                match child_res {
-                    Ok(child) => {
-                        {
-                            let mut p = _pid_slot.lock().await;
-                            *p = child.id();
-                        }
-                        let dest_poll = dest.clone();
-                        let dl_id_poll = dl_id.clone();
-                        let downloads_poll = Arc::clone(&downloads_ref);
-                        let done_flag = Arc::new(AtomicBool::new(false));
-                        let done_poll = Arc::clone(&done_flag);
-                        let poller = tokio::spawn(async move {
-                            let start = std::time::Instant::now();
-                            while !done_poll.load(Ordering::Relaxed) {
-                                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-                                if let Ok(meta) = tokio::fs::metadata(&dest_poll).await {
-                                    let bytes = meta.len();
-                                    let elapsed = start.elapsed().as_secs_f64().max(0.5);
-                                    let mut list = downloads_poll.lock().await;
-                                    if let Some(entry) =
-                                        list.iter_mut().find(|d| d.id == dl_id_poll)
-                                    {
-                                        if entry.status == "Downloading" {
-                                            entry.downloaded = bytes;
-                                            entry.bytes_per_second = bytes as f64 / elapsed;
-                                            if let Some(tot) = entry.total.filter(|&t| t > 0) {
-                                                entry.percent =
-                                                    ((bytes as f64 / tot as f64) * 100.0).min(99.0);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                        match child.wait_with_output().await {
-                            Ok(out) if out.status.success() => ok = true,
-                            Ok(out) => {
-                                err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string()
-                            }
-                            Err(e) => err_msg = e.to_string(),
-                        }
-                        done_flag.store(true, Ordering::Relaxed);
-                        let _ = poller.await;
-                        {
-                            let mut p = _pid_slot.lock().await;
-                            *p = None;
-                        }
-                    }
-                    Err(e) => err_msg = format!("Failed to launch ffmpeg: {e}"),
-                }
-
-                let was_paused = cancel.load(Ordering::SeqCst);
-                let final_size = tokio::fs::metadata(&dest)
-                    .await
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                let mut list = downloads_ref.lock().await;
-                if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
-                    if was_paused {
-                        entry.status = "Paused".to_string();
-                        entry.bytes_per_second = 0.0;
-                    } else if ok && final_size > 0 {
-                        entry.downloaded = final_size;
-                        entry.percent = 100.0;
-                        entry.bytes_per_second = 0.0;
-                        entry.status = "Completed".to_string();
-                    } else {
-                        entry.bytes_per_second = 0.0;
-                        entry.status = if err_msg.is_empty() {
-                            "Failed".to_string()
-                        } else {
-                            format!("Failed: {err_msg}")
-                        };
-                    }
-                }
-                drop(list);
-                refresh_download_service(&app, &downloads_ref).await;
-                signal_exit();
-            });
-        }
-    } else {
-        let mut client_builder = moviebox_tui::net::http_client_builder_base()
+        set_download_status(downloads_ref, dl_id, "Downloading").await;
+        let mut client_builder = playora_core::net::http_client_builder_base()
             .connect_timeout(std::time::Duration::from_secs(15));
         let mut header_map = reqwest::header::HeaderMap::new();
         for (k, v) in &dl_headers {
@@ -2373,30 +2476,26 @@ async fn spawn_download_worker(
             .default_headers(header_map)
             .build()
             .unwrap_or_else(|_| service.http_client.clone());
-
-        let signal_exit = Arc::clone(&signal_exit);
-        tokio::spawn(async move {
-            let dl_id_cb = dl_id.clone();
-            let downloads_cb = Arc::clone(&downloads_ref);
-            let app_cb = app.clone();
-            // Notification updates are throttled to whole-percent changes
-            // so the plugin bridge is not hammered per chunk.
-            let last_notified = Arc::new(AtomicU64::new(u64::MAX));
-            let res = download::download(
-                &client,
-                &download_url,
-                &dest,
-                Arc::clone(&cancel),
-                move |prog| {
-                    let downloads_inner = Arc::clone(&downloads_cb);
-                    let id_inner = dl_id_cb.clone();
-                    let app_inner = app_cb.clone();
-                    let last_inner = Arc::clone(&last_notified);
-                    tokio::spawn(async move {
-                        let mut notify: Option<(String, i64)> = None;
-                        {
-                            let mut list = downloads_inner.lock().await;
-                            if let Some(entry) = list.iter_mut().find(|d| d.id == id_inner) {
+        let dl_id_cb = dl_id.to_string();
+        let downloads_cb = Arc::clone(downloads_ref);
+        let app_cb = app.clone();
+        let last_notified = Arc::new(AtomicU64::new(u64::MAX));
+        let res = download::download(
+            &client,
+            &download_url,
+            dest,
+            Arc::clone(cancel),
+            move |prog| {
+                let downloads_inner = Arc::clone(&downloads_cb);
+                let id_inner = dl_id_cb.clone();
+                let app_inner = app_cb.clone();
+                let last_inner = Arc::clone(&last_notified);
+                tokio::spawn(async move {
+                    let mut notify: Option<(String, i64)> = None;
+                    {
+                        let mut list = downloads_inner.lock().await;
+                        if let Some(entry) = list.iter_mut().find(|d| d.id == id_inner) {
+                            if entry.status == "Downloading" {
                                 entry.downloaded = prog.downloaded;
                                 entry.total = prog.total;
                                 entry.bytes_per_second = prog.bytes_per_second;
@@ -2408,67 +2507,270 @@ async fn spawn_download_worker(
                                     })
                                     .unwrap_or(0.0);
                                 let pct = entry.percent.round() as u64;
-                                if entry.status == "Downloading"
-                                    && last_inner.swap(pct, Ordering::Relaxed) != pct
-                                {
+                                if last_inner.swap(pct, Ordering::Relaxed) != pct {
                                     notify = Some((entry.title.clone(), pct as i64));
                                 }
                             }
                         }
-                        if let Some((title, pct)) = notify {
-                            set_download_service(&app_inner, true, &id_inner, "downloading", &title, pct);
-                        }
-                    });
-                },
-            )
-            .await;
-
-            // Finished file: publish to public Download/Playora
-            // (Android). Failure keeps the staging file — status still
-            // Completed, path still points at a real file.
-            let completed = matches!(
-                res,
-                Ok(moviebox_tui::download::DownloadOutcome::Completed { .. })
-            );
-            let public_path = if completed {
-                publish_download_public(&app, &dest).await
-            } else {
-                None
-            };
-
-            let mut done_notice: Option<(String, bool)> = None;
-            {
+                    }
+                    if let Some((title, pct)) = notify {
+                        set_download_service(
+                            &app_inner,
+                            true,
+                            &id_inner,
+                            "downloading",
+                            &title,
+                            pct,
+                        );
+                    }
+                });
+            },
+        )
+        .await;
+        match res {
+            Ok(playora_core::download::DownloadOutcome::Completed { .. }) => {
+                return AttemptOutcome::Completed(dest.clone());
+            }
+            Ok(playora_core::download::DownloadOutcome::Paused { bytes }) => {
                 let mut list = downloads_ref.lock().await;
                 if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
-                    entry.bytes_per_second = 0.0;
-                    match res {
-                        Ok(moviebox_tui::download::DownloadOutcome::Paused { bytes }) => {
-                            entry.downloaded = bytes;
-                            entry.status = "Paused".to_string();
-                        }
-                        Ok(_) => {
-                            entry.percent = 100.0;
-                            entry.status = "Completed".to_string();
-                            if let Some(public) = &public_path {
-                                entry.path = public.to_string_lossy().into_owned();
-                                entry.subtitle = format!("{} · Download/Playora", entry.subtitle);
-                            }
-                            done_notice = Some((entry.title.clone(), true));
-                        }
-                        Err(e) => {
-                            entry.status = format!("Failed: {}", e.user_message());
-                            done_notice = Some((entry.title.clone(), false));
-                        }
+                    entry.downloaded = bytes;
+                }
+                return AttemptOutcome::Paused;
+            }
+            Err(e) => last_err = e.user_message(),
+        }
+    }
+    if cancel.load(Ordering::SeqCst) {
+        AttemptOutcome::Paused
+    } else {
+        AttemptOutcome::Failed(if last_err.is_empty() {
+            "Download failed. Retry to try again.".to_string()
+        } else {
+            last_err
+        })
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[allow(clippy::too_many_arguments)]
+async fn attempt_dash_desktop(
+    downloads_ref: &Arc<Mutex<Vec<UiDownloadItem>>>,
+    proxy_mutex: &Arc<Mutex<Option<LocalStreamProxy>>>,
+    dl_id: &str,
+    dest: &PathBuf,
+    download_url: &str,
+    dl_headers: Vec<(String, String)>,
+    cancel: &Arc<AtomicBool>,
+    pid_slot: &Arc<Mutex<Option<u32>>>,
+) -> AttemptOutcome {
+    let proxy = {
+        let mut guard = proxy_mutex.lock().await;
+        if guard.is_none() {
+            match LocalStreamProxy::start().await {
+                Ok(p) => *guard = Some(p),
+                Err(e) => return AttemptOutcome::Failed(e),
+            }
+        }
+        match guard.clone() {
+            Some(p) => p,
+            None => return AttemptOutcome::Failed("Stream proxy unavailable".to_string()),
+        }
+    };
+    let (proxy_url, _) = proxy
+        .register(StreamEntry {
+            url: download_url.to_string(),
+            headers: dl_headers,
+            subtitle_url: None,
+        })
+        .await;
+    set_download_status(downloads_ref, dl_id, "Downloading").await;
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    for var in ["LD_LIBRARY_PATH", "LD_PRELOAD", "APPIMAGE", "APPDIR", "OWD"] {
+        cmd.env_remove(var);
+    }
+    cmd.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        &proxy_url,
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+    ])
+    .arg(dest)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped());
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return AttemptOutcome::Failed(format!("Failed to launch ffmpeg: {e}")),
+    };
+    {
+        let mut p = pid_slot.lock().await;
+        *p = child.id();
+    }
+    let out = child.wait_with_output().await;
+    {
+        let mut p = pid_slot.lock().await;
+        *p = None;
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return AttemptOutcome::Paused;
+    }
+    let final_size = tokio::fs::metadata(dest).await.map(|m| m.len()).unwrap_or(0);
+    match out {
+        Ok(o) if o.status.success() && final_size > 0 => {
+            AttemptOutcome::Completed(dest.clone())
+        }
+        Ok(o) => AttemptOutcome::Failed(
+            String::from_utf8_lossy(&o.stderr).trim().to_string(),
+        ),
+        Err(e) => AttemptOutcome::Failed(e.to_string()),
+    }
+}
+
+/// Spawn the download worker in the BACKGROUND and return at once:
+/// the entry already exists (Preparing), the sheet closes instantly,
+/// mirror resolution / queueing / fallback all happen here.
+#[allow(clippy::too_many_arguments)]
+async fn spawn_download_worker(
+    app: tauri::AppHandle,
+    service: Arc<PlayoraService>,
+    downloads_ref: Arc<Mutex<Vec<UiDownloadItem>>>,
+    proxy_mutex: Arc<Mutex<Option<LocalStreamProxy>>>,
+    dl_id: String,
+    dest: PathBuf,
+    req: DownloadRequest,
+    cancel: Arc<AtomicBool>,
+    pid_slot: Arc<Mutex<Option<u32>>>,
+    exited: Arc<AtomicBool>,
+    done: Arc<tokio::sync::Notify>,
+    torrent_stream_ref: Arc<Mutex<Option<torrent_stream::TorrentStreamSession>>>,
+    controls_ref: Arc<Mutex<HashMap<String, DownloadControl>>>,
+) -> Result<(), String> {
+    exited.store(false, Ordering::SeqCst);
+    tokio::spawn(async move {
+        // Queue cap: max 2 active; the rest wait visibly.
+        let permit = loop {
+            if cancel.load(Ordering::SeqCst) {
+                set_download_status(&downloads_ref, &dl_id, "Paused").await;
+                exited.store(true, Ordering::SeqCst);
+                done.notify_waiters();
+                return;
+            }
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                download_semaphore().acquire(),
+            )
+            .await
+            {
+                Ok(Ok(p)) => break p,
+                Ok(Err(_)) => break download_semaphore().acquire().await.unwrap(),
+                Err(_) => {
+                    set_download_status(&downloads_ref, &dl_id, "Waiting").await;
+                }
+            }
+        };
+        set_download_status(&downloads_ref, &dl_id, "Preparing").await;
+        refresh_download_service(&app, &downloads_ref).await;
+
+        // Candidates: chosen source first, then smart-ranked fallbacks.
+        let mut candidates: Vec<Release> = vec![req.release.clone()];
+        for f in &req.fallbacks {
+            if !candidates
+                .iter()
+                .any(|c| c.provider == f.provider && c.filename == f.filename)
+            {
+                candidates.push(f.clone());
+            }
+        }
+        let mut outcome = AttemptOutcome::Failed("No download source available".to_string());
+        for (i, cand) in candidates.iter().enumerate() {
+            if cancel.load(Ordering::SeqCst) {
+                outcome = AttemptOutcome::Paused;
+                break;
+            }
+            if i > 0 {
+                // Visible source switch on the entry itself.
+                let mut list = downloads_ref.lock().await;
+                if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
+                    entry.subtitle = format!(
+                        "{} · Switched source",
+                        cand.quality.as_deref().unwrap_or("Auto")
+                    );
+                    entry.status = "Preparing".to_string();
+                }
+                drop(list);
+            }
+            outcome = attempt_download_candidate(
+                &app,
+                &service,
+                &downloads_ref,
+                &proxy_mutex,
+                &dl_id,
+                &dest,
+                &req,
+                cand,
+                &cancel,
+                &pid_slot,
+                &torrent_stream_ref,
+            )
+            .await;
+            match &outcome {
+                AttemptOutcome::Completed(_) | AttemptOutcome::Paused => break,
+                AttemptOutcome::Failed(_) => continue,
+            }
+        }
+        drop(permit);
+
+        let public_path = match &outcome {
+            AttemptOutcome::Completed(final_dest) => {
+                publish_download_public(&app, final_dest).await
+            }
+            _ => None,
+        };
+        let mut done_notice: Option<(String, bool)> = None;
+        {
+            let mut list = downloads_ref.lock().await;
+            if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
+                entry.bytes_per_second = 0.0;
+                match outcome {
+                    AttemptOutcome::Completed(final_dest) => {
+                        entry.percent = 100.0;
+                        entry.downloaded = entry.total.unwrap_or(entry.downloaded);
+                        entry.status = "Completed".to_string();
+                        entry.path = public_path
+                            .as_ref()
+                            .unwrap_or(&final_dest)
+                            .to_string_lossy()
+                            .into_owned();
+                        done_notice = Some((entry.title.clone(), true));
+                    }
+                    AttemptOutcome::Paused => {
+                        entry.status = "Paused".to_string();
+                    }
+                    AttemptOutcome::Failed(e) => {
+                        entry.status = format!("Failed: {}", plain_failed_status(&format!("Failed: {e}")).trim_start_matches("Failed: "));
+                        done_notice = Some((entry.title.clone(), false));
                     }
                 }
             }
-            refresh_download_service(&app, &downloads_ref).await;
-            if let Some((title, success)) = done_notice {
-                notify_download_done(&app, &title, success);
-            }
-            signal_exit();
-        });
-    }
+        }
+        persist_downloads(&downloads_ref, &controls_ref).await;
+        refresh_download_service(&app, &downloads_ref).await;
+        if let Some((title, success)) = done_notice {
+            notify_download_done(&app, &title, success);
+        }
+        exited.store(true, Ordering::SeqCst);
+        done.notify_waiters();
+    });
     Ok(())
 }
 
@@ -2476,11 +2778,25 @@ async fn spawn_download_worker(
 async fn start_download(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-    req: DownloadRequest,
+    mut req: DownloadRequest,
 ) -> Result<UiDownloadItem, String> {
+    // Canonical isSeries: media_type / release season also count.
+    // A series download NEVER has season/episode 0 (duplicate bug).
+    let media_is_series = matches!(
+        req.media_type.as_deref().map(|m| m.to_ascii_lowercase()).as_deref(),
+        Some("series" | "anime" | "tv" | "show")
+    );
+    req.is_series = req.is_series || media_is_series || req.release.season.is_some();
+    if req.is_series {
+        if req.season == 0 { req.season = req.release.season.filter(|&n| n > 0).unwrap_or(1); }
+        if req.episode == 0 { req.episode = req.release.episode.filter(|&n| n > 0).unwrap_or(1); }
+        if let Some((se, ep)) = parse_season_episode(&req.release.filename) {
+            if req.release.season.is_none() { req.season = se; req.episode = ep; }
+        }
+    }
     let cfg = config::load();
     let custom_dir = cfg.download_dir.as_deref().map(PathBuf::from);
-    let base_dir = moviebox_tui::service::resolve_download_dir(custom_dir.as_deref());
+    let base_dir = playora_core::service::resolve_download_dir(custom_dir.as_deref());
     let safe_title = safe_file_stem(&req.title);
     let (target_dir, file_stem) = download::resolve_media_target(
         &base_dir,
@@ -2535,19 +2851,38 @@ async fn start_download(
             .iter()
             .find(|d| {
                 d.path == dest_str
-                    || ctrls
-                        .get(&d.id)
-                        .is_some_and(|c| c.dest.to_string_lossy() == dest_str)
+                    || ctrls.get(&d.id).is_some_and(|c| {
+                        c.dest.to_string_lossy() == dest_str
+                            || same_download_identity(
+                                &d.title, d.season, d.episode, Some(&c.req.release),
+                                &file_stem, req.season, req.episode, Some(&req.release),
+                            )
+                    })
             })
             .cloned();
         match existing {
-            Some(item) if item.status == "Downloading" || item.status == "Completed" => {
+            Some(item)
+                if matches!(item.status.as_str(), "Downloading" | "Preparing" | "Waiting" | "Completed") =>
+            {
+                // Merge generic pair into SxxEyy identity on the one entry.
+                if let Some(entry) = list.iter_mut().find(|d| d.id == item.id) {
+                    if entry.season == 0 && req.season > 0 {
+                        entry.season = req.season;
+                        entry.episode = req.episode;
+                        entry.is_series = true;
+                        entry.title = file_stem.clone();
+                    }
+                }
                 Start::Existing(item)
             }
             Some(item) => {
                 if let Some(entry) = list.iter_mut().find(|d| d.id == item.id) {
-                    entry.status = "Downloading".to_string();
+                    entry.status = "Preparing".to_string();
                     entry.bytes_per_second = 0.0;
+                    entry.season = req.season;
+                    entry.episode = req.episode;
+                    entry.is_series = req.is_series;
+                    entry.title = file_stem.clone();
                     if entry.cover_url.is_none() {
                         entry.cover_url = req.cover_url.clone();
                     }
@@ -2576,9 +2911,12 @@ async fn start_download(
                     total: req.release.size_bytes,
                     percent: 0.0,
                     bytes_per_second: 0.0,
-                    status: "Downloading".to_string(),
+                    status: "Preparing".to_string(),
                     path: dest_str.clone(),
                     cover_url: req.cover_url.clone(),
+                    season: req.season,
+                    episode: req.episode,
+                    is_series: req.is_series,
                 };
                 list.insert(0, item.clone());
                 Start::New(item)
@@ -2627,6 +2965,7 @@ async fn start_download(
         exited,
         done,
         Arc::clone(&state.torrent_stream),
+        Arc::clone(&state.download_controls),
     )
     .await
     {
@@ -2659,7 +2998,7 @@ async fn pause_download_inner(
         let Some(entry) = list.iter_mut().find(|d| d.id == id) else {
             return Err("Download entry not found".to_string());
         };
-        if entry.status != "Downloading" {
+        if !matches!(entry.status.as_str(), "Downloading" | "Preparing" | "Waiting") {
             return Err(format!("Cannot pause download in state: {}", entry.status));
         }
         entry.status = "Paused".to_string();
@@ -2703,13 +3042,13 @@ async fn retry_download_inner(
         let Some(entry) = list.iter_mut().find(|d| d.id == id) else {
             return Err("Download entry not found".to_string());
         };
-        if entry.status == "Downloading" {
+        if matches!(entry.status.as_str(), "Downloading" | "Preparing" | "Waiting") {
             return Err("Download is already active".to_string());
         }
         if entry.status == "Completed" {
             return Err("Download is already completed".to_string());
         }
-        entry.status = "Downloading".to_string();
+        entry.status = "Preparing".to_string();
         entry.bytes_per_second = 0.0;
     }
     let existing = state
@@ -2751,6 +3090,7 @@ async fn retry_download_inner(
         exited,
         done,
         Arc::clone(&state.torrent_stream),
+        Arc::clone(&state.download_controls),
     )
     .await
     {
@@ -2893,10 +3233,20 @@ fn collect_media_files(
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Never scan hidden / torrent work / partial / staging dirs:
+        // season-pack preallocated files there flooded Downloads.
+        if name.starts_with('.') || name.contains("torrent-part") {
+            continue;
+        }
         if path.is_dir() {
             collect_media_files(&path, out, base);
         } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let lower = ext.to_ascii_lowercase();
+            let lower_name = name.to_ascii_lowercase();
+            if lower_name.contains(".part") || lower_name.ends_with(".tmp") {
+                continue;
+            }
             if matches!(lower.as_str(), "mp4" | "mkv" | "webm" | "avi" | "mov") {
                 let meta = entry.metadata().ok();
                 let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -2918,9 +3268,10 @@ fn collect_media_files(
                     .components()
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
                     .collect();
-                let category = if comps
-                    .first()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("Series"))
+                // SxxExx in the name = episode, never labelled Movie.
+                let episode = parse_season_episode(&title);
+                let category = if episode.is_some()
+                    || comps.first().is_some_and(|c| c.eq_ignore_ascii_case("Series"))
                 {
                     "Series".to_string()
                 } else {
@@ -2928,6 +3279,15 @@ fn collect_media_files(
                 };
                 let group = if comps.len() >= 3 {
                     comps[1].clone()
+                } else if episode.is_some() {
+                    // "Dexter - S01E01" -> group "Dexter"
+                    let canon = canonical_title(&title);
+                    title
+                        .split(" - S")
+                        .next()
+                        .filter(|g| !g.is_empty())
+                        .map(|g| g.to_string())
+                        .unwrap_or(canon)
                 } else {
                     title.clone()
                 };
@@ -2945,67 +3305,101 @@ fn collect_media_files(
 }
 
 #[tauri::command]
-fn get_downloaded_library() -> Result<Vec<LocalMediaFile>, String> {
-    let cfg = config::load();
-    let custom_dir = cfg.download_dir.as_deref().map(PathBuf::from);
-    let base_dir = moviebox_tui::service::resolve_download_dir(custom_dir.as_deref());
-    let mut files = Vec::new();
-    collect_media_files(&base_dir, &mut files, &base_dir);
-    // Finished downloads are published to public Download/Playora
-    // (Android) — scan it too, deduped by path. The old
-    // Download/MovieBox folder is scanned as well during the
-    // transition, so files not yet migrated still play. Unreadable
-    // (scoped storage) simply yields nothing; the staging copy is only
-    // deleted after a successful publish, and our own MediaStore files
-    // are readable by direct path.
-    #[cfg(target_os = "android")]
-    {
-        for dir in [public_playora_dir(), public_moviebox_dir()] {
-            let mut public_files = Vec::new();
-            collect_media_files(&dir, &mut public_files, &dir);
-            for f in public_files {
-                if !files.iter().any(|x| x.path == f.path) {
-                    files.push(f);
+async fn get_downloaded_library(
+    state: State<'_, AppState>,
+) -> Result<Vec<LocalMediaFile>, String> {
+    restore_downloads(&state).await;
+    // Files owned by download entries: finished dedupe + active/
+    // paused/failed partials must never appear as On-device rows.
+    let (entry_paths, entry_identities): (Vec<String>, Vec<(String, usize, usize)>) = {
+        let list = state.downloads.lock().await;
+        let ctrls = state.download_controls.lock().await;
+        let mut paths: Vec<String> = list.iter().map(|d| d.path.clone()).collect();
+        for c in ctrls.values() {
+            paths.push(c.dest.to_string_lossy().into_owned());
+        }
+        let ids = list
+            .iter()
+            .map(|d| (d.title.clone(), d.season, d.episode))
+            .collect();
+        (paths, ids)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = config::load();
+        let custom_dir = cfg.download_dir.as_deref().map(PathBuf::from);
+        let base_dir = playora_core::service::resolve_download_dir(custom_dir.as_deref());
+        let mut files: Vec<LocalMediaFile> = Vec::new();
+        // Only completed/published: on Android the public folders;
+        // staging base_dir holds partials, so scan it only off-Android
+        // (desktop downloads land there completed, partials excluded
+        // by .part/hidden rules + entry dedupe below).
+        #[cfg(not(target_os = "android"))]
+        collect_media_files(&base_dir, &mut files, &base_dir);
+        #[cfg(target_os = "android")]
+        {
+            let _ = &base_dir;
+            for dir in [public_playora_dir(), public_moviebox_dir()] {
+                let mut public_files: Vec<LocalMediaFile> = Vec::new();
+                collect_media_files(&dir, &mut public_files, &dir);
+                for f in public_files {
+                    if !files.iter().any(|x| x.path == f.path) {
+                        files.push(f);
+                    }
                 }
             }
         }
-    }
-    files.sort_by(|a, b| b.modified.cmp(&a.modified));
-    Ok(files)
+        files.retain(|f| {
+            if entry_paths.iter().any(|p| p == &f.path) {
+                return false;
+            }
+            let (se, ep) = parse_season_episode(&f.title).unwrap_or((0, 0));
+            !entry_identities.iter().any(|(t, s, e)| {
+                same_download_identity(t, *s, *e, None, &f.title, se, ep, None)
+            })
+        });
+        files.sort_by(|a, b| b.modified.cmp(&a.modified));
+        Ok(files)
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]
-fn delete_local_file(path: String) -> Result<(), String> {
-    let p = PathBuf::from(&path);
-    if !p.exists() {
-        return Ok(());
-    }
-    let canonical =
-        std::fs::canonicalize(&p).map_err(|e| format!("Failed to resolve file path: {e}"))?;
-    let cfg = config::load();
-    let dl_dir = moviebox_tui::service::resolve_download_dir(
-        cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
-    );
-    let cache_dir = config::cache_dir();
-    #[cfg(target_os = "android")]
-    let roots = vec![
-        dl_dir,
-        cache_dir,
-        public_playora_dir(),
-        public_moviebox_dir(),
-    ];
-    #[cfg(not(target_os = "android"))]
-    let roots = vec![dl_dir, cache_dir];
-    let allowed = roots.into_iter().any(|root| {
-        std::fs::canonicalize(&root)
-            .map(|r| canonical.starts_with(r))
-            .unwrap_or(false)
-    });
-    if !allowed {
-        return Err("Refusing to delete file outside Playora directories".to_string());
-    }
-    std::fs::remove_file(&canonical).map_err(|e| format!("Failed to delete file: {e}"))?;
-    Ok(())
+async fn delete_local_file(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        if !p.exists() {
+            return Ok(());
+        }
+        let canonical =
+            std::fs::canonicalize(&p).map_err(|e| format!("Failed to resolve file path: {e}"))?;
+        let cfg = config::load();
+        let dl_dir = playora_core::service::resolve_download_dir(
+            cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
+        );
+        let cache_dir = config::cache_dir();
+        #[cfg(target_os = "android")]
+        let roots = vec![
+            dl_dir,
+            cache_dir,
+            public_playora_dir(),
+            public_moviebox_dir(),
+        ];
+        #[cfg(not(target_os = "android"))]
+        let roots = vec![dl_dir, cache_dir];
+        let allowed = roots.into_iter().any(|root| {
+            std::fs::canonicalize(&root)
+                .map(|r| canonical.starts_with(r))
+                .unwrap_or(false)
+        });
+        if !allowed {
+            return Err("Refusing to delete file outside Playora directories".to_string());
+        }
+        std::fs::remove_file(&canonical).map_err(|e| format!("Failed to delete file: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -3057,74 +3451,91 @@ async fn open_in_folder(app: tauri::AppHandle, path: String) -> Result<(), Strin
 #[tauri::command]
 async fn get_downloads(state: State<'_, AppState>) -> Result<Vec<UiDownloadItem>, String> {
     restore_downloads(&state).await;
-    persist_downloads(&state.downloads, &state.download_controls).await;
     let list = state.downloads.lock().await;
     Ok(list.clone())
 }
 
 #[tauri::command]
-fn get_history() -> Result<Vec<UiHistoryItem>, String> {
-    let mut hist = HistoryManager::new();
-    hist.reconcile_pending_playback_states();
-    let mut items: Vec<UiHistoryItem> = hist
-        .recent
-        .iter()
-        .map(|h| UiHistoryItem {
-            provider: h.provider.clone(),
-            subject_id: h.subject_id.clone(),
-            title: h.title.clone(),
-            cover_url: h.cover_url.clone(),
-            stype: h.stype,
-            release_year: h.release_year.clone(),
-            season: h.season,
-            episode: h.episode,
-            timestamp: h.timestamp,
-            duration_seconds: h.duration_seconds,
-            progress_seconds: h.progress_seconds,
-            percent: h.progress_percentage().unwrap_or(0.0),
-            formatted_progress: h.formatted_progress(),
-            completed: h.completed,
-        })
-        .collect();
-    items.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-    Ok(items)
+async fn get_history() -> Result<Vec<UiHistoryItem>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut hist = HistoryManager::new();
+        hist.reconcile_pending_playback_states();
+        let mut items: Vec<UiHistoryItem> = hist
+            .recent
+            .iter()
+            .map(|h| UiHistoryItem {
+                provider: h.provider.clone(),
+                subject_id: h.subject_id.clone(),
+                title: h.title.clone(),
+                cover_url: h.cover_url.clone(),
+                stype: h.stype,
+                release_year: h.release_year.clone(),
+                season: h.season,
+                episode: h.episode,
+                timestamp: h.timestamp,
+                duration_seconds: h.duration_seconds,
+                progress_seconds: h.progress_seconds,
+                percent: h.progress_percentage().unwrap_or(0.0),
+                formatted_progress: h.formatted_progress(),
+                completed: h.completed,
+            })
+            .collect();
+        items.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        items
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 /// Batch 3: remove one entry from watch history (also removes its watched
 /// state), or clear the whole history. Used by the History page, the
 /// Browse-feed history section and the embedded history lists.
 #[tauri::command]
-fn remove_history_item(
+async fn remove_history_item(
     provider: String,
     subject_id: String,
     season: usize,
     episode: usize,
 ) -> Result<(), String> {
-    let mut hist = HistoryManager::new();
-    hist.remove(&provider, &subject_id, season, episode);
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut hist = HistoryManager::new();
+        hist.remove(&provider, &subject_id, season, episode);
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn clear_history() -> Result<(), String> {
-    let mut hist = HistoryManager::new();
-    hist.clear();
-    Ok(())
+async fn clear_history() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut hist = HistoryManager::new();
+        hist.clear();
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn get_favorites() -> Result<Vec<FavoriteItem>, String> {
-    let favs = FavoritesManager::new();
-    Ok(favs.items)
+async fn get_favorites() -> Result<Vec<FavoriteItem>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let favs = FavoritesManager::new();
+        favs.items
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn toggle_favorite(provider: String, details: MediaDetails) -> Result<bool, String> {
-    let mut favs = FavoritesManager::new();
-    let item = FavoriteItem::from_details(&provider, &details);
-    let now_fav = favs.toggle(item);
-    favs.save();
-    Ok(now_fav)
+async fn toggle_favorite(provider: String, details: MediaDetails) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut favs = FavoritesManager::new();
+        let item = FavoriteItem::from_details(&provider, &details);
+        let now_fav = favs.toggle(item);
+        favs.save();
+        now_fav
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 fn load_tv_playlists() -> Vec<String> {
@@ -3208,124 +3619,137 @@ fn normalize_default_player(value: &str) -> String {
         "builtin" => "builtin".to_string(),
         "mpv" => "mpv".to_string(),
         "vlc" => "vlc".to_string(),
-        _ => builtin_player_name(),
+        _ => "mpv".to_string(),
     }
 }
 
 #[tauri::command]
-fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
-    #[cfg(not(target_os = "android"))]
-    let cfg = {
-        let current = config::load();
-        if !current.builtin_default_migrated {
-            config::update(|c| {
-                c.default_player = Some(builtin_player_name());
-                c.builtin_default_migrated = true;
-            })
-        } else {
-            current
-        }
-    };
-    #[cfg(target_os = "android")]
-    let cfg = config::load();
-
-    #[cfg(target_os = "android")]
-    let detected: Vec<String> = {
-        // Only the built-in player is offered now; the plugin is still
-        // queried, but its result is filtered down to "builtin".
-        let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
-        let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("detectPlayers", ());
-        let found: Vec<String> = res
-            .ok()
-            .and_then(|v: serde_json::Value| {
-                v.get("players")
-                    .and_then(|p: &serde_json::Value| p.as_array())
-                    .cloned()
-            })
-            .map(|arr: Vec<serde_json::Value>| {
-                arr.into_iter()
-                    .filter_map(|x: serde_json::Value| x.as_str().map(|s: &str| s.to_string()))
-                    .filter(|s| s == "builtin")
-                    .collect()
-            })
-            .unwrap_or_default();
-        if found.is_empty() {
-            vec!["builtin".to_string()]
-        } else {
-            found
-        }
-    };
-
-    #[cfg(not(target_os = "android"))]
-    let detected: Vec<String> = {
-        let _ = app;
-        let mut found = player::detect();
-        if found.is_empty() {
-            player::clear_cached_player_executables();
-            found = player::detect();
-        }
-        let mut players = vec!["builtin".to_string()];
-        for k in found {
-            match k {
-                PlayerKind::Mpv => players.push("mpv".to_string()),
-                PlayerKind::Vlc => players.push("vlc".to_string()),
-                _ => {}
+async fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(not(target_os = "android"))]
+        let cfg = {
+            let current = config::load();
+            if !current.external_default_migrated {
+                config::update(|c| {
+                    // PC stable rule: default external MPV/VLC (backend
+                    // falls back to whichever is detected); a deliberate
+                    // mpv/vlc choice is kept, forced-builtin is undone.
+                    if !matches!(c.default_player.as_deref(), Some("mpv") | Some("vlc")) {
+                        c.default_player = Some("mpv".to_string());
+                    }
+                    c.builtin_default_migrated = true;
+                    c.external_default_migrated = true;
+                })
+            } else {
+                current
             }
+        };
+        #[cfg(target_os = "android")]
+        let cfg = config::load();
+
+        #[cfg(target_os = "android")]
+        let detected: Vec<String> = {
+            let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
+            let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("detectPlayers", ());
+            let found: Vec<String> = res
+                .ok()
+                .and_then(|v: serde_json::Value| {
+                    v.get("players")
+                        .and_then(|p: &serde_json::Value| p.as_array())
+                        .cloned()
+                })
+                .map(|arr: Vec<serde_json::Value>| {
+                    arr.into_iter()
+                        .filter_map(|x: serde_json::Value| x.as_str().map(|s: &str| s.to_string()))
+                        .filter(|s| s == "builtin")
+                        .collect()
+                })
+                .unwrap_or_default();
+            if found.is_empty() {
+                vec!["builtin".to_string()]
+            } else {
+                found
+            }
+        };
+
+        #[cfg(not(target_os = "android"))]
+        let detected: Vec<String> = {
+            let _ = app;
+            let mut found = player::detect();
+            if found.is_empty() {
+                player::clear_cached_player_executables();
+                found = player::detect();
+            }
+            let mut players: Vec<String> = Vec::new();
+            for k in found {
+                match k {
+                    PlayerKind::Mpv => players.push("mpv".to_string()),
+                    PlayerKind::Vlc => players.push("vlc".to_string()),
+                    _ => {}
+                }
+            }
+            players.push("builtin".to_string());
+            players
+        };
+
+        let dl_dir = playora_core::service::resolve_download_dir(
+            cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
+        );
+        #[cfg(target_os = "android")]
+        let fallback_player = builtin_player_name();
+        #[cfg(not(target_os = "android"))]
+        let fallback_player = "mpv".to_string();
+
+        UiSettings {
+            default_player: cfg
+                .default_player
+                .map(|p| normalize_default_player(&p))
+                .unwrap_or(fallback_player),
+            active_provider: cfg.active_provider.cache_key().to_string(),
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            detected_players: detected,
+            tv_playlists: load_tv_playlists(),
+            auto_update: cfg.auto_update,
+            last_update_check: cfg.last_update_check,
+            auto_switch: cfg.auto_switch,
         }
-        players
-    };
-
-    let dl_dir = moviebox_tui::service::resolve_download_dir(
-        cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
-    );
-    // Default to Playora's built-in player across all platforms; external
-    // players (mpv, vlc) remain selectable in Settings via detected_players.
-    let fallback_player = builtin_player_name();
-
-    Ok(UiSettings {
-        default_player: cfg
-            .default_player
-            .map(|p| normalize_default_player(&p))
-            .unwrap_or(fallback_player),
-        active_provider: cfg.active_provider.cache_key().to_string(),
-        download_dir: dl_dir.to_string_lossy().into_owned(),
-        detected_players: detected,
-        tv_playlists: load_tv_playlists(),
-        auto_update: cfg.auto_update,
-        last_update_check: cfg.last_update_check,
-        auto_switch: cfg.auto_switch,
     })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn save_settings(
+async fn save_settings(
     default_player: String,
     active_provider: String,
     download_dir: Option<String>,
     auto_switch: Option<bool>,
 ) -> Result<(), String> {
-    config::update(|cfg| {
-        cfg.default_player = Some(normalize_default_player(&default_player));
-        if let Some(kind) = ProviderKind::parse(&active_provider) {
-            cfg.active_provider = kind;
-        }
-        if let Some(dir) = download_dir {
-            let trimmed = dir.trim().to_string();
-            cfg.download_dir = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            };
-        }
-        if let Some(auto) = auto_switch {
-            cfg.auto_switch = auto;
-        }
-    });
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        config::update(|cfg| {
+            cfg.default_player = Some(normalize_default_player(&default_player));
+            if let Some(kind) = ProviderKind::parse(&active_provider) {
+                cfg.active_provider = kind;
+            }
+            if let Some(dir) = download_dir {
+                let trimmed = dir.trim().to_string();
+                cfg.download_dir = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+            }
+            if let Some(auto) = auto_switch {
+                cfg.auto_switch = auto;
+            }
+        });
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn save_watch_progress(
+async fn save_watch_progress(
     provider: String,
     subject_id: String,
     season: usize,
@@ -3337,56 +3761,59 @@ fn save_watch_progress(
     if subject_id.is_empty() || provider == "live" {
         return Ok(());
     }
-    let kind = parse_provider(Some(&provider));
-    let mut hist = HistoryManager::new();
-    if let Some(existing) = hist
-        .get_item(
-            kind.cache_key(),
-            &subject_id,
-            season,
-            episode,
-            title.as_deref(),
-        )
-        .cloned()
-    {
-        let dur_opt = if duration_seconds > 0 {
-            Some(duration_seconds)
+    tauri::async_runtime::spawn_blocking(move || {
+        let kind = parse_provider(Some(&provider));
+        let mut hist = HistoryManager::new();
+        if let Some(existing) = hist
+            .get_item(
+                kind.cache_key(),
+                &subject_id,
+                season,
+                episode,
+                title.as_deref(),
+            )
+            .cloned()
+        {
+            let dur_opt = if duration_seconds > 0 {
+                Some(duration_seconds)
+            } else {
+                existing.duration_seconds
+            };
+            let completed = dur_opt.is_some_and(|d| d > 0 && position_seconds as f64 >= d as f64 * 0.9);
+            hist.update_progress(existing, position_seconds, dur_opt, completed);
+            hist.save();
         } else {
-            existing.duration_seconds
-        };
-        let completed = dur_opt.is_some_and(|d| d > 0 && position_seconds as f64 >= d as f64 * 0.9);
-        hist.update_progress(existing, position_seconds, dur_opt, completed);
-        hist.save();
-    } else {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let dur_opt = if duration_seconds > 0 {
-            Some(duration_seconds)
-        } else {
-            None
-        };
-        let completed = dur_opt.is_some_and(|d| d > 0 && position_seconds as f64 >= d as f64 * 0.9);
-        let entry = WatchHistoryItem {
-            provider: kind.cache_key().to_string(),
-            subject_id: subject_id.clone(),
-            title: title.filter(|t| !t.trim().is_empty()).unwrap_or(subject_id),
-            cover_url: None,
-            stype: if season > 0 || episode > 0 { 2 } else { 1 },
-            release_year: String::new(),
-            season,
-            episode,
-            timestamp: now,
-            duration_seconds: dur_opt,
-            progress_seconds: position_seconds,
-            completed,
-            stream_filename: None,
-        };
-        hist.update_progress(entry, position_seconds, dur_opt, completed);
-        hist.save();
-    }
-    Ok(())
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let dur_opt = if duration_seconds > 0 {
+                Some(duration_seconds)
+            } else {
+                None
+            };
+            let completed = dur_opt.is_some_and(|d| d > 0 && position_seconds as f64 >= d as f64 * 0.9);
+            let entry = WatchHistoryItem {
+                provider: kind.cache_key().to_string(),
+                subject_id: subject_id.clone(),
+                title: title.filter(|t| !t.trim().is_empty()).unwrap_or(subject_id),
+                cover_url: None,
+                stype: if season > 0 || episode > 0 { 2 } else { 1 },
+                release_year: String::new(),
+                season,
+                episode,
+                timestamp: now,
+                duration_seconds: dur_opt,
+                progress_seconds: position_seconds,
+                completed,
+                stream_filename: None,
+            };
+            hist.update_progress(entry, position_seconds, dur_opt, completed);
+            hist.save();
+        }
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3408,11 +3835,18 @@ pub struct PlayerPrefs {
     pub player_volume: f32,
     #[serde(rename = "speed", alias = "playback_speed")]
     pub playback_speed: f32,
+    /// Aspect/fit preference: "fit" | "zoom" | "fill".
+    #[serde(default = "default_aspect")]
+    pub aspect: String,
     pub auto_next: bool,
     #[serde(rename = "volume_boost_pct", default = "default_volume_boost_pct")]
     pub volume_boost_pct: u32,
     #[serde(rename = "builtin_player_custom", default)]
     pub builtin_player_custom: String,
+}
+
+fn default_aspect() -> String {
+    "fit".to_string()
 }
 
 fn default_volume_boost_pct() -> u32 {
@@ -3430,6 +3864,7 @@ impl Default for PlayerPrefs {
             player_brightness: -1.0,
             player_volume: 1.0,
             playback_speed: 1.0,
+            aspect: default_aspect(),
             auto_next: true,
             volume_boost_pct: 100,
             builtin_player_custom: String::new(),
@@ -3438,50 +3873,62 @@ impl Default for PlayerPrefs {
 }
 
 #[tauri::command]
-fn get_player_prefs() -> Result<PlayerPrefs, String> {
-    let cfg = config::load();
-    Ok(PlayerPrefs {
-        player_quality: cfg.player_quality,
-        captions_enabled: cfg.captions_enabled,
-        caption_theme: cfg.caption_theme,
-        caption_size: cfg.caption_size,
-        caption_language: cfg.caption_language,
-        // 1.0 was the old default and there is no brightness setting in
-        // the UI, so a saved 1.0 was never user-chosen — it forced every
-        // playback to full brightness. Treat it as system default.
-        player_brightness: if cfg.player_brightness >= 1.0 {
-            -1.0
-        } else {
-            cfg.player_brightness
-        },
-        player_volume: cfg.player_volume,
-        playback_speed: cfg.playback_speed,
-        auto_next: cfg.auto_next,
-        volume_boost_pct: cfg.volume_boost_pct.clamp(100, 200),
-        builtin_player_custom: cfg.builtin_player_custom,
+async fn get_player_prefs() -> Result<PlayerPrefs, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = config::load();
+        PlayerPrefs {
+            player_quality: cfg.player_quality,
+            captions_enabled: cfg.captions_enabled,
+            caption_theme: cfg.caption_theme,
+            caption_size: cfg.caption_size,
+            caption_language: cfg.caption_language,
+            // 1.0 was the old default and there is no brightness setting in
+            // the UI, so a saved 1.0 was never user-chosen — it forced every
+            // playback to full brightness. Treat it as system default.
+            player_brightness: if cfg.player_brightness >= 1.0 {
+                -1.0
+            } else {
+                cfg.player_brightness
+            },
+            player_volume: cfg.player_volume,
+            playback_speed: cfg.playback_speed,
+            aspect: cfg.player_aspect,
+            auto_next: cfg.auto_next,
+            volume_boost_pct: cfg.volume_boost_pct.clamp(100, 200),
+            builtin_player_custom: cfg.builtin_player_custom,
+        }
     })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 #[tauri::command]
-fn save_player_prefs(prefs: PlayerPrefs) -> Result<(), String> {
-    config::update(|cfg| {
-        cfg.player_quality = prefs.player_quality;
-        cfg.captions_enabled = prefs.captions_enabled;
-        cfg.caption_theme = prefs.caption_theme;
-        cfg.caption_size = prefs.caption_size.clamp(50, 200);
-        cfg.caption_language = prefs.caption_language;
-        cfg.player_brightness = if prefs.player_brightness < 0.0 {
-            -1.0
-        } else {
-            prefs.player_brightness.clamp(0.02, 1.0)
-        };
-        cfg.player_volume = prefs.player_volume.clamp(0.0, 1.5);
-        cfg.playback_speed = prefs.playback_speed.clamp(0.25, 4.0);
-        cfg.auto_next = prefs.auto_next;
-        cfg.volume_boost_pct = prefs.volume_boost_pct.clamp(100, 200);
-        cfg.builtin_player_custom = prefs.builtin_player_custom;
-    });
-    Ok(())
+async fn save_player_prefs(prefs: PlayerPrefs) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        config::update(|cfg| {
+            cfg.player_quality = prefs.player_quality;
+            cfg.captions_enabled = prefs.captions_enabled;
+            cfg.caption_theme = prefs.caption_theme;
+            cfg.caption_size = prefs.caption_size.clamp(50, 200);
+            cfg.caption_language = prefs.caption_language;
+            cfg.player_brightness = if prefs.player_brightness < 0.0 {
+                -1.0
+            } else {
+                prefs.player_brightness.clamp(0.02, 1.0)
+            };
+            cfg.player_volume = prefs.player_volume.clamp(0.0, 1.5);
+            cfg.playback_speed = prefs.playback_speed.clamp(0.25, 4.0);
+            cfg.player_aspect = match prefs.aspect.as_str() {
+                "zoom" | "fill" => prefs.aspect,
+                _ => "fit".to_string(),
+            };
+            cfg.auto_next = prefs.auto_next;
+            cfg.volume_boost_pct = prefs.volume_boost_pct.clamp(100, 200);
+            cfg.builtin_player_custom = prefs.builtin_player_custom;
+        });
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))
 }
 
 /// Wi-Fi-only gate for in-app torrent streaming (the backend cannot see
@@ -3548,6 +3995,15 @@ pub struct PlayerState {
     pub closed: bool,
     /// "Up next" countdown running — keep polling for next_requested.
     pub auto_next_pending: bool,
+    /// Android: current source failed (HTTP 403/404/410/5xx,
+    /// network, decoder, ...). The player stays open showing
+    /// "Trying another source…"; the frontend auto-falls back and
+    /// swaps via a fresh launch, or reports all-fail through
+    /// episode_load_failed. Not consumed on read — dedupe by
+    /// playback_error_seq. Desktop: always false/None/0.
+    pub playback_failed: bool,
+    pub playback_error_code: Option<String>,
+    pub playback_error_seq: u64,
     /// In-player prefs as the native Android player last reported
     /// them. Desktop returns the defaults below — the desktop player
     /// persists its own changes straight into the shared prefs via
@@ -3558,159 +4014,251 @@ pub struct PlayerState {
     pub caption_theme: String,
     pub quality: String,
     pub brightness: f32,
+    pub aspect: String,
 }
 
+/// Frontend all-fail report for the in-player episode swap /
+/// source fallback: the Android player stays open and shows a
+/// plain-words card with Retry / Stay here instead of closing.
+/// Desktop has no such overlay — no-op.
 #[tauri::command]
-fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> PlayerState {
+async fn episode_load_failed(app: tauri::AppHandle, message: String) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        let _ = state;
         let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
-        let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("getPlayerState", ());
-        match res {
-            Ok(v) => PlayerState {
-                position_seconds: v
-                    .get("positionSeconds")
-                    .and_then(|x: &serde_json::Value| x.as_u64())
-                    .unwrap_or(0),
-                duration_seconds: v
-                    .get("durationSeconds")
-                    .and_then(|x: &serde_json::Value| x.as_u64())
-                    .unwrap_or(0),
-                next_requested: v
-                    .get("nextRequested")
-                    .and_then(|x: &serde_json::Value| x.as_bool())
-                    .unwrap_or(false),
-                prev_requested: v
-                    .get("prevRequested")
-                    .and_then(|x: &serde_json::Value| x.as_bool())
-                    .unwrap_or(false),
-                ended: v
-                    .get("ended")
-                    .and_then(|x: &serde_json::Value| x.as_bool())
-                    .unwrap_or(false),
-                closed: v
-                    .get("closed")
-                    .and_then(|x: &serde_json::Value| x.as_bool())
-                    .unwrap_or(false),
-                auto_next_pending: v
-                    .get("autoNextPending")
-                    .and_then(|x: &serde_json::Value| x.as_bool())
-                    .unwrap_or(false),
-                // In-player prefs reported by the native player (see
-                // PlayerActivity.currentSpeed etc.). Defaults = the
-                // launch values, so an old build that doesn't report
-                // them reads back exactly what was sent in.
-                speed: v
-                    .get("speed")
-                    .and_then(|x: &serde_json::Value| x.as_f64())
-                    .map(|x| x as f32)
-                    .unwrap_or(1.0),
-                captions_enabled: v
-                    .get("captionsEnabled")
-                    .and_then(|x: &serde_json::Value| x.as_bool())
-                    .unwrap_or(true),
-                caption_theme: v
-                    .get("captionTheme")
-                    .and_then(|x: &serde_json::Value| x.as_str())
-                    .unwrap_or("default")
-                    .to_string(),
-                quality: v
-                    .get("quality")
-                    .and_then(|x: &serde_json::Value| x.as_str())
-                    .unwrap_or("auto")
-                    .to_string(),
-                brightness: v
-                    .get("brightness")
-                    .and_then(|x: &serde_json::Value| x.as_f64())
-                    .map(|x| x as f32)
-                    .unwrap_or(-1.0),
-            },
-            Err(_) => PlayerState {
-                position_seconds: 0,
-                duration_seconds: 0,
-                next_requested: false,
-                prev_requested: false,
-                ended: false,
-                closed: false,
-                auto_next_pending: false,
-                speed: 1.0,
-                captions_enabled: true,
-                caption_theme: "default".to_string(),
-                quality: "auto".to_string(),
-                brightness: -1.0,
-            },
-        }
+        let payload = serde_json::json!({ "message": message });
+        let res: Result<(), _> = handle.0.run_mobile_plugin("episodeLoadFailed", payload);
+        res.map_err(|e| format!("Could not report episode load failure: {e}"))?;
+        Ok(())
     }
     #[cfg(not(target_os = "android"))]
     {
         let _ = app;
-        let Ok(mut guard) = state.desktop_player.lock() else {
-            return PlayerState {
-                position_seconds: 0,
-                duration_seconds: 0,
-                next_requested: false,
-                prev_requested: false,
-                ended: false,
-                closed: false,
-                auto_next_pending: false,
-                speed: 1.0,
-                captions_enabled: true,
-                caption_theme: "default".to_string(),
-                quality: "auto".to_string(),
-                brightness: -1.0,
-            };
-        };
-        let Some(sess) = guard.as_mut() else {
-            return PlayerState {
-                position_seconds: 0,
-                duration_seconds: 0,
-                next_requested: false,
-                prev_requested: false,
-                ended: false,
-                closed: false,
-                auto_next_pending: false,
-                speed: 1.0,
-                captions_enabled: true,
-                caption_theme: "default".to_string(),
-                quality: "auto".to_string(),
-                brightness: -1.0,
-            };
-        };
-        if sess.running {
-            if let Some(ref endpoint) = sess.ipc_endpoint {
-                if let Ok(snap) = mpv_ipc::snapshot(endpoint, sess.bundled_mpv) {
-                    if snap.position_seconds > 0.0 {
-                        sess.last_position = snap.position_seconds as u64;
-                    }
-                    if snap.duration_seconds > 0.0 {
-                        sess.last_duration = snap.duration_seconds as u64;
-                    }
-                }
+        let _ = message;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn get_player_state(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PlayerState, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = state;
+        let app_clone = app.clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            let handle = app_clone.state::<AndroidPlayerHandle<tauri::Wry>>();
+            let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("getPlayerState", ());
+            match res {
+                Ok(v) => PlayerState {
+                    position_seconds: v
+                        .get("positionSeconds")
+                        .and_then(|x: &serde_json::Value| x.as_u64())
+                        .unwrap_or(0),
+                    duration_seconds: v
+                        .get("durationSeconds")
+                        .and_then(|x: &serde_json::Value| x.as_u64())
+                        .unwrap_or(0),
+                    next_requested: v
+                        .get("nextRequested")
+                        .and_then(|x: &serde_json::Value| x.as_bool())
+                        .unwrap_or(false),
+                    prev_requested: v
+                        .get("prevRequested")
+                        .and_then(|x: &serde_json::Value| x.as_bool())
+                        .unwrap_or(false),
+                    ended: v
+                        .get("ended")
+                        .and_then(|x: &serde_json::Value| x.as_bool())
+                        .unwrap_or(false),
+                    closed: v
+                        .get("closed")
+                        .and_then(|x: &serde_json::Value| x.as_bool())
+                        .unwrap_or(false),
+                    auto_next_pending: v
+                        .get("autoNextPending")
+                        .and_then(|x: &serde_json::Value| x.as_bool())
+                        .unwrap_or(false),
+                    playback_failed: v
+                        .get("playbackFailed")
+                        .and_then(|x: &serde_json::Value| x.as_bool())
+                        .unwrap_or(false),
+                    playback_error_code: v
+                        .get("playbackErrorCode")
+                        .and_then(|x: &serde_json::Value| x.as_str())
+                        .map(|x| x.to_string()),
+                    playback_error_seq: v
+                        .get("playbackErrorSeq")
+                        .and_then(|x: &serde_json::Value| x.as_u64())
+                        .unwrap_or(0),
+                    speed: v
+                        .get("speed")
+                        .and_then(|x: &serde_json::Value| x.as_f64())
+                        .map(|x| x as f32)
+                        .unwrap_or(1.0),
+                    captions_enabled: v
+                        .get("captionsEnabled")
+                        .and_then(|x: &serde_json::Value| x.as_bool())
+                        .unwrap_or(true),
+                    caption_theme: v
+                        .get("captionTheme")
+                        .and_then(|x: &serde_json::Value| x.as_str())
+                        .unwrap_or("default")
+                        .to_string(),
+                    quality: v
+                        .get("quality")
+                        .and_then(|x: &serde_json::Value| x.as_str())
+                        .unwrap_or("auto")
+                        .to_string(),
+                    brightness: v
+                        .get("brightness")
+                        .and_then(|x: &serde_json::Value| x.as_f64())
+                        .map(|x| x as f32)
+                        .unwrap_or(-1.0),
+                    aspect: v
+                        .get("aspect")
+                        .and_then(|x: &serde_json::Value| x.as_str())
+                        .unwrap_or("fit")
+                        .to_string(),
+                },
+                Err(_) => PlayerState {
+                    position_seconds: 0,
+                    duration_seconds: 0,
+                    next_requested: false,
+                    prev_requested: false,
+                    ended: false,
+                    closed: false,
+                    auto_next_pending: false,
+                    playback_failed: false,
+                    playback_error_code: None,
+                    playback_error_seq: 0,
+                    speed: 1.0,
+                    captions_enabled: true,
+                    caption_theme: "default".to_string(),
+                    quality: "auto".to_string(),
+                    brightness: -1.0,
+                    aspect: "fit".to_string(),
+                },
             }
-            if let Some(ref sf) = sess.state_file {
-                if let Ok(raw) = std::fs::read_to_string(sf) {
-                    if let Ok(st) =
-                        serde_json::from_str::<moviebox_tui::history::PendingPlaybackState>(&raw)
-                    {
-                        sess.last_position = st.progress_seconds;
-                        if let Some(d) = st.duration_seconds.filter(|&d| d > 0) {
-                            sess.last_duration = d;
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}"));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        let snapshot_info = {
+            let Ok(mut guard) = state.desktop_player.lock() else {
+                return Ok(PlayerState {
+                    position_seconds: 0,
+                    duration_seconds: 0,
+                    next_requested: false,
+                    prev_requested: false,
+                    ended: false,
+                    closed: false,
+                    auto_next_pending: false,
+                    playback_failed: false,
+                    playback_error_code: None,
+                    playback_error_seq: 0,
+                    speed: 1.0,
+                    captions_enabled: true,
+                    caption_theme: "default".to_string(),
+                    quality: "auto".to_string(),
+                    brightness: -1.0,
+                    aspect: "fit".to_string(),
+                });
+            };
+            let Some(sess) = guard.as_mut() else {
+                return Ok(PlayerState {
+                    position_seconds: 0,
+                    duration_seconds: 0,
+                    next_requested: false,
+                    prev_requested: false,
+                    ended: false,
+                    closed: false,
+                    auto_next_pending: false,
+                    playback_failed: false,
+                    playback_error_code: None,
+                    playback_error_seq: 0,
+                    speed: 1.0,
+                    captions_enabled: true,
+                    caption_theme: "default".to_string(),
+                    quality: "auto".to_string(),
+                    brightness: -1.0,
+                    aspect: "fit".to_string(),
+                });
+            };
+            let next_req = sess.next_requested;
+            sess.next_requested = false;
+            (
+                sess.running,
+                sess.ipc_endpoint.clone(),
+                sess.bundled_mpv,
+                sess.state_file.clone(),
+                sess.last_position,
+                sess.last_duration,
+                next_req,
+                sess.ended,
+            )
+        };
+
+        let (running, ipc_endpoint, bundled_mpv, state_file, mut pos, mut dur, next_requested, ended) =
+            snapshot_info;
+
+        if running {
+            let (new_pos, new_dur) = tauri::async_runtime::spawn_blocking(move || {
+                let mut p = pos;
+                let mut d = dur;
+                if let Some(ref endpoint) = ipc_endpoint {
+                    if let Ok(snap) = mpv_ipc::snapshot(endpoint, bundled_mpv) {
+                        if snap.position_seconds > 0.0 {
+                            p = snap.position_seconds as u64;
+                        }
+                        if snap.duration_seconds > 0.0 {
+                            d = snap.duration_seconds as u64;
                         }
                     }
                 }
+                if let Some(ref sf) = state_file {
+                    if let Ok(raw) = std::fs::read_to_string(sf) {
+                        if let Ok(st) =
+                            serde_json::from_str::<playora_core::history::PendingPlaybackState>(&raw)
+                        {
+                            p = st.progress_seconds;
+                            if let Some(sd) = st.duration_seconds.filter(|&sd| sd > 0) {
+                                d = sd;
+                            }
+                        }
+                    }
+                }
+                (p, d)
+            })
+            .await
+            .map_err(|e| format!("Task failed: {e}"))?;
+
+            pos = new_pos;
+            dur = new_dur;
+            if let Ok(mut guard) = state.desktop_player.lock() {
+                if let Some(sess) = guard.as_mut() {
+                    sess.last_position = pos;
+                    sess.last_duration = dur;
+                }
             }
         }
-        let next_req = sess.next_requested;
-        sess.next_requested = false;
-        PlayerState {
-            position_seconds: sess.last_position,
-            duration_seconds: sess.last_duration,
-            next_requested: next_req,
+
+        Ok(PlayerState {
+            position_seconds: pos,
+            duration_seconds: dur,
+            next_requested,
             prev_requested: false,
-            ended: sess.ended,
+            ended,
             closed: false,
             auto_next_pending: false,
+            playback_failed: false,
+            playback_error_code: None,
+            playback_error_seq: 0,
             // Desktop reports defaults: the desktop player persists
             // its own changes via onUpdatePrefs, and the frontend
             // only applies these fields on Android.
@@ -3719,27 +4267,38 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
             caption_theme: "default".to_string(),
             quality: "auto".to_string(),
             brightness: -1.0,
-        }
+            aspect: "fit".to_string(),
+        })
     }
 }
 
 /// Desktop embedded-player track list (real mpv track-list via IPC).
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-fn get_desktop_tracks(state: State<'_, AppState>) -> mpv_ipc::DesktopPlayerTracks {
-    let Ok(guard) = state.desktop_player.lock() else {
-        return mpv_ipc::DesktopPlayerTracks::idle(false);
+async fn get_desktop_tracks(
+    state: State<'_, AppState>,
+) -> Result<mpv_ipc::DesktopPlayerTracks, String> {
+    let info = {
+        let Ok(guard) = state.desktop_player.lock() else {
+            return Ok(mpv_ipc::DesktopPlayerTracks::idle(false));
+        };
+        let Some(sess) = guard.as_ref() else {
+            return Ok(mpv_ipc::DesktopPlayerTracks::idle(false));
+        };
+        if !sess.running {
+            return Ok(mpv_ipc::DesktopPlayerTracks::idle(sess.bundled_mpv));
+        }
+        (sess.bundled_mpv, sess.ipc_endpoint.clone())
     };
-    let Some(sess) = guard.as_ref() else {
-        return mpv_ipc::DesktopPlayerTracks::idle(false);
-    };
-    if !sess.running {
-        return mpv_ipc::DesktopPlayerTracks::idle(sess.bundled_mpv);
-    }
-    match sess.ipc_endpoint.as_deref() {
-        Some(endpoint) => mpv_ipc::snapshot(endpoint, sess.bundled_mpv)
-            .unwrap_or_else(|_| mpv_ipc::DesktopPlayerTracks::idle(sess.bundled_mpv)),
-        None => mpv_ipc::DesktopPlayerTracks::idle(sess.bundled_mpv),
+    let (bundled_mpv, endpoint_opt) = info;
+    match endpoint_opt {
+        Some(endpoint) => tauri::async_runtime::spawn_blocking(move || {
+            mpv_ipc::snapshot(&endpoint, bundled_mpv)
+                .unwrap_or_else(|_| mpv_ipc::DesktopPlayerTracks::idle(bundled_mpv))
+        })
+        .await
+        .map_err(|e| format!("Task failed: {e}")),
+        None => Ok(mpv_ipc::DesktopPlayerTracks::idle(bundled_mpv)),
     }
 }
 
@@ -3747,13 +4306,13 @@ fn get_desktop_tracks(state: State<'_, AppState>) -> mpv_ipc::DesktopPlayerTrack
 /// mpv IPC module is not compiled into the APK at all.
 #[cfg(target_os = "android")]
 #[tauri::command]
-fn get_desktop_tracks(state: State<'_, AppState>) -> serde_json::Value {
+async fn get_desktop_tracks(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let _ = state;
-    serde_json::json!({
+    Ok(serde_json::json!({
         "running": false, "bundled": false, "audio": [], "subtitles": [],
         "position_seconds": 0.0, "duration_seconds": 0.0,
         "paused": false, "volume": 100.0
-    })
+    }))
 }
 
 /// Drive the desktop mpv over IPC from our UI.
@@ -3762,7 +4321,7 @@ fn get_desktop_tracks(state: State<'_, AppState>) -> serde_json::Value {
 /// "volume" (value = 0-150) | "volume-up" | "volume-down".
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
-fn desktop_player_control(
+async fn desktop_player_control(
     state: State<'_, AppState>,
     action: String,
     value: Option<f64>,
@@ -3780,51 +4339,55 @@ fn desktop_player_control(
             .clone()
             .ok_or_else(|| "Player has no IPC channel (VLC)".to_string())?
     };
-    match action.as_str() {
-        "set-audio" => {
-            let id = value.ok_or("track id required")? as i64;
-            mpv_ipc::set_property(&endpoint, "aid", serde_json::json!(id))?;
-        }
-        "set-subtitle" => {
-            let id = value.ok_or("track id required")? as i64;
-            if id < 0 {
-                mpv_ipc::set_property(&endpoint, "sid", serde_json::json!("no"))?;
-            } else {
-                mpv_ipc::set_property(&endpoint, "sid", serde_json::json!(id))?;
-                mpv_ipc::set_property(&endpoint, "sub-visibility", serde_json::json!(true))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        match action.as_str() {
+            "set-audio" => {
+                let id = value.ok_or("track id required")? as i64;
+                mpv_ipc::set_property(&endpoint, "aid", serde_json::json!(id))?;
             }
+            "set-subtitle" => {
+                let id = value.ok_or("track id required")? as i64;
+                if id < 0 {
+                    mpv_ipc::set_property(&endpoint, "sid", serde_json::json!("no"))?;
+                } else {
+                    mpv_ipc::set_property(&endpoint, "sid", serde_json::json!(id))?;
+                    mpv_ipc::set_property(&endpoint, "sub-visibility", serde_json::json!(true))?;
+                }
+            }
+            "toggle-pause" => {
+                mpv_ipc::command(&endpoint, serde_json::json!(["cycle", "pause"]))?;
+            }
+            "seek" => {
+                let secs = value.ok_or("seek seconds required")?;
+                mpv_ipc::command(&endpoint, serde_json::json!(["seek", secs, "relative"]))?;
+            }
+            "volume" => {
+                let vol = value.ok_or("volume required")?.clamp(0.0, 150.0);
+                mpv_ipc::set_property(&endpoint, "volume", serde_json::json!(vol))?;
+            }
+            "volume-up" | "volume-down" => {
+                let delta = if action == "volume-up" { 5.0 } else { -5.0 };
+                let current = mpv_ipc::get_property(&endpoint, "volume")
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(100.0);
+                mpv_ipc::set_property(
+                    &endpoint,
+                    "volume",
+                    serde_json::json!((current + delta).clamp(0.0, 150.0)),
+                )?;
+            }
+            other => return Err(format!("Unknown desktop player action: {other}")),
         }
-        "toggle-pause" => {
-            mpv_ipc::command(&endpoint, serde_json::json!(["cycle", "pause"]))?;
-        }
-        "seek" => {
-            let secs = value.ok_or("seek seconds required")?;
-            mpv_ipc::command(&endpoint, serde_json::json!(["seek", secs, "relative"]))?;
-        }
-        "volume" => {
-            let vol = value.ok_or("volume required")?.clamp(0.0, 150.0);
-            mpv_ipc::set_property(&endpoint, "volume", serde_json::json!(vol))?;
-        }
-        "volume-up" | "volume-down" => {
-            let delta = if action == "volume-up" { 5.0 } else { -5.0 };
-            let current = mpv_ipc::get_property(&endpoint, "volume")
-                .ok()
-                .and_then(|v| v.as_f64())
-                .unwrap_or(100.0);
-            mpv_ipc::set_property(
-                &endpoint,
-                "volume",
-                serde_json::json!((current + delta).clamp(0.0, 150.0)),
-            )?;
-        }
-        other => return Err(format!("Unknown desktop player action: {other}")),
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[cfg(target_os = "android")]
 #[tauri::command]
-fn desktop_player_control(
+async fn desktop_player_control(
     state: State<'_, AppState>,
     action: String,
     value: Option<f64>,
@@ -3934,7 +4497,7 @@ fn init_android_player_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = AppState {
-        service: Arc::new(MovieBoxService::new()),
+        service: Arc::new(PlayoraService::new()),
         downloads: Arc::new(Mutex::new(Vec::new())),
         download_controls: Arc::new(Mutex::new(HashMap::new())),
         proxy: Arc::new(Mutex::new(None)),
@@ -3991,6 +4554,7 @@ pub fn run() {
             get_merged_browse_catalog,
             get_media_details,
             get_episode_streams,
+            get_source_health,
             find_alternatives,
             set_provider_pin,
             clear_provider_pin,
@@ -4022,6 +4586,7 @@ pub fn run() {
             get_player_prefs,
             save_player_prefs,
             get_player_state,
+            episode_load_failed,
             get_desktop_tracks,
             desktop_player_control,
             prepare_video_embed,

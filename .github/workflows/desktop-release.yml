@@ -75,12 +75,22 @@ jobs:
       - name: Stage bundled mpv (Linux)
         if: matrix.platform == 'ubuntu-22.04'
         run: |
-          sudo apt-get install -y mpv ffmpeg
+          sudo apt-get install -y mpv libmpv1 ffmpeg
           mpv --version | head -1
           ffmpeg -version | head -1
           DEST=src-tauri/resources/mpv
           mkdir -p "$DEST/lib" "$DEST/licenses"
           cp -L "$(command -v mpv)" "$DEST/mpv"
+          # Bundle libmpv itself so the in-window libmpv + GLArea player
+          # (mpv_embed.rs) never has to dlopen the host's libmpv against the
+          # AppImage's older Ubuntu 22.04 libraries (which fails with e.g.
+          # "libavutil.so.61: undefined symbol: vaMapBuffer2" on CachyOS/Arch
+          # and forces a crashy fallback to HTML5 WebKitGTK video).
+          for libmpv_path in $(find /usr/lib/x86_64-linux-gnu /usr/lib -maxdepth 2 -name 'libmpv.so*' 2>/dev/null | sort -u); do
+            base=$(basename "$libmpv_path")
+            cp -L "$libmpv_path" "$DEST/lib/$base"
+            echo "bundled libmpv: $base"
+          done
           # The WebView built-in player falls back to ffmpeg for formats
           # WebKitGTK cannot decode (remux/transcode), so bundle the
           # same ffmpeg/ffprobe the host package provides alongside
@@ -130,6 +140,13 @@ jobs:
             [ "$after" = "$before" ] && break
           done
           strip "$DEST/mpv" "$DEST/ffmpeg" "$DEST/ffprobe" "$DEST"/lib/*.so* 2>/dev/null || true
+          # Ensure every bundled .so resolves its sibling Ubuntu 22.04 deps
+          # from $DEST/lib first (RPATH=$ORIGIN), keeping libmpv isolated from
+          # both host rolling-distro libs and linuxdeploy's usr/lib dir.
+          for obj in "$DEST"/lib/*.so*; do
+            [ -f "$obj" ] && [ ! -L "$obj" ] || continue
+            patchelf --set-rpath '$ORIGIN' "$obj" 2>/dev/null || true
+          done
           chmod +x "$DEST/mpv" "$DEST/ffmpeg" "$DEST/ffprobe"
           cp /usr/share/doc/mpv/copyright "$DEST/licenses/mpv-copyright.txt" || true
           cp /usr/share/doc/ffmpeg/copyright "$DEST/licenses/ffmpeg-copyright.txt" || true
@@ -181,6 +198,17 @@ jobs:
               missing=1
             fi
           done
+          # Confirm libmpv itself is bundled and dlopen-able without LD_LIBRARY_PATH.
+          libmpv_file=""
+          for cand in "$DEST/lib/libmpv.so.2" "$DEST/lib/libmpv.so.1"; do
+            if [ -f "$cand" ]; then libmpv_file="$cand"; break; fi
+          done
+          if [ -z "$libmpv_file" ]; then
+            echo "::error::No libmpv.so.2 or libmpv.so.1 found in $DEST/lib"
+            missing=1
+          else
+            env -u LD_LIBRARY_PATH python3 -c "import ctypes, sys; ctypes.CDLL(sys.argv[1]); print('dlopen ok:', sys.argv[1])" "$libmpv_file" || missing=1
+          fi
           [ "$missing" = 0 ] || exit 1
           echo "All bundled-mpv dependencies resolve."
 
@@ -192,6 +220,19 @@ jobs:
             --ld-library-path "$PWD/src-tauri/resources/mpv/lib" \
             --workdir /tmp/moviebox-mpv-smoke \
             --http --screenshot
+
+      - name: Cache bundled mpv/ffmpeg downloads (Windows)
+        if: matrix.platform == 'windows-latest'
+        uses: actions/cache@v4
+        with:
+          path: |
+            mpv.7z
+            ffmpeg.7z
+          # Key carries the pinned builds; bump it whenever the
+          # MPV_URL / FFMPEG_URL pins change. gyan.dev 503s under
+          # load killed desktop #10/#11 — once cached, builds stop
+          # depending on the download hosts at all.
+          key: windows-mpv-afd3864-ffmpeg-9.1-835b9a7
 
       - name: Stage bundled mpv (Windows, pinned shinchiro build)
         if: matrix.platform == 'windows-latest'
@@ -207,11 +248,51 @@ jobs:
           # must be refreshed from
           # https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z.sha256
           FFMPEG_URL: https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z
+          # Mirror of the exact same pinned file (same SHA256) on this
+          # repo's build-deps pre-release. gyan.dev 503s GitHub runner
+          # IPs for hours under load (desktop #10/#11/#12); the mirror
+          # is the fallback so builds never depend on that one host.
+          FFMPEG_FALLBACK_URL: https://github.com/AsifXdroid/Playora-App/releases/download/build-deps/ffmpeg-9.1-essentials_build.7z
           FFMPEG_SHA256: 835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c
         run: |
-          Invoke-WebRequest -Uri $env:MPV_URL -OutFile mpv.7z
-          $hash = (Get-FileHash mpv.7z -Algorithm SHA256).Hash.ToLower()
-          if ($hash -ne $env:MPV_SHA256) { throw "mpv sha256 mismatch: $hash" }
+          function Get-Pinned($Uri, $OutFile, $Sha256, $FallbackUri) {
+            # Download hosts can 503 under load — desktop #10/#11/#12
+            # died on gyan.dev 503s fetching FFmpeg. Use the cached
+            # copy when it verifies; otherwise try the primary URL,
+            # then the mirror fallback, each with backoff retries.
+            # SHA256 is always verified before use, whichever source
+            # served the file.
+            if (Test-Path $OutFile) {
+              $existing = (Get-FileHash $OutFile -Algorithm SHA256).Hash.ToLower()
+              if ($existing -eq $Sha256) {
+                Write-Host "$OutFile from cache, sha256 ok"
+                return
+              }
+              Write-Host "$OutFile cached copy failed sha256, re-downloading"
+              Remove-Item $OutFile -Force
+            }
+            $urls = @($Uri)
+            if ($FallbackUri) { $urls += $FallbackUri }
+            $downloaded = $false
+            foreach ($url in $urls) {
+              for ($attempt = 1; $attempt -le 3; $attempt++) {
+                try {
+                  Invoke-WebRequest -Uri $url -OutFile $OutFile
+                  $downloaded = $true
+                  break
+                } catch {
+                  Write-Host "Download failed from $url (attempt $attempt/3): $($_.Exception.Message)"
+                  if ($attempt -lt 3) { Start-Sleep -Seconds (15 * $attempt) }
+                }
+              }
+              if ($downloaded) { break }
+              Write-Host "Giving up on $url, trying next source if any"
+            }
+            if (-not $downloaded) { throw "Could not download $OutFile from any source" }
+            $hash = (Get-FileHash $OutFile -Algorithm SHA256).Hash.ToLower()
+            if ($hash -ne $Sha256) { throw "sha256 mismatch for ${OutFile}: $hash" }
+          }
+          Get-Pinned $env:MPV_URL mpv.7z $env:MPV_SHA256
           7z x mpv.7z -ompv-extract | Out-Null
           $dest = "src-tauri/resources/mpv"
           New-Item -ItemType Directory -Force "$dest/licenses" | Out-Null
@@ -224,9 +305,7 @@ jobs:
           # essentials build next to mpv.exe. The essentials build is
           # self-contained (no extra DLLs), but copy any bin DLLs if
           # a future build ships them.
-          Invoke-WebRequest -Uri $env:FFMPEG_URL -OutFile ffmpeg.7z
-          $fhash = (Get-FileHash ffmpeg.7z -Algorithm SHA256).Hash.ToLower()
-          if ($fhash -ne $env:FFMPEG_SHA256) { throw "ffmpeg sha256 mismatch: $fhash" }
+          Get-Pinned $env:FFMPEG_URL ffmpeg.7z $env:FFMPEG_SHA256 $env:FFMPEG_FALLBACK_URL
           7z x ffmpeg.7z -offmpeg-extract | Out-Null
           Copy-Item ffmpeg-extract/*/bin/ffmpeg.exe "$dest/ffmpeg.exe"
           Copy-Item ffmpeg-extract/*/bin/ffprobe.exe "$dest/ffprobe.exe"
