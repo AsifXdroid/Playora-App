@@ -184,6 +184,7 @@ impl DramachiClient {
                 year: item.year.filter(|y| !y.trim().is_empty()),
                 poster_url,
                 season_count: None,
+        alt_titles: Vec::new(),
         ids: Default::default(),
             });
         }
@@ -485,6 +486,7 @@ impl DramachiClient {
             genres,
             seasons: seasons_vec,
             dubs: dubs_vec,
+        alt_titles: Vec::new(),
         ids: Default::default(),
         })
     }
