@@ -713,8 +713,8 @@ export interface TorrentStreamStatus {
 }
 
 /** Start streaming a magnet in-app. One stream at a time; starting a new
- * one stops (and deletes) any active stream. Check isWifiConnected first —
- * in-app torrent streaming is Wi-Fi only. */
+ * one stops (and deletes) any active stream. Works on Wi-Fi and mobile
+ * data — never hand the magnet to an external torrent app. */
 export async function startTorrentStream(
   magnet: string,
   choice?: {
