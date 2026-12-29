@@ -28,7 +28,7 @@ import {
 } from '../../api/moviebox'
 import { WatchlistMorphButton } from '../../components/WatchlistMorphButton'
 import { extractPosterTint, getCachedPosterTint } from '../../utils/posterTint'
-import { bestRelease as pickBest, withoutPreviews } from '../smartPick'
+import { bestRelease as pickBest, runtimeScoreOpts, withoutPreviews } from '../smartPick'
 import { SourceFolding, type ProviderGroup } from '../components/SourceFolding'
 import { isSeriesMedia, providerLabel } from '../types'
 
@@ -181,9 +181,12 @@ export function DetailScreen({
     () =>
       pickBest(
         providerGroups.flatMap((g) => g.releases),
-        { hasCaptions: subtitles.length > 0 },
+        {
+          hasCaptions: subtitles.length > 0,
+          ...runtimeScoreOpts(details?.duration, mediaType !== 'movie'),
+        },
       ) ?? undefined,
-    [providerGroups, subtitles.length],
+    [providerGroups, subtitles.length, details?.duration, mediaType],
   )
 
   const metaChips = useMemo(() => {
@@ -621,6 +624,7 @@ export function DetailScreen({
                 selected={selectedRelease}
                 captionsAvailable={subtitles.length > 0}
                 preparingKey={playPreparing?.releaseKey ?? null}
+                scoreOpts={runtimeScoreOpts(details?.duration, mediaType !== 'movie')}
                 onPick={(rel) => {
                   // Sheet stays open while preparing: App closes it on
                   // a successful launch, and on final failure it stays
