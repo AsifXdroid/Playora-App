@@ -787,6 +787,7 @@ async fn get_episode_streams(
     episode: usize,
     sibling_ids: Vec<String>,
     title: Option<String>,
+    alt_titles: Option<Vec<String>>,
     year: Option<String>,
     media_type: Option<String>,
     auto_switch: Option<bool>,
@@ -826,6 +827,7 @@ async fn get_episode_streams(
                 .service
                 .resolve_playable_source(
                     title,
+                    alt_titles.as_deref().unwrap_or(&[]),
                     year_num,
                     media,
                     season,
@@ -923,18 +925,27 @@ async fn get_episode_streams(
 async fn find_alternatives(
     state: State<'_, AppState>,
     title: String,
+    alt_titles: Option<Vec<String>>,
     year: Option<String>,
     media_type: Option<String>,
     season: usize,
     episode: usize,
-) -> Result<Vec<SwitchCandidate>, String> {
+) -> Result<playora_core::providers::models::AlternativesResult, String> {
     let cfg = config::load();
     let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
     let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
     let enabled = enabled_providers(&cfg);
     Ok(state
         .service
-        .find_alternatives(&title, year_num, media, season, episode, &enabled)
+        .find_alternatives(
+            &title,
+            alt_titles.as_deref().unwrap_or(&[]),
+            year_num,
+            media,
+            season,
+            episode,
+            &enabled,
+        )
         .await)
 }
 
