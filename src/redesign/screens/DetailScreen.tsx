@@ -46,6 +46,8 @@ interface DetailScreenProps {
   switchNote: string | null
   alternatives: SwitchCandidate[]
   alternativesLoading: boolean
+  /** Providers that errored/timed out — shown as couldn't-check. */
+  alternativesUnreachable: string[]
   selectedSubtitleUrl: string | null
   torrentStatus: TorrentStreamStatus | null
   /** Instant Play feedback: label + source-row key while preparing. */
@@ -85,6 +87,7 @@ export function DetailScreen({
   switchNote,
   alternatives,
   alternativesLoading,
+  alternativesUnreachable,
   selectedSubtitleUrl,
   torrentStatus,
   playPreparing,
@@ -154,10 +157,26 @@ export function DetailScreen({
       return {
         provider,
         releases: [],
-        state: alternativesLoading || streamsLoading ? 'checking' : 'none',
+        state:
+          alternativesLoading || streamsLoading
+            ? 'checking'
+            : alternativesUnreachable.includes(provider) ||
+                (streams?.no_provider?.unreachable ?? []).includes(provider)
+              ? 'unreachable'
+              : 'none',
       } as ProviderGroup
     })
-  }, [streams, releases, alternatives, alternativesLoading, streamsLoading])
+  }, [streams, releases, alternatives, alternativesLoading, streamsLoading, alternativesUnreachable])
+  // Clean unavailable state: every provider answered, none has a
+  // full-length copy. Not shown on timeouts (unreachable groups) —
+  // those keep Play retryable.
+  const unavailable =
+    !streamsLoading &&
+    !alternativesLoading &&
+    streams !== null &&
+    releases.length === 0 &&
+    alternatives.every((a) => withoutPreviews(a.releases).length === 0) &&
+    providerGroups.every((g) => g.state === 'none')
   const bestRelease = useMemo(
     () =>
       pickBest(
@@ -301,15 +320,17 @@ export function DetailScreen({
           <button
             type="button"
             onClick={() => onPlay()}
-            disabled={Boolean(playPreparing)}
+            disabled={Boolean(playPreparing) || unavailable}
             aria-busy={Boolean(playPreparing)}
-            className="h-11 px-6 rounded-full bg-white text-[#07080b] text-sm font-semibold flex items-center justify-center gap-2 active:scale-[0.97] transition-transform disabled:opacity-80"
+            className="h-11 px-6 rounded-full bg-white text-[#07080b] text-sm font-semibold flex items-center justify-center gap-2 active:scale-[0.97] transition-transform disabled:opacity-50"
           >
             {playPreparing ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin shrink-0" />
                 {playPreparing.label}
               </>
+            ) : unavailable ? (
+              'Not available yet'
             ) : (
               <>
                 <Play className="w-4 h-4 fill-current" />
@@ -339,6 +360,16 @@ export function DetailScreen({
             <Download className="w-4 h-4" />
           </button>
         </div>
+
+        {unavailable && (
+          <div className="rounded-2xl border border-white/12 bg-white/[0.04] px-4 py-3.5">
+            <p className="text-sm font-semibold text-white">Not available yet</p>
+            <p className="text-[13px] text-zinc-400 mt-1 leading-relaxed">
+              No provider has a playable copy of this title right now. It will be hidden
+              from lists and checked again later.
+            </p>
+          </div>
+        )}
 
         {/* Live torrent status */}
         {torrentStatus?.active && (
