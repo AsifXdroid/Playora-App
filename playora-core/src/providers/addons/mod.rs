@@ -7,7 +7,10 @@ pub use adapter::{
     meta_detail_to_media_details, meta_to_catalog_item, release_to_playback_source,
     stream_item_to_release,
 };
-pub use aggregator::{aggregate_streams, aggregate_streams_for_ids, clean_addon_subject_id};
+pub use aggregator::{
+    aggregate_streams, aggregate_streams_for_ids, aggregate_streams_for_ids_mapped,
+    clean_addon_subject_id,
+};
 pub use client::AddonClient;
 pub use models::{AddonManifest, InstalledAddon, MetaDetail, MetaItem, StreamItem};
 

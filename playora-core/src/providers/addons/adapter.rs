@@ -501,6 +501,16 @@ pub fn stream_item_to_release(
     season: usize,
     episode: usize,
 ) -> Option<Release> {
+    stream_item_to_release_mapped(addon_name, stream, season, episode, None)
+}
+
+pub fn stream_item_to_release_mapped(
+    addon_name: &str,
+    stream: &StreamItem,
+    season: usize,
+    episode: usize,
+    absolute: Option<usize>,
+) -> Option<Release> {
     let stream_name_str = stream.name.as_deref().unwrap_or_default();
     let title_str = stream.title.as_deref().unwrap_or_default();
     let desc_str = stream.description.as_deref().unwrap_or_default();
@@ -509,7 +519,11 @@ pub fn stream_item_to_release(
 
     if season > 0 && episode > 0 {
         if let Some((stream_s, stream_e)) = parse_season_episode(&combined_text) {
-            if stream_s != season || stream_e != episode {
+            let exact = stream_s == season && stream_e == episode;
+            // Absolute numbering equivalence: "E56" / S01E56 pack file
+            // is S02E05 when the mapping says so.
+            let absolute_match = absolute.is_some_and(|abs| stream_e == abs);
+            if !exact && !absolute_match {
                 return None;
             }
         }

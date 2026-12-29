@@ -1,4 +1,4 @@
-use super::adapter::stream_item_to_release;
+use super::adapter::stream_item_to_release_mapped;
 use super::client::AddonClient;
 use super::models::InstalledAddon;
 use crate::providers::models::Release;
@@ -43,6 +43,28 @@ pub async fn aggregate_streams_for_ids(
     episode: usize,
     is_series: bool,
 ) -> (Vec<Release>, Vec<String>) {
+    aggregate_streams_for_ids_mapped(
+        client,
+        addons,
+        candidate_ids,
+        season,
+        episode,
+        is_series,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn aggregate_streams_for_ids_mapped(
+    client: &AddonClient,
+    addons: &[InstalledAddon],
+    candidate_ids: &[String],
+    season: usize,
+    episode: usize,
+    is_series: bool,
+    absolute: Option<usize>,
+) -> (Vec<Release>, Vec<String>) {
     use futures::stream::{FuturesUnordered, StreamExt};
 
     let stream_addons: Vec<&InstalledAddon> = addons
@@ -83,7 +105,13 @@ pub async fn aggregate_streams_for_ids(
                     let mut releases = Vec::new();
                     for item in &items {
                         if let Some(rel) =
-                            stream_item_to_release(&addon_name, item, season, episode)
+                            stream_item_to_release_mapped(
+                                &addon_name,
+                                item,
+                                season,
+                                episode,
+                                absolute,
+                            )
                         {
                             releases.push(rel);
                         }
@@ -115,16 +143,37 @@ pub async fn aggregate_streams_for_ids(
         }
     }
 
+    fn release_dedupe_key(rel: &Release) -> String {
+        let direct = rel.direct_url().unwrap_or("");
+        // Magnet infohash identity across addons/providers.
+        if let Some(pos) = direct.find("btih:") {
+            let hash: String = direct[pos + 5..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if !hash.is_empty() {
+                return format!(
+                    "hash:{}:{}",
+                    hash.to_ascii_lowercase(),
+                    rel.file_idx.map(|i| i.to_string()).unwrap_or_default()
+                );
+            }
+        }
+        if !direct.is_empty() {
+            return format!("url:{direct}");
+        }
+        format!(
+            "file:{}:{}",
+            rel.filename.to_ascii_lowercase(),
+            rel.size_bytes.unwrap_or(0)
+        )
+    }
     let mut deduplicated: Vec<Release> = Vec::new();
     for rel in all_releases {
-        let direct = rel.direct_url().unwrap_or("").to_string();
-        if direct.is_empty() {
-            deduplicated.push(rel);
-            continue;
-        }
+        let key = release_dedupe_key(&rel);
         if let Some(existing) = deduplicated
             .iter_mut()
-            .find(|r| r.direct_url() == Some(&direct))
+            .find(|r| release_dedupe_key(r) == key)
         {
             for m in rel.mirrors {
                 if !existing
