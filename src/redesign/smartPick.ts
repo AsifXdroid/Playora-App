@@ -72,6 +72,34 @@ export interface ScoreOptions {
   preferredQuality?: string | null
   preferredLanguage?: string | null
   hasCaptions?: boolean
+  /** Runtime of the title/episode; size reasonableness is per hour. */
+  runtimeMinutes?: number | null
+  /** Episode (vs movie) — runtime default when metadata has none. */
+  isEpisode?: boolean
+}
+
+/** Parse metadata duration strings ("1h 32m", "23m", "92 min", "1:32:00"). */
+export function parseRuntimeMinutes(duration: string | null | undefined): number | null {
+  if (!duration) return null
+  const d = duration.trim().toLowerCase()
+  const colon = d.match(/^(\d+):(\d{2})(?::(\d{2}))?$/)
+  if (colon) {
+    return colon[3]
+      ? Number(colon[1]) * 60 + Number(colon[2])
+      : Number(colon[1])
+  }
+  const h = d.match(/(\d+(?:\.\d+)?)\s*h/)
+  const m = d.match(/(\d+)\s*m/)
+  if (h || m) return (h ? Number(h[1]) * 60 : 0) + (m ? Number(m[1]) : 0)
+  const bare = d.match(/^(\d+)$/)
+  return bare ? Number(bare[1]) : null
+}
+
+export function runtimeScoreOpts(
+  duration: string | null | undefined,
+  isEpisode: boolean,
+): Pick<ScoreOptions, 'runtimeMinutes' | 'isEpisode'> {
+  return { runtimeMinutes: parseRuntimeMinutes(duration), isEpisode }
 }
 
 export function scoreRelease(release: Release, opts: ScoreOptions = {}): number {
@@ -94,23 +122,39 @@ export function scoreRelease(release: Release, opts: ScoreOptions = {}): number 
     score += 12
   }
 
-  // Size: 2–5 GB comfort range scores best; huge files sink.
+  // Size per hour (A, user 2026-12-29): comfort 0.8–2.6 GB/h — a
+  // 23-min episode is happy at 0.3–1.0 GB, a 2-hour movie at
+  // 1.6–5.2 GB. Oversized is penalised, never hidden: if it is the
+  // only option it is still Best. Unknown runtime: episode 25m,
+  // movie 2h defaults.
   const size = release.size_bytes
   if (size && size > 0) {
-    const gb = size / GB
-    if (gb >= 1.5 && gb <= 5) score += 22
-    else if (gb > 5 && gb <= 8) score += 10
-    else if (gb > 8) score -= Math.min(24, (gb - 8) * 3)
-    else if (gb < 0.4) score -= 6 // likely a preview / bad encode
+    const minutes =
+      opts.runtimeMinutes && opts.runtimeMinutes > 0
+        ? opts.runtimeMinutes
+        : opts.isEpisode
+          ? 25
+          : 120
+    const gbPerHour = size / GB / (minutes / 60)
+    if (gbPerHour >= 0.8 && gbPerHour <= 2.6) score += 22
+    else if (gbPerHour >= 0.5 && gbPerHour < 0.8) score += 14
+    else if (gbPerHour > 2.6 && gbPerHour <= 4) score += 10
+    else if (gbPerHour > 4 && gbPerHour <= 6) score += 0
+    else if (gbPerHour > 6) score -= Math.min(40, (gbPerHour - 6) * 8)
+    else if (gbPerHour < 0.35) score -= 6 // likely a preview / bad encode
+    else score += 4
   }
 
   // Torrent health.
   if (torrent) {
+    // Smooth seeder scale (B, user 2026-12-29): few-seeder reasonable
+    // files are no longer buried by a cliff.
     const seeders = release.seeders ?? 0
     if (seeders >= 100) score += 18
-    else if (seeders >= 30) score += 12
-    else if (seeders >= 10) score += 6
-    else if (seeders > 0) score += 2
+    else if (seeders >= 30) score += 14
+    else if (seeders >= 10) score += 10
+    else if (seeders >= 5) score += 7
+    else if (seeders > 0) score += 4
     else score -= 14 // dead torrent — never the smart pick
     if (opts.forDownload) score -= 45 // direct files win downloads
   } else {
