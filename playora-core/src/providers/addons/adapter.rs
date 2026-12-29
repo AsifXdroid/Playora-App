@@ -44,6 +44,7 @@ pub fn meta_to_catalog_item(item: &MetaItem) -> CatalogItem {
         year,
         poster_url,
         season_count: None,
+        alt_titles: Vec::new(),
         ids: crate::crosswalk::CanonicalIds::from_subject_id(&item.id),
     }
 }
@@ -166,6 +167,7 @@ pub fn meta_detail_to_media_details(detail: &MetaDetail) -> MediaDetails {
         },
         seasons,
         dubs: vec![],
+        alt_titles: Vec::new(),
         ids: crate::crosswalk::CanonicalIds::from_subject_id(&detail.id),
     }
 }
