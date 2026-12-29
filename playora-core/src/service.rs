@@ -15,7 +15,8 @@ use crate::providers::matcher::{
     score_candidate,
 };
 use crate::providers::models::{
-    CatalogItem, MediaDetails, MediaType, NoProviderInfo, ProviderError, ProviderKind, Release,
+    AlternativesResult, CatalogItem, MediaDetails, MediaType, NoProviderInfo, ProviderError,
+    ProviderKind, Release,
     SubtitleOption, SwitchCandidate, SwitchOutcome, SwitchReason,
 };
 use crate::providers::moviebox::client::MovieBoxClient;
@@ -36,9 +37,12 @@ pub struct PlayoraService {
     pub router: SourceRouter,
     match_cache: Arc<Mutex<HashMap<String, MatchCacheEntry>>>,
     negative_cache: Arc<Mutex<HashMap<String, Instant>>>,
-    /// Titles proven preview-only (no full option anywhere): removed
-    /// from browse/search lists (user, 2026-12-28).
-    preview_only_titles: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Titles proven dead (preview-only, or every provider answered
+    /// and none had it): removed from browse/search lists (user,
+    /// 2026-12-28/29). Key = match_cache_key, value = unix seconds
+    /// marked; persisted to dead_titles.json, expires after 7 days.
+    /// Never marked on transient/unreachable failures.
+    dead_titles: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 #[derive(Clone)]
@@ -56,6 +60,42 @@ const STREAMS_TIMEOUT: Duration = Duration::from_secs(8);
 const SWITCH_BUDGET: Duration = Duration::from_secs(12);
 const MATCH_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+/// How long a proven-dead title stays hidden before it is retried
+/// (a CAM-only title may get a real release within the week).
+const DEAD_TITLE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+
+fn dead_titles_path() -> Option<PathBuf> {
+    crate::config::data_dir().map(|dir| dir.join("dead_titles.json"))
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn load_dead_titles() -> HashMap<String, i64> {
+    let Some(path) = dead_titles_path() else {
+        return HashMap::new();
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return HashMap::new();
+    };
+    let map: HashMap<String, i64> = serde_json::from_slice(&bytes).unwrap_or_default();
+    let now = unix_now_secs();
+    map.into_iter()
+        .filter(|(_, at)| now - at < DEAD_TITLE_TTL_SECS)
+        .collect()
+}
+
+fn save_dead_titles(map: &HashMap<String, i64>) {
+    if let Some(path) = dead_titles_path()
+        && let Ok(bytes) = serde_json::to_vec(map)
+    {
+        let _ = crate::cache::atomic_write_file(&path, &bytes);
+    }
+}
 
 /// Progress events from the switch walk, so the UI can show the §4
 /// sequence live: first the trigger ("Only a 15-min preview on MovieBox —
@@ -297,7 +337,7 @@ impl PlayoraService {
             router: SourceRouter::new(),
             match_cache: Arc::new(Mutex::new(HashMap::new())),
             negative_cache: Arc::new(Mutex::new(HashMap::new())),
-            preview_only_titles: Arc::new(Mutex::new(HashMap::new())),
+            dead_titles: Arc::new(Mutex::new(load_dead_titles())),
         }
     }
 
@@ -617,7 +657,7 @@ impl PlayoraService {
                 ProviderError::Unavailable("Search is unavailable".to_string())
             }));
         }
-        Ok(self.drop_preview_only_titles(merge_search_results(query, grouped)))
+        Ok(self.drop_dead_titles(merge_search_results(query, grouped)))
     }
 
     pub async fn fetch_addon_catalog(
@@ -916,7 +956,7 @@ impl PlayoraService {
                 ProviderError::Unavailable("Browse is unavailable".to_string())
             }));
         }
-        Ok(self.drop_preview_only_titles(merge_browse_results(grouped)))
+        Ok(self.drop_dead_titles(merge_browse_results(grouped)))
     }
 
     async fn details_typed_live(
@@ -1153,23 +1193,33 @@ impl PlayoraService {
         }
     }
 
-    fn mark_preview_only_title(&self, title: &str) {
-        if let Ok(mut guard) = self.preview_only_titles.lock() {
-            guard.insert(normalize_title(title), Instant::now());
+    fn mark_dead_title(&self, title: &str, year: Option<i32>, media_type: MediaType) {
+        if let Ok(mut guard) = self.dead_titles.lock() {
+            let now = unix_now_secs();
+            guard.retain(|_, at| now - at < DEAD_TITLE_TTL_SECS);
+            guard.insert(match_cache_key(title, year, media_type), now);
+            save_dead_titles(&guard);
         }
     }
 
-    fn drop_preview_only_titles(&self, items: Vec<CatalogItem>) -> Vec<CatalogItem> {
-        let Ok(mut guard) = self.preview_only_titles.lock() else {
+    fn drop_dead_titles(&self, items: Vec<CatalogItem>) -> Vec<CatalogItem> {
+        let Ok(mut guard) = self.dead_titles.lock() else {
             return items;
         };
-        guard.retain(|_, at| at.elapsed() < Duration::from_secs(24 * 60 * 60));
+        let now = unix_now_secs();
+        guard.retain(|_, at| now - at < DEAD_TITLE_TTL_SECS);
         if guard.is_empty() {
             return items;
         }
         items
             .into_iter()
-            .filter(|i| !guard.contains_key(&normalize_title(&i.title)))
+            .filter(|i| {
+                !guard.contains_key(&match_cache_key(
+                    &i.title,
+                    crate::providers::matcher::parse_year(i.year.as_deref()),
+                    i.media_type,
+                ))
+            })
             .collect()
     }
 
@@ -1255,41 +1305,86 @@ impl PlayoraService {
     /// its streams are all previews — the caller decides what that means),
     /// or `None` with a reason tag when the provider had no match or could
     /// not be reached.
+    #[allow(clippy::too_many_arguments)]
     async fn try_fallback_provider(
         &self,
         provider: ProviderKind,
         title: &str,
+        alt_titles: &[String],
         year: Option<i32>,
         media_type: MediaType,
         season: usize,
         episode: usize,
         is_series: bool,
     ) -> Result<Option<SwitchCandidate>, ProviderError> {
-        let query = normalize_title(title);
-        let search_query = if query.is_empty() { title } else { &query };
-        let hits = match tokio::time::timeout(
-            SEARCH_TIMEOUT,
-            self.search_typed(provider, search_query, 1),
-        )
-        .await
-        {
-            Ok(Ok(hits)) => hits,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                return Err(ProviderError::Network(format!(
-                    "{} search timed out",
-                    provider.label()
-                )));
+        // Search the main title, then alt names (AniList synonyms /
+        // romaji): providers often list anime under a different name
+        // than the catalog card showed. Normalised query first, so
+        // release tags ("[HINDI][CAM]") never reach the provider.
+        let mut variants: Vec<String> = Vec::new();
+        for raw in std::iter::once(title).chain(alt_titles.iter().map(|t| t.as_str())) {
+            let norm = normalize_title(raw);
+            if norm.is_empty() || norm.len() > 120 || variants.contains(&norm) {
+                continue;
             }
-        };
-        let mut best: Option<(f32, &CatalogItem)> = None;
-        for hit in hits.iter().take(5) {
-            let score = score_candidate(title, year, media_type, hit);
-            if score >= ASK_THRESHOLD && best.is_none_or(|(s, _)| score > s) {
-                best = Some((score, hit));
+            variants.push(norm);
+            if variants.len() >= 4 {
+                break;
+            }
+        }
+        if variants.is_empty() {
+            variants.push(title.to_string());
+        }
+        let mut best: Option<(f32, CatalogItem)> = None;
+        let mut first_err: Option<ProviderError> = None;
+        let mut any_search_ok = false;
+        for variant in &variants {
+            let hits = match tokio::time::timeout(
+                SEARCH_TIMEOUT,
+                self.search_typed(provider, variant, 1),
+            )
+            .await
+            {
+                Ok(Ok(hits)) => hits,
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(ProviderError::Network(format!(
+                            "{} search timed out",
+                            provider.label()
+                        )));
+                    }
+                    continue;
+                }
+            };
+            any_search_ok = true;
+            for hit in hits.iter().take(5) {
+                // Score against every name we know for this title.
+                let score = std::iter::once(title)
+                    .chain(alt_titles.iter().map(|t| t.as_str()))
+                    .map(|t| score_candidate(t, year, media_type, hit))
+                    .fold(0.0f32, f32::max);
+                if score >= ASK_THRESHOLD && best.as_ref().is_none_or(|(s, _)| score > *s) {
+                    best = Some((score, hit.clone()));
+                }
+            }
+            if best.as_ref().is_some_and(|(s, _)| *s >= AUTO_SWITCH_THRESHOLD) {
+                break;
             }
         }
         let Some((confidence, hit)) = best else {
+            if !any_search_ok {
+                // Every search failed/timed out: unreachable, NOT absent.
+                // Never negative-cache a transient failure.
+                return Err(first_err.unwrap_or_else(|| {
+                    ProviderError::Network(format!("{} search failed", provider.label()))
+                }));
+            }
             // Title-level no-match — the one case the negative cache records.
             self.store_negative(title, year, media_type, provider);
             return Ok(None);
@@ -1354,6 +1449,7 @@ impl PlayoraService {
     pub async fn resolve_playable_source(
         &self,
         title: &str,
+        alt_titles: &[String],
         year: Option<i32>,
         media_type: MediaType,
         season: usize,
@@ -1500,12 +1596,13 @@ impl PlayoraService {
                     inflight.push(Box::pin(async move {
                         let res = if provider == ProviderKind::Addons {
                             self.try_addons_with_crosswalk(
-                                title, year, media_type, season, episode, is_series,
+                                title, alt_titles, year, media_type, season, episode, is_series,
                             )
                             .await
                         } else {
                             self.try_fallback_provider(
-                                provider, title, year, media_type, season, episode, is_series,
+                                provider, title, alt_titles, year, media_type, season, episode,
+                                is_series,
                             )
                             .await
                         };
@@ -1574,8 +1671,14 @@ impl PlayoraService {
         }
 
         let _ = preview_releases;
-        if saw_preview_only_match {
-            self.mark_preview_only_title(title);
+        // Dead-title rule: hide only when every provider actually
+        // answered (none unreachable, none left unchecked) and none
+        // had a full-length copy. A timeout/network failure must
+        // never hide a title.
+        // Only for a movie / first episode: a missing later episode
+        // must never hide the whole series.
+        if unreachable.is_empty() && unchecked.is_empty() && season <= 1 && episode <= 1 {
+            self.mark_dead_title(title, year, media_type);
         }
         SwitchOutcome::NotFound {
             info: NoProviderInfo {
@@ -1595,15 +1698,17 @@ impl PlayoraService {
     /// non-BDIX provider (MovieBox first, then the §2 order for the type)
     /// inside the same ~12 s budget; the frontend filters out the provider
     /// already serving the title.
+    #[allow(clippy::too_many_arguments)]
     pub async fn find_alternatives(
         &self,
         title: &str,
+        alt_titles: &[String],
         year: Option<i32>,
         media_type: MediaType,
         season: usize,
         episode: usize,
         enabled: &[ProviderKind],
-    ) -> Vec<SwitchCandidate> {
+    ) -> AlternativesResult {
         let is_series = media_type == MediaType::Series || season > 0 || episode > 0;
         let mut order: Vec<ProviderKind> = vec![ProviderKind::MovieBox];
         order.extend(Self::fallback_order(
@@ -1631,16 +1736,20 @@ impl PlayoraService {
             }
             seen.push(provider);
             if self.negative_cached(title, year, media_type, provider) {
+                // Recently proven no-match on this provider: counts as
+                // checked-and-answered, not unreachable.
                 continue;
             }
             let svc = self.clone();
             let title_owned = title.to_string();
+            let alt_owned: Vec<String> = alt_titles.to_vec();
             futs.push(async move {
-                tokio::time::timeout(
+                let res = tokio::time::timeout(
                     SWITCH_BUDGET,
                     svc.try_fallback_provider(
                         provider,
                         &title_owned,
+                        &alt_owned,
                         year,
                         media_type,
                         season,
@@ -1648,24 +1757,47 @@ impl PlayoraService {
                         is_series,
                     ),
                 )
-                .await
+                .await;
+                (provider, res)
             });
         }
         let mut out: Vec<SwitchCandidate> = Vec::new();
-        while let Some(res) = futs.next().await {
-            if let Ok(Ok(Some(mut cand))) = res {
-                cand.releases.retain(|r| !r.is_preview());
-                if !cand.releases.is_empty() {
-                    out.push(cand);
+        let mut unreachable: Vec<ProviderKind> = Vec::new();
+        while let Some((provider, res)) = futs.next().await {
+            match res {
+                Ok(Ok(Some(mut cand))) => {
+                    cand.releases.retain(|r| !r.is_preview());
+                    if !cand.releases.is_empty() {
+                        out.push(cand);
+                    }
                 }
+                Ok(Ok(None)) => {}
+                // Error or budget timeout: couldn't check — the sheet
+                // must not call this "no sources", and the title must
+                // not be hidden as dead.
+                _ => unreachable.push(provider),
             }
         }
-        out
+        if out.is_empty()
+            && unreachable.is_empty()
+            && !seen.is_empty()
+            && season <= 1
+            && episode <= 1
+        {
+            self.mark_dead_title(title, year, media_type);
+        }
+        AlternativesResult {
+            candidates: out,
+            checked: seen,
+            unreachable,
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn try_addons_with_crosswalk(
         &self,
         title: &str,
+        alt_titles: &[String],
         year: Option<i32>,
         media_type: MediaType,
         season: usize,
@@ -1714,6 +1846,7 @@ impl PlayoraService {
                     genres: vec![],
                     seasons: vec![],
                     dubs: vec![],
+                    alt_titles: alt_titles.to_vec(),
                     ids,
                 };
                 return Ok(Some(SwitchCandidate {
@@ -1727,6 +1860,7 @@ impl PlayoraService {
         self.try_fallback_provider(
             ProviderKind::Addons,
             title,
+            alt_titles,
             year,
             media_type,
             season,
@@ -1752,7 +1886,9 @@ impl PlayoraService {
             .get_homepage(tab_id, page)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(crate::providers::moviebox::adapt::moviebox_homepage_json_to_catalog(&payload))
+        let (items, metrics) =
+            crate::providers::moviebox::adapt::moviebox_homepage_json_to_catalog(&payload);
+        Ok((self.drop_dead_titles(items), metrics))
     }
 
     pub async fn fetch_collection_resolutions(&self, subject_id: &str) -> Result<Vec<u32>, String> {
@@ -2327,6 +2463,7 @@ mod tests {
             year: year.map(str::to_string),
             poster_url: poster.map(str::to_string),
             season_count: None,
+        alt_titles: Vec::new(),
         ids: Default::default(),
         };
         let merged = merge_search_results(
@@ -2386,6 +2523,7 @@ mod tests {
             year: Some("2024".to_string()),
             poster_url: None,
             season_count: None,
+        alt_titles: Vec::new(),
         ids: Default::default(),
         };
         let merged = merge_browse_results(vec![
