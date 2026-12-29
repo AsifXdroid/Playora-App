@@ -35,7 +35,6 @@ import {
   installAppUpdate,
   isTauriRuntime,
   isWifiConnected,
-  openMagnet,
   pauseDownload,
   playMedia,
   removeAddon,
@@ -90,6 +89,14 @@ import { LibraryScreen } from './redesign/screens/LibraryScreen'
 import { SavedScreen } from './redesign/screens/SavedScreen'
 import { SettingsScreen } from './redesign/screens/SettingsScreen'
 import { bestRelease, rankReleases, withoutPreviews } from './redesign/smartPick'
+import {
+  loadSourcePrefs,
+  prefOfRelease,
+  preferredSource,
+  saveSourcePrefs,
+  sourcePrefKey,
+  type SourcePrefs,
+} from './redesign/sourcePref'
 import { providerLabel } from './redesign/types'
 import {
   ANIME_SNAPSHOT_KEY,
@@ -312,6 +319,14 @@ export default function App() {
   const [streamsError, setStreamsError] = useState<string | null>(null)
   const [alternatives, setAlternatives] = useState<SwitchCandidate[]>([])
   const [alternativesLoading, setAlternativesLoading] = useState(false)
+  // Manual source preference (2026-12-29): his own provider/quality/
+  // size pick sticks across sheet/detail reopen; Best is auto only
+  // when he has made no manual choice.
+  const [sourcePrefs, setSourcePrefs] = useState<SourcePrefs>(() => loadSourcePrefs())
+  const updateSourcePrefs = useCallback((next: SourcePrefs) => {
+    setSourcePrefs(next)
+    saveSourcePrefs(next)
+  }, [])
   const [selectedSubtitleUrl, setSelectedSubtitleUrl] = useState<string | null>(null)
   const [sourcesSheetOpen, setSourcesSheetOpen] = useState(false)
   const [torrentStatus, setTorrentStatus] = useState<TorrentStreamStatus | null>(null)
@@ -850,6 +865,28 @@ export default function App() {
 
   loadStreamsRef.current = loadStreams
 
+  // His manual preference resolved against a release pool for one
+  // title/episode; null means no manual choice — Best decides.
+  const preferredFor = useCallback(
+    (pool: Release[], season: number, episode: number) => {
+      if (!selectedItem) return null
+      const isSeries = isSeriesMedia(details, selectedItem)
+      return preferredSource(
+        pool,
+        sourcePrefs,
+        selectedItem.id.value,
+        isSeries ? season : 0,
+        isSeries ? Math.max(1, episode) : 0,
+      )
+    },
+    [selectedItem, details, sourcePrefs],
+  )
+  const currentPreferred = preferredFor(
+    [...(streams?.releases ?? []), ...alternatives.flatMap((a) => a.releases)],
+    selectedSeason,
+    selectedEpisode,
+  )
+
   const handleOpenSourcesSheet = useCallback(() => {
     setSourcesSheetOpen(true)
     // Already loaded on detail open — opening the sheet must not reload.
@@ -862,7 +899,7 @@ export default function App() {
   // launches (next/prev/auto-next/failure fallback) reuse this with
   // inPlayer: torrents are awaited and swapped inside the player
   // instead of going to the background pill. Returns true when the
-  // player (or torrent pill / external app) took over.
+  // player (or the torrent background pill) took over.
   const playInternalRef = useRef<
     ((picked?: Release, opts?: PlayInternalOpts) => Promise<boolean>) | null
   >(null)
@@ -879,6 +916,8 @@ export default function App() {
       ]
       let release =
         pickedRelease ??
+        preferredFor(allReleases(), opts.season ?? selectedSeason, opts.episode ?? selectedEpisode)
+          ?.release ??
         (activeStreams
           ? (bestRelease(allReleases(), {
               hasCaptions: activeStreams.subtitles.length > 0,
@@ -892,11 +931,17 @@ export default function App() {
           opts.episode,
           true,
         )
-        release = activeStreams
-          ? (bestRelease(allReleases(), {
-              hasCaptions: activeStreams.subtitles.length > 0,
-            }) ?? undefined)
-          : undefined
+        release =
+          preferredFor(
+            allReleases(),
+            opts.season ?? selectedSeason,
+            opts.episode ?? selectedEpisode,
+          )?.release ??
+          (activeStreams
+            ? (bestRelease(allReleases(), {
+                hasCaptions: activeStreams.subtitles.length > 0,
+              }) ?? undefined)
+            : undefined)
       }
       if (!release) {
         if (!inPlayer) {
@@ -993,12 +1038,13 @@ export default function App() {
             onLaunched()
             return true
           }
+          // Torrent play is inbuilt, Wi-Fi or mobile data (user,
+          // 2026-12-29): tapping a torrent source must never dump
+          // him into an external torrent app. A large file on
+          // mobile data gets a plain warning, then plays here.
           const onWifi = await isWifiConnected().catch(() => true)
-          if (!onWifi) {
-            await openMagnet(rawUrl)
-            showToast('Opened torrent in external app (mobile data)')
-            setSourcesSheetOpen(false)
-            return true
+          if (!onWifi && (release.size_bytes ?? 0) > 3 * 1024 * 1024 * 1024) {
+            showToast('Large file on mobile data — playing in Playora')
           }
           // Move torrent startup into background pill immediately so user can keep browsing!
           setBgTorrent({
@@ -1099,6 +1145,7 @@ export default function App() {
       refreshLibrary,
       startSession,
       touchSession,
+      preferredFor,
     ],
   )
   playInternalRef.current = playInternal
@@ -1117,6 +1164,7 @@ export default function App() {
       endSession()
       const initial =
         pickedRelease ??
+        currentPreferred?.release ??
         (streams
           ? (bestRelease(
               [...streams.releases, ...alternatives.flatMap((a) => a.releases)],
@@ -1142,10 +1190,79 @@ export default function App() {
       playInternal,
       clearLocalQueue,
       endSession,
+      currentPreferred,
     ],
   )
 
   handlePlayRef.current = handlePlay
+
+  // Manual source pick from the sheet: record it as his preference
+  // (exact title/episode + general shape), then play it inbuilt.
+  // Tapping the pinned Best row clears the exact preference instead.
+  const handlePickSource = useCallback(
+    (rel: Release, isBest: boolean) => {
+      if (!selectedItem) return
+      const isSeries = isSeriesMedia(details, selectedItem)
+      const key = sourcePrefKey(
+        selectedItem.id.value,
+        isSeries ? selectedSeason : 0,
+        isSeries ? Math.max(1, selectedEpisode) : 0,
+      )
+      if (isBest) {
+        if (sourcePrefs.exact[key]) {
+          const exact = { ...sourcePrefs.exact }
+          delete exact[key]
+          updateSourcePrefs({ ...sourcePrefs, exact })
+        }
+      } else {
+        const pref = prefOfRelease(rel)
+        updateSourcePrefs({
+          exact: { ...sourcePrefs.exact, [key]: pref },
+          general: pref,
+        })
+        showToast('Saved as your pick')
+      }
+      void handlePlay(rel)
+    },
+    [
+      selectedItem,
+      details,
+      selectedSeason,
+      selectedEpisode,
+      sourcePrefs,
+      updateSourcePrefs,
+      showToast,
+      handlePlay,
+    ],
+  )
+
+  // Back to auto Best: clear the exact pick for this title/episode,
+  // and the general shape too when that is what is being applied.
+  const handleUseBest = useCallback(() => {
+    if (!selectedItem) return
+    const isSeries = isSeriesMedia(details, selectedItem)
+    const key = sourcePrefKey(
+      selectedItem.id.value,
+      isSeries ? selectedSeason : 0,
+      isSeries ? Math.max(1, selectedEpisode) : 0,
+    )
+    const exact = { ...sourcePrefs.exact }
+    const hadExact = Boolean(exact[key])
+    delete exact[key]
+    updateSourcePrefs({
+      exact,
+      general: hadExact ? sourcePrefs.general : null,
+    })
+    showToast('Back to Best')
+  }, [
+    selectedItem,
+    details,
+    selectedSeason,
+    selectedEpisode,
+    sourcePrefs,
+    updateSourcePrefs,
+    showToast,
+  ])
 
   // Fresh streams + alternatives for one episode, alternatives awaited
   // with an 8s race so a slow provider can't stall an in-player
@@ -1230,12 +1347,12 @@ export default function App() {
         // Session ended/replaced while loading (backed out, new play):
         // do not relaunch the player behind the user's back.
         if (sessionRef.current !== session) return
-        const best = bestRelease(
-          pool.filter(
-            (r) => !playTriedRef.current.has(`${r.provider}:${r.filename}`),
-          ),
-          { hasCaptions: (res?.subtitles.length ?? 0) > 0 },
+        const untried = pool.filter(
+          (r) => !playTriedRef.current.has(`${r.provider}:${r.filename}`),
         )
+        const best =
+          preferredFor(untried, target.season, target.episode)?.release ??
+          bestRelease(untried, { hasCaptions: (res?.subtitles.length ?? 0) > 0 })
         if (!best) throw new Error('no-source')
         const subtitle = res?.subtitles[0]?.url ?? null
         setSelectedSubtitleUrl(subtitle)
@@ -1264,7 +1381,7 @@ export default function App() {
         session.resolving = false
       }
     },
-    [loadEpisodePool, playInternal],
+    [loadEpisodePool, playInternal, preferredFor],
   )
 
   // Playback failed inside the player (e.g. HTTP 403 at 00:00): the
@@ -1837,7 +1954,11 @@ export default function App() {
             onToggleFavorite={() => void handleToggleFavorite()}
             onBack={closeDetail}
             onLoadStreams={() => void loadStreams(undefined, undefined, undefined, undefined, true)}
-            onPlay={(rel) => void handlePlay(rel)}
+            onPlay={() => void handlePlay()}
+            selectedRelease={currentPreferred?.release ?? null}
+            manualPickKind={currentPreferred?.kind ?? null}
+            onPickSource={handlePickSource}
+            onUseBest={handleUseBest}
             onOpenDownload={(preselected, se, ep) => {
               setSelectedSeason(se)
               setSelectedEpisode(ep)
