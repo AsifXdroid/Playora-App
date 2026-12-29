@@ -126,6 +126,38 @@ impl CanonicalIds {
         }
         ids
     }
+
+    /// Mapped variant: kitsu uses absolute episode when known.
+    pub fn stremio_stream_ids_mapped(
+        &self,
+        is_series: bool,
+        season: usize,
+        episode: usize,
+        absolute: Option<usize>,
+    ) -> Vec<String> {
+        let mut ids = self.stremio_stream_ids(is_series, season, episode);
+        if let (Some(kitsu), Some(abs)) = (&self.kitsu, absolute) {
+            let mapped = format!("kitsu:{kitsu}:{abs}");
+            if !ids.contains(&mapped) {
+                ids.push(mapped);
+            }
+        }
+        ids
+    }
+
+    pub fn shares_any_id(&self, other: &CanonicalIds) -> bool {
+        [
+            (&self.imdb, &other.imdb),
+            (&self.tmdb, &other.tmdb),
+            (&self.tvdb, &other.tvdb),
+            (&self.anilist, &other.anilist),
+            (&self.mal, &other.mal),
+            (&self.kitsu, &other.kitsu),
+            (&self.anidb, &other.anidb),
+        ]
+        .iter()
+        .any(|(a, b)| a.is_some() && a == b)
+    }
 }
 
 #[derive(Debug, Deserialize)]

@@ -11,8 +11,9 @@ use crate::providers::bdix::circleftp::CircleFtpClient;
 use crate::providers::bdix::dhakaflix::client::DhakaFlixClient;
 use crate::providers::fourkhdhub::FourKHdHubClient;
 use crate::providers::matcher::{
-    ASK_THRESHOLD, AUTO_SWITCH_THRESHOLD, match_cache_key, negative_cache_key, normalize_title,
-    score_candidate,
+    ASK_THRESHOLD, AUTO_SWITCH_THRESHOLD, alias_sets_intersect, match_cache_key,
+    absolute_episode, negative_cache_key, normalize_title, parse_title,
+    score_candidate_for_season,
 };
 use crate::providers::models::{
     AlternativesResult, CatalogItem, MediaDetails, MediaType, NoProviderInfo, ProviderError,
@@ -43,6 +44,63 @@ pub struct PlayoraService {
     /// marked; persisted to dead_titles.json, expires after 7 days.
     /// Never marked on transient/unreachable failures.
     dead_titles: Arc<Mutex<HashMap<String, i64>>>,
+    /// Learned aliases (name engine Phase 2): stream-verified
+    /// name -> provider subject mappings, persisted 90 days.
+    learned: Arc<Mutex<HashMap<String, LearnedTitle>>>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct LearnedTitle {
+    aliases: Vec<String>,
+    subjects: HashMap<String, String>,
+    ids: CanonicalIds,
+    #[serde(default)]
+    season_counts: Vec<usize>,
+    confirmed: u32,
+    last_seen: i64,
+}
+
+impl Default for LearnedTitle {
+    fn default() -> Self {
+        Self {
+            aliases: Vec::new(),
+            subjects: HashMap::new(),
+            ids: CanonicalIds::default(),
+            season_counts: Vec::new(),
+            confirmed: 0,
+            last_seen: 0,
+        }
+    }
+}
+
+const LEARNED_TTL_SECS: i64 = 90 * 24 * 60 * 60;
+
+fn learned_path() -> Option<PathBuf> {
+    crate::config::data_dir().map(|dir| dir.join("name_engine.json"))
+}
+
+fn load_learned() -> HashMap<String, LearnedTitle> {
+    let Some(path) = learned_path() else {
+        return HashMap::new();
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return HashMap::new();
+    };
+    let map: HashMap<String, LearnedTitle> =
+        serde_json::from_slice(&bytes).unwrap_or_default();
+    let now = unix_now_secs();
+    map.into_iter()
+        .filter(|(_, v)| now - v.last_seen < LEARNED_TTL_SECS)
+        .collect()
+}
+
+fn save_learned(map: &HashMap<String, LearnedTitle>) {
+    if let Some(path) = learned_path() {
+        if let Ok(bytes) = serde_json::to_vec(map) {
+            let _ = crate::cache::atomic_write_file(&path, &bytes);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -146,6 +204,62 @@ fn catalog_year(item: &CatalogItem) -> Option<i32> {
     })
 }
 
+/// Same identity? Shared canonical ID = proof; else parsed-base or
+/// alias-set equality with type + year guards (name engine).
+fn same_catalog_identity(a: &CatalogItem, b: &CatalogItem) -> bool {
+    if a.media_type.is_episodic() != b.media_type.is_episodic() {
+        return false;
+    }
+    let ids = &a.ids;
+    let other = &b.ids;
+    let shared_id = [
+        (&ids.imdb, &other.imdb),
+        (&ids.tmdb, &other.tmdb),
+        (&ids.tvdb, &other.tvdb),
+        (&ids.anilist, &other.anilist),
+        (&ids.mal, &other.mal),
+        (&ids.kitsu, &other.kitsu),
+        (&ids.anidb, &other.anidb),
+    ]
+    .iter()
+    .any(|(x, y)| x.is_some() && x == y);
+    if shared_id {
+        return true;
+    }
+    match (catalog_year(a), catalog_year(b)) {
+        (Some(x), Some(y)) if x != y => return false,
+        _ => {}
+    }
+    let episodic = a.media_type.is_episodic();
+    let a_names: Vec<String> = std::iter::once(a.title.clone())
+        .chain(a.alt_titles.iter().cloned())
+        .collect();
+    let b_names: Vec<String> = std::iter::once(b.title.clone())
+        .chain(b.alt_titles.iter().cloned())
+        .collect();
+    alias_sets_intersect(&a_names, &b_names, episodic)
+}
+
+fn union_alt_titles(entry: &mut CatalogItem, item: &CatalogItem) {
+    for name in std::iter::once(&item.title).chain(item.alt_titles.iter()) {
+        if !name.eq_ignore_ascii_case(&entry.title)
+            && !entry
+                .alt_titles
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(name))
+        {
+            entry.alt_titles.push(name.clone());
+        }
+    }
+}
+
+/// Prefer the base card over a season-pack card for display.
+fn is_season_pack(item: &CatalogItem) -> bool {
+    parse_title(&item.title, item.media_type.is_episodic())
+        .season
+        .is_some_and(|n| n >= 2)
+}
+
 /// Merge per-provider search hits into one ranked list. Same normalised
 /// title + type + compatible year is one card (provider count boosts it:
 /// a title found everywhere is the one the user meant); the card keeps
@@ -163,24 +277,19 @@ fn merge_search_results(
     let mut index = 0usize;
     for (provider, items) in grouped {
         for item in items {
-            let norm = normalize_title(&item.title);
-            let year = catalog_year(&item);
-            let existing = entries.iter_mut().find(|entry| {
-                normalize_title(&entry.item.title) == norm
-                    && entry.item.media_type.is_episodic() == item.media_type.is_episodic()
-                    && match (catalog_year(&entry.item), year) {
-                        (Some(a), Some(b)) => a == b,
-                        _ => true,
-                    }
-            });
+            let existing = entries
+                .iter_mut()
+                .find(|entry| same_catalog_identity(&entry.item, &item));
             match existing {
                 Some(entry) => {
                     entry.item.ids.merge(&item.ids);
+                    union_alt_titles(&mut entry.item, &item);
                     if !entry.providers.contains(&provider) {
                         entry.providers.push(provider);
                     }
-                    if search_provider_priority(provider)
-                        < search_provider_priority(entry.item.id.provider)
+                    if (is_season_pack(&entry.item) && !is_season_pack(&item))
+                        || search_provider_priority(provider)
+                            < search_provider_priority(entry.item.id.provider)
                     {
                         let poster = entry.item.poster_url.take();
                         let old_year = entry.item.year.take();
@@ -257,21 +366,16 @@ fn merge_browse_results(grouped: Vec<(ProviderKind, Vec<CatalogItem>)>) -> Vec<C
             let Some(item) = items.get(index) else {
                 continue;
             };
-            let norm = normalize_title(&item.title);
-            let year = catalog_year(item);
-            let existing = entries.iter_mut().find(|entry| {
-                normalize_title(&entry.item.title) == norm
-                    && entry.item.media_type.is_episodic() == item.media_type.is_episodic()
-                    && match (catalog_year(&entry.item), year) {
-                        (Some(a), Some(b)) => a == b,
-                        _ => true,
-                    }
-            });
+            let existing = entries
+                .iter_mut()
+                .find(|entry| same_catalog_identity(&entry.item, item));
             match existing {
                 Some(entry) => {
                     entry.item.ids.merge(&item.ids);
-                    if search_provider_priority(item.id.provider)
-                        < search_provider_priority(entry.item.id.provider)
+                    union_alt_titles(&mut entry.item, item);
+                    if (is_season_pack(&entry.item) && !is_season_pack(item))
+                        || search_provider_priority(item.id.provider)
+                            < search_provider_priority(entry.item.id.provider)
                     {
                         let poster = entry.item.poster_url.take();
                         let old_year = entry.item.year.take();
@@ -338,6 +442,7 @@ impl PlayoraService {
             match_cache: Arc::new(Mutex::new(HashMap::new())),
             negative_cache: Arc::new(Mutex::new(HashMap::new())),
             dead_titles: Arc::new(Mutex::new(load_dead_titles())),
+            learned: Arc::new(Mutex::new(load_learned())),
         }
     }
 
@@ -1024,7 +1129,17 @@ impl PlayoraService {
                 let mut ids = CanonicalIds::from_subject_id(clean);
                 self.crosswalk.enrich(&mut ids);
                 let is_series = season > 0 || episode > 0;
-                let mut candidate_ids = ids.stremio_stream_ids(is_series, season, episode);
+                let learned_counts = self
+                    .learned_by_ids(&ids)
+                    .map(|e| e.season_counts)
+                    .unwrap_or_default();
+                let absolute = if is_series {
+                    absolute_episode(&learned_counts, season, episode)
+                } else {
+                    None
+                };
+                let mut candidate_ids =
+                    ids.stremio_stream_ids_mapped(is_series, season, episode, absolute);
                 if candidate_ids.is_empty() {
                     let fallback_id = if is_series && episode > 0 {
                         let suffix = format!(":{season}:{episode}");
@@ -1038,14 +1153,16 @@ impl PlayoraService {
                     };
                     candidate_ids.push(fallback_id);
                 }
-                let (rels, errs) = crate::providers::addons::aggregate_streams_for_ids(
-                    &self.addon_client,
-                    &addons,
-                    &candidate_ids,
-                    season,
-                    episode,
-                    is_series,
-                )
+                let (rels, errs) =
+                    crate::providers::addons::aggregate_streams_for_ids_mapped(
+                        &self.addon_client,
+                        &addons,
+                        &candidate_ids,
+                        season,
+                        episode,
+                        is_series,
+                        absolute,
+                    )
                 .await;
                 if rels.is_empty() && !errs.is_empty() {
                     Err(ProviderError::Unavailable(errs.join("; ")))
@@ -1187,6 +1304,109 @@ impl PlayoraService {
         }
     }
 
+    fn learned_entry(
+        &self,
+        title: &str,
+        year: Option<i32>,
+        media_type: MediaType,
+    ) -> Option<LearnedTitle> {
+        let key = match_cache_key(title, year, media_type);
+        let guard = self.learned.lock().ok()?;
+        guard.get(&key).cloned()
+    }
+
+    fn learned_by_ids(&self, ids: &CanonicalIds) -> Option<LearnedTitle> {
+        let guard = self.learned.lock().ok()?;
+        guard
+            .values()
+            .find(|entry| entry.ids.shares_any_id(ids))
+            .cloned()
+    }
+
+    /// Effective (season, episode) to ask a provider for: exact when
+    /// its season list has it; absolute-mapped single-season list
+    /// (AniList-style) otherwise. None = provider cannot serve it.
+    fn effective_episode(
+        details: &MediaDetails,
+        season: usize,
+        episode: usize,
+        learned_counts: &[usize],
+    ) -> Option<(usize, usize)> {
+        if season == 0 && episode == 0 {
+            return Some((0, 0));
+        }
+        if details.seasons.is_empty() {
+            return Some((season, episode));
+        }
+        if Self::has_requested_episode(details, season, episode) {
+            return Some((season, episode));
+        }
+        // Single absolute list: S2E5 -> (1, absolute).
+        if details.seasons.len() == 1 && !learned_counts.is_empty() {
+            if let Some(abs) = absolute_episode(learned_counts, season, episode) {
+                let only = &details.seasons[0];
+                if only.episodes.iter().any(|e| e.number == abs) {
+                    return Some((only.number, abs));
+                }
+            }
+        }
+        None
+    }
+
+    /// Record a stream-verified match. Only called with full-length
+    /// releases at auto confidence — never from a guess.
+    fn learn_match(
+        &self,
+        title: &str,
+        year: Option<i32>,
+        media_type: MediaType,
+        provider: ProviderKind,
+        cand: &SwitchCandidate,
+    ) {
+        if cand.confidence < AUTO_SWITCH_THRESHOLD
+            || !cand.releases.iter().any(|r| r.is_full_length())
+        {
+            return;
+        }
+        let key = match_cache_key(title, year, media_type);
+        if let Ok(mut guard) = self.learned.lock() {
+            let now = unix_now_secs();
+            guard.retain(|_, v| now - v.last_seen < LEARNED_TTL_SECS);
+            let entry = guard.entry(key).or_default();
+            for name in std::iter::once(title)
+                .chain(std::iter::once(cand.details.title.as_str()))
+                .chain(cand.details.alt_titles.iter().map(|t| t.as_str()))
+            {
+                if !name.trim().is_empty()
+                    && !entry
+                        .aliases
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(name))
+                {
+                    entry.aliases.push(name.to_string());
+                }
+            }
+            entry.aliases.truncate(16);
+            entry
+                .subjects
+                .insert(provider.cache_key().to_string(), cand.details.id.value.clone());
+            entry.ids.merge(&cand.details.ids);
+            if cand.details.seasons.len() > entry.season_counts.len() {
+                let mut seasons: Vec<(usize, usize)> = cand
+                    .details
+                    .seasons
+                    .iter()
+                    .map(|s| (s.number, s.episodes.len()))
+                    .collect();
+                seasons.sort_by_key(|(n, _)| *n);
+                entry.season_counts = seasons.into_iter().map(|(_, c)| c).collect();
+            }
+            entry.confirmed = entry.confirmed.saturating_add(1);
+            entry.last_seen = now;
+            save_learned(&guard);
+        }
+    }
+
     fn drop_cached_match(&self, title: &str, year: Option<i32>, media_type: MediaType) {
         if let Ok(mut guard) = self.match_cache.lock() {
             guard.remove(&match_cache_key(title, year, media_type));
@@ -1317,19 +1537,60 @@ impl PlayoraService {
         episode: usize,
         is_series: bool,
     ) -> Result<Option<SwitchCandidate>, ProviderError> {
-        // Search the main title, then alt names (AniList synonyms /
-        // romaji): providers often list anime under a different name
-        // than the catalog card showed. Normalised query first, so
-        // release tags ("[HINDI][CAM]") never reach the provider.
+        // Learned fast path: known provider subject from a previous
+        // stream-verified match — verify, never trust blindly.
+        let learned = self.learned_entry(title, year, media_type);
+        if let Some(entry) = &learned {
+            if let Some(subject_id) = entry.subjects.get(provider.cache_key()) {
+                if let Some(cand) = self
+                    .verify_cached_match(provider, subject_id, 0.96, season, episode, is_series)
+                    .await
+                {
+                    if cand.releases.iter().any(|r| r.is_full_length()) {
+                        return Ok(Some(cand));
+                    }
+                }
+            }
+        }
+        // Effective names: title + alt + learned aliases.
+        let mut effective_names: Vec<String> = vec![title.to_string()];
+        for name in alt_titles.iter().chain(
+            learned
+                .as_ref()
+                .map(|e| e.aliases.iter())
+                .into_iter()
+                .flatten(),
+        ) {
+            if !effective_names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
+            {
+                effective_names.push(name.clone());
+            }
+        }
         let mut variants: Vec<String> = Vec::new();
-        for raw in std::iter::once(title).chain(alt_titles.iter().map(|t| t.as_str())) {
-            let norm = normalize_title(raw);
+        for raw in effective_names.iter().map(|t| t.as_str()) {
+            let norm = parse_title(raw, media_type.is_episodic()).base;
             if norm.is_empty() || norm.len() > 120 || variants.contains(&norm) {
                 continue;
             }
             variants.push(norm);
-            if variants.len() >= 4 {
+            if variants.len() >= 6 {
                 break;
+            }
+        }
+        // Season-aware variants: providers list packs as
+        // "Black Clover Season 2" — ask for that name explicitly.
+        if is_series && season >= 1 {
+            if let Some(base) = variants.first().cloned() {
+                for v in [
+                    format!("{base} season {season}"),
+                    format!("{base} s{season:02}"),
+                ] {
+                    if !variants.contains(&v) {
+                        variants.push(v);
+                    }
+                }
             }
         }
         if variants.is_empty() {
@@ -1363,11 +1624,20 @@ impl PlayoraService {
                 }
             };
             any_search_ok = true;
-            for hit in hits.iter().take(5) {
+            for hit in hits.iter().take(10) {
                 // Score against every name we know for this title.
-                let score = std::iter::once(title)
-                    .chain(alt_titles.iter().map(|t| t.as_str()))
-                    .map(|t| score_candidate(t, year, media_type, hit))
+                let score = effective_names
+                    .iter()
+                    .map(|t| t.as_str())
+                    .map(|t| {
+                        score_candidate_for_season(
+                            t,
+                            year,
+                            media_type,
+                            hit,
+                            if is_series { Some(season) } else { None },
+                        )
+                    })
                     .fold(0.0f32, f32::max);
                 if score >= ASK_THRESHOLD && best.as_ref().is_none_or(|(s, _)| score > *s) {
                     best = Some((score, hit.clone()));
@@ -1403,12 +1673,21 @@ impl PlayoraService {
                     )));
                 }
             };
-        if is_series && !Self::has_requested_episode(&details, season, episode) {
-            return Ok(None);
-        }
+        let learned_counts = learned
+            .as_ref()
+            .map(|e| e.season_counts.clone())
+            .unwrap_or_default();
+        let (eff_season, eff_episode) = if is_series {
+            match Self::effective_episode(&details, season, episode, &learned_counts) {
+                Some(pair) => pair,
+                None => return Ok(None),
+            }
+        } else {
+            (season, episode)
+        };
         let releases = match tokio::time::timeout(
             STREAMS_TIMEOUT,
-            self.episode_streams_typed(provider, &subject_id, season, episode),
+            self.episode_streams_typed(provider, &subject_id, eff_season, eff_episode),
         )
         .await
         {
@@ -1627,6 +1906,9 @@ impl PlayoraService {
                                             &cand.details.id.value,
                                             cand.confidence,
                                         );
+                                        self.learn_match(
+                                            title, year, media_type, provider, &cand,
+                                        );
                                         return SwitchOutcome::Switched {
                                             candidate: cand,
                                             reason,
@@ -1710,6 +1992,31 @@ impl PlayoraService {
         enabled: &[ProviderKind],
     ) -> AlternativesResult {
         let is_series = media_type == MediaType::Series || season > 0 || episode > 0;
+        // Alias enrichment (free sources, time-boxed): every known
+        // name becomes a search variant. Failure keeps original names.
+        let cfg = crate::config::load();
+        let enriched_names: Vec<String> = match tokio::time::timeout(
+            Duration::from_secs(6),
+            crate::sources::metadata::resolve_aliases(
+                &self.http_client,
+                &self.crosswalk,
+                title,
+                alt_titles,
+                year,
+                media_type,
+                cfg.tmdb_api_key.as_deref(),
+            ),
+        )
+        .await
+        {
+            Ok((_ids, names)) if names.len() > 1 => names,
+            _ => {
+                let mut names = vec![title.to_string()];
+                names.extend(alt_titles.iter().cloned());
+                names
+            }
+        };
+        let enriched_alt: Vec<String> = enriched_names.into_iter().skip(1).collect();
         let mut order: Vec<ProviderKind> = vec![ProviderKind::MovieBox];
         order.extend(Self::fallback_order(
             media_type,
@@ -1742,7 +2049,7 @@ impl PlayoraService {
             }
             let svc = self.clone();
             let title_owned = title.to_string();
-            let alt_owned: Vec<String> = alt_titles.to_vec();
+            let alt_owned: Vec<String> = enriched_alt.clone();
             futs.push(async move {
                 let res = tokio::time::timeout(
                     SWITCH_BUDGET,
@@ -1768,6 +2075,7 @@ impl PlayoraService {
                 Ok(Ok(Some(mut cand))) => {
                     cand.releases.retain(|r| !r.is_preview());
                     if !cand.releases.is_empty() {
+                        self.learn_match(title, year, media_type, provider, &cand);
                         out.push(cand);
                     }
                 }
@@ -1805,16 +2113,17 @@ impl PlayoraService {
         is_series: bool,
     ) -> Result<Option<SwitchCandidate>, ProviderError> {
         let cfg = crate::config::load();
-        let ids = crate::sources::metadata::resolve_canonical_ids(
+        let (ids, alias_names) = crate::sources::metadata::resolve_aliases(
             &self.http_client,
             &self.crosswalk,
             title,
+            alt_titles,
             year,
             media_type,
-            None,
             cfg.tmdb_api_key.as_deref(),
         )
         .await;
+        let enriched_alt: Vec<String> = alias_names.into_iter().skip(1).collect();
         if let Some(subject_id) = ids
             .imdb
             .as_ref()
@@ -1846,7 +2155,7 @@ impl PlayoraService {
                     genres: vec![],
                     seasons: vec![],
                     dubs: vec![],
-                    alt_titles: alt_titles.to_vec(),
+                    alt_titles: enriched_alt.clone(),
                     ids,
                 };
                 return Ok(Some(SwitchCandidate {
@@ -1860,7 +2169,7 @@ impl PlayoraService {
         self.try_fallback_provider(
             ProviderKind::Addons,
             title,
-            alt_titles,
+            &enriched_alt,
             year,
             media_type,
             season,
