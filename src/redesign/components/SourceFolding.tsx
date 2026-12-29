@@ -20,7 +20,7 @@ import { providerLabel } from '../types'
 export interface ProviderGroup {
   provider: ProviderKind
   releases: Release[]
-  state: 'checking' | 'found' | 'none'
+  state: 'checking' | 'found' | 'none' | 'unreachable'
 }
 
 const FOLD_AT = 6
@@ -416,6 +416,10 @@ export function SourceFolding({
                 </span>
                 {g.state === 'checking' && g.ranked.length === 0 ? (
                   <span className="block text-[11px] text-zinc-400 mt-1">Checking…</span>
+                ) : g.state === 'unreachable' && g.ranked.length === 0 ? (
+                  <span className="block text-[11px] text-zinc-400 mt-1">
+                    Couldn't check — try again
+                  </span>
                 ) : g.ranked.length === 0 ? (
                   <span className="block text-[11px] text-zinc-400 mt-1">
                     No sources found
@@ -455,7 +459,13 @@ export function SourceFolding({
                 {g.state === 'checking' && g.ranked.length === 0 && (
                   <p className="py-3 text-center text-xs text-zinc-500">Checking this provider…</p>
                 )}
-                {g.state !== 'checking' && g.ranked.length === 0 && (
+                {g.state === 'unreachable' && g.ranked.length === 0 && (
+                  <p className="py-3 text-center text-xs text-zinc-500">
+                    Couldn't reach {providerLabel(g.provider)} just now. This doesn't mean
+                    it has no source — try again in a bit.
+                  </p>
+                )}
+                {g.state === 'none' && g.ranked.length === 0 && (
                   <p className="py-3 text-center text-xs text-zinc-500">
                     No working sources on {providerLabel(g.provider)} for this title.
                   </p>
