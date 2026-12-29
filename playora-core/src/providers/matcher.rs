@@ -146,7 +146,7 @@ pub fn normalize_title(raw: &str) -> String {
         {
             tokens.truncate(tokens.len() - 2);
         }
-        if matches!(tokens.last(), Some(&"hindi" | &"dubbed" | &"dub")) {
+        if tokens.len() >= 2 && matches!(tokens.last(), Some(&"hindi" | &"dubbed" | &"dub")) {
             tokens.pop();
         }
         if tokens.len() >= 2
@@ -161,12 +161,51 @@ pub fn normalize_title(raw: &str) -> String {
         {
             tokens.truncate(tokens.len() - 2);
         }
+        // Trailing quality / language release tags, repeatedly:
+        // "KING [HINDI][CAM]" -> tokens [king, hindi, cam] -> [king].
+        // Without this the tags poison both the cross-provider search
+        // query ("king hindi cam") and the match score against a plain
+        // "King" candidate (user report 2026-12-28/29). Never strip
+        // the last remaining token — a title literally called "Cam"
+        // or "Hindi" must survive.
+        if tokens.len() >= 2 && is_release_tag_token(tokens[tokens.len() - 1]) {
+            tokens.pop();
+        }
+        // Two-token tags: "web dl", "dual audio", "multi audio",
+        // "hindi dubbed" (also covered above, kept explicit).
+        if tokens.len() >= 3
+            && matches!(
+                (tokens[tokens.len() - 2], tokens[tokens.len() - 1]),
+                ("web", "dl") | ("dual", "audio") | ("multi", "audio")
+            )
+        {
+            tokens.truncate(tokens.len() - 2);
+        }
         if tokens.len() == before {
             break;
         }
     }
 
     tokens.join(" ")
+}
+
+/// Release-tag tokens providers append to titles (`[CAM]`, `[Hindi]`,
+/// `1080p`, `WEB-DL`, …). Only ever stripped from the trailing end by
+/// `normalize_title`, and never when it is the only token left.
+fn is_release_tag_token(token: &str) -> bool {
+    matches!(
+        token,
+        // Quality / source tags.
+        "cam" | "hdcam" | "hdrip" | "webrip" | "webdl" | "bluray" | "brrip"
+            | "dvdrip" | "hdts" | "telesync" | "telecine" | "predvd" | "dvdscr"
+            | "hdtv" | "hd" | "sd" | "4k" | "uhd" | "2160p" | "1440p" | "1080p"
+            | "720p" | "576p" | "480p" | "360p" | "240p"
+            // Language / audio tags.
+            | "hindi" | "english" | "tamil" | "telugu" | "kannada" | "malayalam"
+            | "bengali" | "marathi" | "punjabi" | "gujarati" | "urdu" | "dubbed"
+            | "dub" | "subbed" | "subs" | "sub" | "esub" | "esubs" | "audio"
+            | "multi" | "dual" | "org" | "original"
+    )
 }
 
 fn is_year_token(token: &str) -> bool {
@@ -226,6 +265,16 @@ fn edit_similarity(a: &str, b: &str) -> f32 {
     1.0 - (prev[b.len()] as f32 / max_len)
 }
 
+/// Title-only similarity used to pick the best of a candidate's
+/// main/alt titles before the full scoring gates run.
+fn title_similarity(a: &str, b: &str) -> f32 {
+    if a == b {
+        1.0
+    } else {
+        token_overlap(a, b).max(edit_similarity(a, b))
+    }
+}
+
 /// Score a search candidate against the title the user is watching.
 ///
 /// Returns 0.0 when the candidate is not a match at all (type mismatch, year
@@ -244,10 +293,27 @@ pub fn score_candidate(
         return 0.0;
     }
     let norm_title = normalize_title(title);
-    let norm_candidate = normalize_title(&candidate.title);
-    if norm_title.is_empty() || norm_candidate.is_empty() {
+    if norm_title.is_empty() {
         return 0.0;
     }
+    // Score against the candidate's main title and any alt titles
+    // (AniList synonyms / romaji): a provider may list the show under
+    // its romaji name while we searched the English one, or vice versa.
+    let mut norm_candidates = vec![normalize_title(&candidate.title)];
+    norm_candidates.extend(candidate.alt_titles.iter().map(|t| normalize_title(t)));
+    norm_candidates.retain(|t| !t.is_empty());
+    if norm_candidates.is_empty() {
+        return 0.0;
+    }
+    let norm_candidate = norm_candidates
+        .iter()
+        .max_by(|a, b| {
+            title_similarity(&norm_title, a)
+                .partial_cmp(&title_similarity(&norm_title, b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .expect("non-empty checked above")
+        .clone();
 
     // Title score: exact, else token overlap ≥ 0.85, else edit similarity
     // ≥ 0.9. Below both bars the candidate fails outright (§3) — a
@@ -334,6 +400,7 @@ mod tests {
             year: year.map(|y| y.to_string()),
             poster_url: None,
             season_count: None,
+        alt_titles: Vec::new(),
         ids: Default::default(),
         }
     }
@@ -353,6 +420,28 @@ mod tests {
         assert_eq!(normalize_title("Tenet Hindi Dub"), "tenet");
         assert_eq!(normalize_title("Dune (2021) Hindi Dubbed"), "dune");
         assert_eq!(normalize_title("Overgeared Dual Audio"), "overgeared");
+    }
+
+    #[test]
+    fn normalize_strips_cam_and_language_tags() {
+        // The King report: tags must not poison query or score.
+        assert_eq!(normalize_title("KING [HINDI][CAM]"), "king");
+        assert_eq!(normalize_title("King Hindi CAM"), "king");
+        assert_eq!(normalize_title("Dune [2021] [1080p] WEB-DL"), "dune");
+        assert_eq!(normalize_title("Movie Name HDCAM"), "movie name");
+        assert_eq!(normalize_title("Show Name Hindi Dubbed 720p"), "show name");
+        // A title that IS the tag word survives.
+        assert_eq!(normalize_title("Cam"), "cam");
+        assert_eq!(normalize_title("Hindi Medium"), "hindi medium");
+    }
+
+    #[test]
+    fn king_cam_title_matches_plain_king() {
+        let cand = candidate("King", Some("2026"), MediaType::Movie);
+        assert_eq!(
+            score_candidate("KING [HINDI][CAM]", Some(2026), MediaType::Movie, &cand),
+            1.0
+        );
     }
 
     #[test]

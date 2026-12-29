@@ -106,6 +106,10 @@ pub struct CatalogItem {
     pub year: Option<String>,
     pub poster_url: Option<String>,
     pub season_count: Option<usize>,
+    /// Alternate names (AniList synonyms / romaji) for cross-provider
+    /// matching; never displayed as the main title.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alt_titles: Vec<String>,
     #[serde(default, skip_serializing_if = "crate::crosswalk::CanonicalIds::is_empty")]
     pub ids: crate::crosswalk::CanonicalIds,
 }
@@ -149,6 +153,8 @@ pub struct MediaDetails {
     pub genres: Vec<String>,
     pub seasons: Vec<Season>,
     pub dubs: Vec<AudioTrackOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alt_titles: Vec<String>,
     #[serde(default, skip_serializing_if = "crate::crosswalk::CanonicalIds::is_empty")]
     pub ids: crate::crosswalk::CanonicalIds,
 }
@@ -221,6 +227,7 @@ impl MediaDetails {
                 genres: vec![],
                 seasons: vec![],
                 dubs: vec![],
+                alt_titles: Vec::new(),
                 ids: crate::crosswalk::CanonicalIds::default(),
             }
         }
@@ -413,6 +420,18 @@ pub struct NoProviderInfo {
     pub unreachable: Vec<ProviderKind>,
     #[serde(default)]
     pub unchecked: Vec<ProviderKind>,
+}
+
+/// Result of an all-providers alternatives walk. `unreachable` is
+/// providers that errored/timed out — the sheet shows those as
+/// "couldn't check", never as "no sources", and a title is only
+/// treated as dead when every checked provider answered and none
+/// had it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlternativesResult {
+    pub candidates: Vec<SwitchCandidate>,
+    pub checked: Vec<ProviderKind>,
+    pub unreachable: Vec<ProviderKind>,
 }
 
 /// Outcome of `MovieBoxService::resolve_playable_source`.
@@ -837,6 +856,7 @@ mod tests {
                     label: "Empty".to_string(),
                 },
             ],
+            alt_titles: Vec::new(),
             ids: crate::crosswalk::CanonicalIds::default(),
         };
         assert_eq!(
