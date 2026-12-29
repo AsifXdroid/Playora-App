@@ -1,8 +1,15 @@
 // PosterGrid — edge-to-edge minimal dark poster wall.
 // Uses cv-card (content-visibility: auto), React.memo, and zero backdrop-filter
 // so scrolling stays locked smoothly even on low-RAM Android devices.
+//
+// variant="brick" (Home Explore, user 2026-12-29): staggered masonry like
+// bricks on a wall — columns start at different heights, poster aspects vary
+// by a deterministic pattern, title + meta sit under the poster. Lines never
+// start or end level. Distribution is greedy shortest-column over estimated
+// heights, which is prefix-stable: Load more appends without reshuffling
+// cards already on screen.
 
-import { memo } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import type { CatalogItem } from '../../api/moviebox'
 import { PosterArt } from '../../components/PosterArt'
 import { providerLabel } from '../types'
@@ -54,6 +61,167 @@ export const PosterCard = memo(function PosterCard({
   )
 })
 
+// ---- Brick (masonry) variant ----
+
+/** Poster height/width ratios cycled deterministically per card. */
+const BRICK_RATIOS = [1.5, 1.18, 1.34, 1.62, 1.24, 1.44, 1.12, 1.54]
+const BRICK_ASPECTS = [
+  'aspect-[2/3]',
+  'aspect-[17/20]',
+  'aspect-[3/4]',
+  'aspect-[5/8]',
+  'aspect-[4/5]',
+  'aspect-[7/10]',
+  'aspect-[9/10]',
+  'aspect-[13/20]',
+]
+/** Each column starts dropped by a different amount — the brick offset. */
+const BRICK_DROPS = [0, 26, 12, 34, 18, 8]
+/** Title + meta block under the poster, in ratio units for balancing. */
+const BRICK_TEXT_RATIO = 0.42
+
+function brickSlot(index: number): number {
+  // Deterministic pseudo-random slot so neighbours rarely share a height,
+  // and the same list always lays out the same way.
+  return (index * 5 + Math.floor(index / 3) * 3 + 1) % BRICK_RATIOS.length
+}
+
+function useBrickColumns(): number {
+  const [cols, setCols] = useState(3)
+  useEffect(() => {
+    const queries: [string, number][] = [
+      ['(min-width: 1024px)', 6],
+      ['(min-width: 768px)', 5],
+      ['(min-width: 640px)', 4],
+      ['(min-width: 0px)', 3],
+    ]
+    const update = () => {
+      for (const [q, n] of queries) {
+        if (window.matchMedia(q).matches) {
+          setCols(n)
+          return
+        }
+      }
+    }
+    update()
+    const mqls = queries.map(([q]) => window.matchMedia(q))
+    mqls.forEach((m) => m.addEventListener('change', update))
+    return () => mqls.forEach((m) => m.removeEventListener('change', update))
+  }, [])
+  return cols
+}
+
+const BrickCard = memo(function BrickCard({
+  item,
+  slot,
+  onOpen,
+  onPrefetch,
+  onCancelPrefetch,
+}: PosterCardProps & { slot: number }) {
+  const meta = [
+    item.year,
+    item.media_type,
+    item.season_count ? `${item.season_count} season${item.season_count > 1 ? 's' : ''}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(item)}
+      onPointerDown={() => onPrefetch?.(item)}
+      onPointerCancel={() => onCancelPrefetch?.()}
+      onPointerLeave={() => onCancelPrefetch?.()}
+      className="cv-card block w-full text-left active:scale-[0.97] transition-transform"
+    >
+      <div
+        className={`relative w-full ${BRICK_ASPECTS[slot]} rounded-2xl overflow-hidden border border-white/[0.08] bg-[#101218]`}
+      >
+        <PosterArt
+          title={item.title}
+          subtitle={null}
+          year={item.year}
+          posterUrl={item.poster_url}
+          showOverlayText={false}
+        />
+      </div>
+      <p className="text-[13px] font-medium text-white leading-tight line-clamp-2 mt-2">
+        {item.title}
+      </p>
+      <p className="text-[11px] text-zinc-400 mt-0.5 capitalize truncate">{meta}</p>
+    </button>
+  )
+})
+
+function BrickGrid({ items, onOpen, onPrefetch, onCancelPrefetch }: PosterGridProps) {
+  const cols = useBrickColumns()
+  const columns = useMemo(() => {
+    const buckets: { item: CatalogItem; slot: number }[][] = Array.from(
+      { length: cols },
+      () => [],
+    )
+    const heights = BRICK_DROPS.slice(0, cols).map((d) => d / 100)
+    items.forEach((item, index) => {
+      const slot = brickSlot(index)
+      let target = 0
+      for (let c = 1; c < cols; c++) {
+        if (heights[c] < heights[target]) target = c
+      }
+      buckets[target].push({ item, slot })
+      heights[target] += BRICK_RATIOS[slot] + BRICK_TEXT_RATIO
+    })
+    return buckets
+  }, [items, cols])
+
+  return (
+    <div className="flex gap-2.5 items-start">
+      {columns.map((bucket, c) => (
+        <div
+          key={c}
+          className="flex-1 min-w-0 flex flex-col gap-4"
+          style={{ paddingTop: BRICK_DROPS[c % BRICK_DROPS.length] }}
+        >
+          {bucket.map(({ item, slot }) => (
+            <BrickCard
+              key={`${item.id.provider}:${item.id.value}`}
+              item={item}
+              slot={slot}
+              onOpen={onOpen}
+              onPrefetch={onPrefetch}
+              onCancelPrefetch={onCancelPrefetch}
+            />
+          ))}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function BrickSkeleton() {
+  const cols = useBrickColumns()
+  return (
+    <div className="flex gap-2.5 items-start" aria-hidden="true">
+      {Array.from({ length: cols }).map((_, c) => (
+        <div
+          key={c}
+          className="flex-1 min-w-0 flex flex-col gap-4"
+          style={{ paddingTop: BRICK_DROPS[c % BRICK_DROPS.length] }}
+        >
+          {[0, 1, 2].map((r) => (
+            <div key={r} className="space-y-2">
+              <div
+                className={`${BRICK_ASPECTS[brickSlot(c * 3 + r)]} rounded-2xl bg-[#12141b] border border-white/[0.06]`}
+              />
+              <div className="h-3.5 w-4/5 rounded bg-white/[0.07]" />
+              <div className="h-3 w-3/5 rounded bg-white/[0.05]" />
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  )
+}
+
 interface PosterGridProps {
   items: CatalogItem[]
   onOpen: (item: CatalogItem) => void
@@ -62,6 +230,8 @@ interface PosterGridProps {
   emptyText?: string
   loading?: boolean
   showSource?: boolean
+  /** 'brick' = staggered masonry wall (Home Explore). Default plain grid. */
+  variant?: 'grid' | 'brick'
 }
 
 export function PosterGrid({
@@ -72,8 +242,10 @@ export function PosterGrid({
   emptyText = 'Nothing to show yet.',
   loading = false,
   showSource = false,
+  variant = 'grid',
 }: PosterGridProps) {
   if (loading && items.length === 0) {
+    if (variant === 'brick') return <BrickSkeleton />
     return (
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2.5">
         {Array.from({ length: 8 }).map((_, i) => (
@@ -91,6 +263,17 @@ export function PosterGrid({
       <div className="py-16 text-center text-sm text-zinc-500">
         {emptyText}
       </div>
+    )
+  }
+
+  if (variant === 'brick') {
+    return (
+      <BrickGrid
+        items={items}
+        onOpen={onOpen}
+        onPrefetch={onPrefetch}
+        onCancelPrefetch={onCancelPrefetch}
+      />
     )
   }
 
