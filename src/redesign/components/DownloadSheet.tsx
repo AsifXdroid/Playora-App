@@ -4,10 +4,11 @@
 // slide-to-download to confirm. Torrent releases are listed last and
 // only used when the user explicitly picks one.
 
-import { Check, ChevronRight, Download, X } from 'lucide-react'
+import { Check, X } from 'lucide-react'
 import { useMemo, useRef, useState } from 'react'
 import { formatBytes, type Episode, type Release, type Season } from '../../api/moviebox'
 import { isDownloadableRelease, rankReleases, withoutPreviews } from '../smartPick'
+import { SlideToDownload } from './SlideToDownload'
 import { SourceFolding, type ProviderGroup } from './SourceFolding'
 
 export interface DownloadChoice {
@@ -81,9 +82,6 @@ export function DownloadSheet({
       ),
   )
   const confirmedRef = useRef(false)
-  const [slide, setSlide] = useState(0) // 0..1
-  const trackRef = useRef<HTMLDivElement | null>(null)
-  const draggingRef = useRef(false)
 
   const seasonObj = seasons.find((s) => s.number === sheetSeason) ?? seasons[0]
   const episodes: Episode[] = seasonObj?.episodes ?? []
@@ -130,19 +128,6 @@ export function DownloadSheet({
     // "Adding to Downloads…" while a provider resolves.
     onConfirm({ release: chosen, episodes: eps })
     onClose()
-  }
-
-  const slideMove = (clientX: number) => {
-    const track = trackRef.current
-    if (!track) return
-    const rect = track.getBoundingClientRect()
-    const usable = rect.width - 52
-    const next = Math.min(1, Math.max(0, (clientX - rect.left - 26) / usable))
-    setSlide(next)
-    if (next >= 0.92 && draggingRef.current) {
-      draggingRef.current = false
-      confirm()
-    }
   }
 
   return (
@@ -300,50 +285,17 @@ export function DownloadSheet({
           </section>
         </div>
 
-        {/* Slide to download */}
+        {/* Slide to download — confirm gesture, never tap-start */}
         <div className="px-4 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))] shrink-0">
-          <div
-            ref={trackRef}
-            className={`relative h-[52px] rounded-full overflow-hidden select-none touch-none ${
-              chosen && (!isSeries || tickedCount > 0) ? 'bg-white/[0.10]' : 'bg-white/[0.05] opacity-50'
-            }`}
-            onPointerDown={(e) => {
-              if (!chosen) return
-              draggingRef.current = true
-              ;(e.target as HTMLElement).setPointerCapture?.(e.pointerId)
-              slideMove(e.clientX)
-            }}
-            onPointerMove={(e) => {
-              if (draggingRef.current) slideMove(e.clientX)
-            }}
-            onPointerUp={() => {
-              draggingRef.current = false
-              setSlide(0)
-            }}
-            onPointerCancel={() => {
-              draggingRef.current = false
-              setSlide(0)
-            }}
-          >
-            <div
-              className="absolute inset-y-0 left-0 bg-white/15"
-              style={{ width: `${slide * 100}%` }}
-            />
-            <p className="absolute inset-0 flex items-center justify-center text-[13px] font-medium text-zinc-200 pointer-events-none">
-              {isSeries && tickedCount === 0
+          <SlideToDownload
+            onComplete={confirm}
+            disabled={!chosen || (isSeries && tickedCount === 0)}
+            label={
+              isSeries && tickedCount === 0
                 ? 'Select at least one episode'
-                : `Slide to download${isSeries && countLabel > 1 ? ` ${countLabel} episodes` : ''}`}
-            </p>
-            <div
-              className="absolute top-1 w-11 h-11 rounded-full bg-white text-[#07080b] flex items-center justify-center shadow-lg pointer-events-none"
-              style={{ left: `calc(4px + ${slide} * (100% - 52px))` }}
-            >
-              <span className="flex items-center">
-                <Download className="w-4 h-4" />
-                <ChevronRight className="w-3.5 h-3.5 -ml-1.5" />
-              </span>
-            </div>
-          </div>
+                : `Slide to download${isSeries && countLabel > 1 ? ` ${countLabel} episodes` : ''}`
+            }
+          />
         </div>
       </div>
     </div>
