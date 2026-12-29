@@ -49,6 +49,7 @@ class LaunchPlayerArgs {
   var quality: String? = null
   var aspect: String? = null
   var qualityOptions: String? = null
+  var notice: String? = null
 }
 
 @InvokeArg
@@ -203,6 +204,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       putExtra(PlayerActivity.EXTRA_QUALITY, args.quality ?: "auto")
       putExtra(PlayerActivity.EXTRA_ASPECT, args.aspect ?: "fit")
       putExtra(PlayerActivity.EXTRA_QUALITY_OPTIONS, args.qualityOptions)
+      putExtra(PlayerActivity.EXTRA_NOTICE, args.notice)
     }
     activity.startActivity(intent)
   }
