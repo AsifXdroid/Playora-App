@@ -67,12 +67,15 @@ pub fn moviebox_subject_json_to_catalog_item(s: &serde_json::Value) -> Option<Ca
         return None;
     }
 
-    let title = s
-        .get("title")
-        .or_else(|| s.get("name"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("Unknown")
-        .to_string();
+    // Clean display/search title: "KING [HINDI][CAM]" shows and
+    // searches as "KING" — raw tags poisoned cross-provider matching.
+    let title = crate::providers::moviebox::title::clean_moviebox_title(
+        s.get("title")
+            .or_else(|| s.get("name"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("Unknown"),
+    )
+    .to_string();
 
     let stype = s
         .get("subjectType")
@@ -118,6 +121,7 @@ pub fn moviebox_subject_json_to_catalog_item(s: &serde_json::Value) -> Option<Ca
         year,
         poster_url,
         season_count,
+        alt_titles: Vec::new(),
         ids: Default::default(),
     })
 }
@@ -315,11 +319,13 @@ pub fn moviebox_details_json_to_media_details(
         })
         .ok_or(ProviderError::NotFound)?;
 
-    let title = subject
-        .get("title")
-        .and_then(|t| t.as_str())
-        .unwrap_or("Unknown")
-        .to_string();
+    let title = crate::providers::moviebox::title::clean_moviebox_title(
+        subject
+            .get("title")
+            .and_then(|t| t.as_str())
+            .unwrap_or("Unknown"),
+    )
+    .to_string();
 
     let stype = subject
         .get("subjectType")
@@ -507,6 +513,7 @@ pub fn moviebox_details_json_to_media_details(
         genres,
         seasons,
         dubs,
+        alt_titles: Vec::new(),
         ids: Default::default(),
     })
 }
