@@ -45,6 +45,7 @@ impl MetadataHit {
             year: self.year,
             poster_url: self.poster_url,
             season_count: self.season_count,
+            alt_titles: self.alt_titles,
             ids: self.ids,
         })
     }
