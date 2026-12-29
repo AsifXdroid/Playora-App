@@ -30,6 +30,8 @@ export interface CatalogItem {
   year: string | null
   poster_url: string | null
   season_count: number | null
+  /** Alternate names (AniList synonyms/romaji) for provider matching. */
+  alt_titles?: string[]
   ids?: CanonicalIds
 }
 
@@ -68,6 +70,7 @@ export interface MediaDetails {
   genres: string[]
   seasons: Season[]
   dubs: AudioTrackOption[]
+  alt_titles?: string[]
   ids?: CanonicalIds
 }
 
@@ -97,6 +100,13 @@ export interface Release {
 export interface SubtitleOption {
   name: string
   url: string
+}
+
+export interface AlternativesResult {
+  candidates: SwitchCandidate[]
+  checked: ProviderKind[]
+  /** Providers that errored/timed out — "couldn't check", not "none". */
+  unreachable: ProviderKind[]
 }
 
 export interface SwitchCandidate {
@@ -277,6 +287,7 @@ export async function getEpisodeStreams(
     year?: string | null
     mediaType?: string | null
     autoSwitch?: boolean | null
+    altTitles?: string[] | null
   } = {},
 ): Promise<StreamsResponse> {
   return invoke<StreamsResponse>('get_episode_streams', {
@@ -286,6 +297,7 @@ export async function getEpisodeStreams(
     episode,
     siblingIds,
     title: opts.title ?? null,
+    altTitles: opts.altTitles ?? null,
     year: opts.year ?? null,
     mediaType: opts.mediaType ?? null,
     autoSwitch: opts.autoSwitch ?? null,
@@ -299,9 +311,11 @@ export async function findAlternatives(
   mediaType: string,
   season: number,
   episode: number,
-): Promise<SwitchCandidate[]> {
-  return invoke<SwitchCandidate[]>('find_alternatives', {
+  altTitles: string[] = [],
+): Promise<AlternativesResult> {
+  return invoke<AlternativesResult>('find_alternatives', {
     title,
+    altTitles,
     year: year ?? null,
     mediaType,
     season,
