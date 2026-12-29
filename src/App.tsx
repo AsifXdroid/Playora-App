@@ -88,7 +88,7 @@ import { HomeScreen } from './redesign/screens/HomeScreen'
 import { LibraryScreen } from './redesign/screens/LibraryScreen'
 import { SavedScreen } from './redesign/screens/SavedScreen'
 import { SettingsScreen } from './redesign/screens/SettingsScreen'
-import { bestRelease, rankReleases, withoutPreviews } from './redesign/smartPick'
+import { bestRelease, isHindi, parseRuntimeMinutes, qualityRank, rankReleases, runtimeScoreOpts, withoutPreviews } from './redesign/smartPick'
 import {
   loadSourcePrefs,
   prefOfRelease,
@@ -317,6 +317,9 @@ export default function App() {
   } | null>(null)
   const [confirmReq, setConfirmReq] = useState<ConfirmDeleteRequest | null>(null)
   const torrentGenRef = useRef(0)
+  // Instant-start upgrade generation: any new play/cancel invalidates
+  // a pending background upgrade so it can never swap a stale source in.
+  const upgradeGenRef = useRef(0)
 
   // Library & Settings state
   const [favorites, setFavorites] = useState<FavoriteItem[]>([])
@@ -449,6 +452,7 @@ export default function App() {
   const sessionGenRef = useRef(0)
   const [sessionGen, setSessionGen] = useState(0)
   const endSession = useCallback(() => {
+    upgradeGenRef.current++
     if (!sessionRef.current) return
     sessionRef.current = null
     setSessionGen(++sessionGenRef.current)
@@ -1052,13 +1056,16 @@ export default function App() {
         ...(activeStreams?.releases ?? []),
         ...activeAlternatives.flatMap((a) => a.releases),
       ]
+      let preferred = pickedRelease
+        ? null
+        : preferredFor(allReleases(), opts.season ?? selectedSeason, opts.episode ?? selectedEpisode)
       let release =
         pickedRelease ??
-        preferredFor(allReleases(), opts.season ?? selectedSeason, opts.episode ?? selectedEpisode)
-          ?.release ??
+        preferred?.release ??
         (activeStreams
           ? (bestRelease(allReleases(), {
               hasCaptions: activeStreams.subtitles.length > 0,
+              ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)),
             }) ?? undefined)
           : undefined)
       if (!release && opts.streamsOverride === undefined) {
@@ -1069,15 +1076,17 @@ export default function App() {
           opts.episode,
           true,
         )
+        preferred = preferredFor(
+          allReleases(),
+          opts.season ?? selectedSeason,
+          opts.episode ?? selectedEpisode,
+        )
         release =
-          preferredFor(
-            allReleases(),
-            opts.season ?? selectedSeason,
-            opts.episode ?? selectedEpisode,
-          )?.release ??
+          preferred?.release ??
           (activeStreams
             ? (bestRelease(allReleases(), {
                 hasCaptions: activeStreams.subtitles.length > 0,
+                ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)),
               }) ?? undefined)
             : undefined)
       }
@@ -1155,8 +1164,138 @@ export default function App() {
         else startSession(se, ep)
         void refreshLibrary()
       }
+      // Instant-start upgrade (user, 2026-12-29): Best is a torrent
+      // (slow start) but a direct copy exists — play the direct copy
+      // NOW, buffer the torrent behind it, swap at position when
+      // deep. Manual pick/preference overrides: never upgrade away
+      // from what he chose. Wi-Fi only (double-streaming on mobile
+      // data costs real money); dead torrent = stay on instant.
+      const tryInstantUpgrade = async (): Promise<boolean> => {
+        if (pickedRelease || preferred || !rawUrl) return false
+        const magnetUrl = rawUrl
+        const bestQ = qualityRank(release.quality)
+        const instant = rankReleases(allReleases(), {
+          hasCaptions: (activeStreams?.subtitles.length ?? 0) > 0,
+          ...runtimeScoreOpts(details?.duration, isSeries),
+        })
+          .map((r) => r.release)
+          .find(
+            (r) =>
+              !isMagnetUrl(releaseBestUrl(r)) &&
+              qualityRank(r.quality) > 0 &&
+              qualityRank(r.quality) < bestQ &&
+              // Same language: never silently jump Hindi -> English.
+              isHindi(r) === isHindi(release),
+          )
+        if (!instant) return false
+        const onWifi = await isWifiConnected().catch(() => false)
+        if (!onWifi) return false
+        const gen = ++upgradeGenRef.current
+        const instantAlt = activeAlternatives.find((a) => a.provider === instant.provider)
+        await playMedia({
+          ...baseReq,
+          provider: instant.provider,
+          subject_id:
+            instantAlt?.details.id.value ?? activeStreams?.served_id ?? baseReq.subject_id,
+          release: instant,
+          direct_url: null,
+          subtitle_url: subUrl,
+          notice: `${instant.quality ?? 'Auto'} · upgrading…`,
+        })
+        playTriedRef.current.add(`${instant.provider}:${instant.filename}`)
+        onLaunched()
+        const sessionAtStart = sessionRef.current
+        const bestReleaseRef = release
+        void (async () => {
+          const alive = () =>
+            gen === upgradeGenRef.current && sessionRef.current === sessionAtStart
+          try {
+            const info = await startTorrentStream(magnetUrl, {
+              fileIdx: bestReleaseRef.file_idx ?? null,
+              season: se || null,
+              episode: ep || null,
+              resumeSeconds: hist?.progress_seconds ?? null,
+            })
+            // Wait for a deep buffer: bytes for position + ~25s at
+            // the file's average bitrate, or 4 minutes, whichever
+            // first. Player closed / new play / next episode aborts.
+            const deadline = Date.now() + 4 * 60 * 1000
+            let instantDuration = 0
+            let position = hist?.progress_seconds ?? 0
+            while (Date.now() < deadline) {
+              if (!alive()) return
+              const st = await getPlayerState().catch(() => null)
+              if (!st || st.closed || st.ended || st.next_requested || st.prev_requested || st.playback_failed) {
+                void stopTorrentStream().catch(() => {})
+                return
+              }
+              position = st.position_seconds
+              if (st.duration_seconds > 0) instantDuration = st.duration_seconds
+              const status = await getTorrentStreamStatus().catch(() => null)
+              if (status?.state === 'error') return // stay on instant
+              const fileSize = info.file_size_bytes || status?.file_size_bytes || 0
+              const dur = instantDuration || (parseRuntimeMinutes(details?.duration) ?? 0) * 60
+              if (fileSize > 0 && dur > 0 && status) {
+                const needBytes = (fileSize / dur) * (position + 25)
+                if (status.downloaded_bytes >= needBytes) break
+              } else if (status && status.downloaded_bytes > 8 * 1024 * 1024) {
+                break
+              }
+              await new Promise((r) => window.setTimeout(r, 2000))
+            }
+            if (!alive()) return
+            const st = await getPlayerState().catch(() => null)
+            if (!st || st.closed || st.ended) return
+            position = st.position_seconds
+            if (st.duration_seconds > 0) instantDuration = st.duration_seconds
+            await playMedia({
+              ...baseReq,
+              release: null,
+              direct_url: info.stream_url,
+              subtitle_url: subUrl ?? info.subtitle_url,
+              resume_seconds: Math.floor(position),
+              notice: `Upgraded · ${bestReleaseRef.quality ?? 'Best'}`,
+            })
+            // Duration guard: different cut (CAM vs WEB, recap,
+            // logos) would land seconds off — swap back to the
+            // instant copy at position and stay there.
+            if (instantDuration > 0) {
+              for (let i = 0; i < 8; i++) {
+                await new Promise((r) => window.setTimeout(r, 1000))
+                if (!alive()) return
+                const now = await getPlayerState().catch(() => null)
+                if (!now || now.closed) return
+                if (now.duration_seconds > 0) {
+                  if (Math.abs(now.duration_seconds - instantDuration) > 3) {
+                    await playMedia({
+                      ...baseReq,
+                      provider: instant.provider,
+                      subject_id:
+                        instantAlt?.details.id.value ??
+                        activeStreams?.served_id ??
+                        baseReq.subject_id,
+                      release: instant,
+                      direct_url: null,
+                      subtitle_url: subUrl,
+                      resume_seconds: Math.floor(now.position_seconds),
+                      notice: `${instant.quality ?? 'Auto'}`,
+                    }).catch(() => {})
+                    void stopTorrentStream().catch(() => {})
+                  }
+                  break
+                }
+              }
+            }
+          } catch {
+            // Torrent never became ready: nothing bad happens, the
+            // instant copy keeps playing.
+          }
+        })()
+        return true
+      }
       try {
         if (isMagnetUrl(rawUrl) && rawUrl) {
+          if (await tryInstantUpgrade()) return true
           if (inPlayer) {
             // Torrent best inside the player: wait for peers here
             // (player already shows loading), then swap the stream
@@ -1232,6 +1371,7 @@ export default function App() {
               clearTorrentUi(false)
               const next = rankReleases(allReleases(), {
                 hasCaptions: (activeStreams?.subtitles.length ?? 0) > 0,
+                ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)),
               }).find((r) => !playTriedRef.current.has(`${r.release.provider}:${r.release.filename}`))
               if (next) {
                 showToast(`Switched to ${providerLabel(next.release.provider)}`)
@@ -1257,6 +1397,7 @@ export default function App() {
         // Never a dead error: fall back to the next working source.
         const next = rankReleases(allReleases(), {
           hasCaptions: (activeStreams?.subtitles.length ?? 0) > 0,
+          ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)),
         }).find((r) => !playTriedRef.current.has(`${r.release.provider}:${r.release.filename}`))
         if (next && playTriedRef.current.size < 5) {
           if (!inPlayer) {
@@ -1308,7 +1449,7 @@ export default function App() {
         (streams
           ? (bestRelease(
               [...streams.releases, ...alternatives.flatMap((a) => a.releases)],
-              { hasCaptions: streams.subtitles.length > 0 },
+              { hasCaptions: streams.subtitles.length > 0, ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)) },
             ) ?? undefined)
           : undefined)
       setPlayPreparing({
@@ -1495,7 +1636,7 @@ export default function App() {
         )
         const best =
           preferredFor(untried, target.season, target.episode)?.release ??
-          bestRelease(untried, { hasCaptions: (res?.subtitles.length ?? 0) > 0 })
+          bestRelease(untried, { hasCaptions: (res?.subtitles.length ?? 0) > 0, ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)) })
         if (!best) throw new Error('no-source')
         const subtitle = res?.subtitles[0]?.url ?? null
         setSelectedSubtitleUrl(subtitle)
@@ -1764,6 +1905,7 @@ export default function App() {
           forDownload: true,
           preferredQuality: rel.quality,
           preferredLanguage: rel.language,
+          ...runtimeScoreOpts(details?.duration, series),
         })
           .map((r) => r.release)
           .filter(
@@ -1844,6 +1986,7 @@ export default function App() {
                 preferredQuality: choice.release.quality,
                 preferredLanguage: choice.release.language,
                 hasCaptions: res.subtitles.length > 0,
+                ...runtimeScoreOpts(details?.duration, series),
               })
               if (!rel) {
                 noteFailure()
