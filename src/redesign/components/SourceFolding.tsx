@@ -14,7 +14,7 @@
 import { Captions, Check, ChevronDown, Download, Loader2, Star, Users } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { formatBytes, type ProviderKind, type Release } from '../../api/moviebox'
-import { isHindi, rankReleases, type RankedRelease } from '../smartPick'
+import { isHindi, rankReleases, type RankedRelease, type ScoreOptions } from '../smartPick'
 import { providerLabel } from '../types'
 
 export interface ProviderGroup {
@@ -137,6 +137,7 @@ export function SourceFolding({
   forDownload = false,
   captionsAvailable = false,
   preparingKey = null,
+  scoreOpts,
   onPick,
   onDownloadRelease,
 }: {
@@ -149,6 +150,7 @@ export function SourceFolding({
   /** Row key (`provider:filename:size`) currently preparing to play:
    *  that row spins and duplicate picks are ignored. */
   preparingKey?: string | null
+  scoreOpts?: Pick<ScoreOptions, 'runtimeMinutes' | 'isEpisode'>
   onPick: (release: Release) => void
   onDownloadRelease?: (release: Release) => void
 }) {
@@ -160,10 +162,10 @@ export function SourceFolding({
           g.releases.filter(
             (r, i, arr) => arr.findIndex((x) => x.filename === r.filename) === i,
           ),
-          { forDownload, hasCaptions: captionsAvailable },
+          { forDownload, hasCaptions: captionsAvailable, ...scoreOpts },
         ),
       })),
-    [groups, forDownload, captionsAvailable],
+    [groups, forDownload, captionsAvailable, scoreOpts],
   )
   // Provider ranking (user, 2026-12-28): the selected/Best provider's
   // group first; other groups WITH sources ranked by their best
@@ -387,7 +389,7 @@ export function SourceFolding({
   }
 
   const bestRanked = best
-    ? rankReleases([best], { forDownload, hasCaptions: captionsAvailable })[0]
+    ? rankReleases([best], { forDownload, hasCaptions: captionsAvailable, ...scoreOpts })[0]
     : null
 
   return (

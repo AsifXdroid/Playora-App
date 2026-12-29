@@ -49,8 +49,8 @@ export function DownloadSheet({
     [releases],
   )
   const ranked = useMemo(
-    () => rankReleases(cleanReleases, { forDownload: true, hasCaptions: captionsAvailable }),
-    [cleanReleases, captionsAvailable],
+    () => rankReleases(cleanReleases, { forDownload: true, hasCaptions: captionsAvailable, isEpisode: isSeries }),
+    [cleanReleases, captionsAvailable, isSeries],
   )
   // Same smart folding as Sources, incl. alternatives' direct releases.
   const providerGroups: ProviderGroup[] = useMemo(() => {
@@ -278,6 +278,7 @@ export function DownloadSheet({
                 selected={chosen}
                 forDownload
                 captionsAvailable={captionsAvailable}
+                scoreOpts={{ isEpisode: isSeries }}
                 onPick={setPicked}
               />
             )}
