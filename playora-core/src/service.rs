@@ -47,6 +47,10 @@ pub struct PlayoraService {
     /// Learned aliases (name engine Phase 2): stream-verified
     /// name -> provider subject mappings, persisted 90 days.
     learned: Arc<Mutex<HashMap<String, LearnedTitle>>>,
+    /// Enriched alias names per title (positive results only), so a
+    /// later enrichment timeout cannot shrink the search variants
+    /// and make sources flap (Pyramid/Peerless Great Lord report).
+    alias_cache: Arc<Mutex<HashMap<String, Vec<String>>>>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -443,6 +447,7 @@ impl PlayoraService {
             negative_cache: Arc::new(Mutex::new(HashMap::new())),
             dead_titles: Arc::new(Mutex::new(load_dead_titles())),
             learned: Arc::new(Mutex::new(load_learned())),
+            alias_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1639,7 +1644,7 @@ impl PlayoraService {
                         )
                     })
                     .fold(0.0f32, f32::max);
-                if score >= ASK_THRESHOLD && best.as_ref().is_none_or(|(s, _)| score > *s) {
+                if score >= ASK_THRESHOLD && best.as_ref().is_none_or(|(s, h)| score > *s || (score == *s && hit.id.value < h.id.value)) {
                     best = Some((score, hit.clone()));
                 }
             }
@@ -1648,9 +1653,11 @@ impl PlayoraService {
             }
         }
         let Some((confidence, hit)) = best else {
-            if !any_search_ok {
-                // Every search failed/timed out: unreachable, NOT absent.
-                // Never negative-cache a transient failure.
+            if !any_search_ok || first_err.is_some() {
+                // Any variant failed/timed out: the provider was not
+                // fully checked, so this is unreachable, NOT absent.
+                // Partial failure must never negative-cache as none —
+                // that made sources flap for 15 minutes.
                 return Err(first_err.unwrap_or_else(|| {
                     ProviderError::Network(format!("{} search failed", provider.label()))
                 }));
@@ -1701,7 +1708,13 @@ impl PlayoraService {
             }
         };
         if releases.is_empty() {
-            return Ok(None);
+            // Matched title, empty stream list: often transient
+            // (rate limit / partial response). Couldn't-check, not
+            // proven-none; retry must re-ask.
+            return Err(ProviderError::Network(format!(
+                "{} returned no streams just now",
+                provider.label()
+            )));
         }
         Ok(Some(SwitchCandidate {
             provider,
@@ -1841,6 +1854,7 @@ impl PlayoraService {
             order.insert(0, pin);
         }
 
+        let mut skipped_negative_cache = false;
         let remaining: Vec<ProviderKind> = order
             .into_iter()
             .filter(|p| {
@@ -1849,6 +1863,7 @@ impl PlayoraService {
                 }
                 if self.negative_cached(title, year, media_type, *p) {
                     checked.push(*p);
+                    skipped_negative_cache = true;
                     return false;
                 }
                 true
@@ -1959,7 +1974,7 @@ impl PlayoraService {
         // never hide a title.
         // Only for a movie / first episode: a missing later episode
         // must never hide the whole series.
-        if unreachable.is_empty() && unchecked.is_empty() && season <= 1 && episode <= 1 {
+        if unreachable.is_empty() && unchecked.is_empty() && !skipped_negative_cache && season <= 1 && episode <= 1 {
             self.mark_dead_title(title, year, media_type);
         }
         SwitchOutcome::NotFound {
@@ -1995,6 +2010,12 @@ impl PlayoraService {
         // Alias enrichment (free sources, time-boxed): every known
         // name becomes a search variant. Failure keeps original names.
         let cfg = crate::config::load();
+        let alias_key = match_cache_key(title, year, media_type);
+        let cached_aliases = self
+            .alias_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&alias_key).cloned());
         let enriched_names: Vec<String> = match tokio::time::timeout(
             Duration::from_secs(6),
             crate::sources::metadata::resolve_aliases(
@@ -2009,7 +2030,15 @@ impl PlayoraService {
         )
         .await
         {
-            Ok((_ids, names)) if names.len() > 1 => names,
+            Ok((_ids, names)) if names.len() > 1 => {
+                if let Ok(mut g) = self.alias_cache.lock() {
+                    g.insert(alias_key.clone(), names.clone());
+                }
+                names
+            }
+            // Enrichment timed out/failed: reuse last good alias set
+            // instead of shrinking variants run-to-run.
+            _ if cached_aliases.is_some() => cached_aliases.unwrap(),
             _ => {
                 let mut names = vec![title.to_string()];
                 names.extend(alt_titles.iter().cloned());
@@ -2030,6 +2059,7 @@ impl PlayoraService {
         use futures::stream::{FuturesUnordered, StreamExt};
         let mut futs = FuturesUnordered::new();
         let mut seen: Vec<ProviderKind> = Vec::new();
+        let mut skipped_negative_cache = false;
         for provider in order {
             if seen.contains(&provider) || !enabled.contains(&provider) || provider.is_bdix() {
                 continue;
@@ -2043,8 +2073,9 @@ impl PlayoraService {
             }
             seen.push(provider);
             if self.negative_cached(title, year, media_type, provider) {
-                // Recently proven no-match on this provider: counts as
-                // checked-and-answered, not unreachable.
+                // Recently proven no-match: counts as checked for the
+                // sheet, but a dead verdict needs fresh answers.
+                skipped_negative_cache = true;
                 continue;
             }
             let svc = self.clone();
@@ -2088,6 +2119,7 @@ impl PlayoraService {
         }
         if out.is_empty()
             && unreachable.is_empty()
+            && !skipped_negative_cache
             && !seen.is_empty()
             && season <= 1
             && episode <= 1
