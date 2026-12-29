@@ -198,6 +198,7 @@ impl DhakaFlixClient {
                                                         media_type: MediaType::Movie,
                                                         poster_url: None,
                                                         season_count: None,
+        alt_titles: Vec::new(),
         ids: Default::default(),
                                                     },
                                                     quality,
@@ -322,6 +323,7 @@ impl DhakaFlixClient {
             genres: vec![],
             seasons: vec![],
             dubs: vec![],
+        alt_titles: Vec::new(),
         ids: Default::default(),
         })
     }
