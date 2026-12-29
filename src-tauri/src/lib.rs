@@ -531,6 +531,8 @@ pub struct PlayRequest {
     pub aspect: Option<String>,
     #[serde(default)]
     pub all_releases: Option<Vec<Release>>,
+    #[serde(default)]
+    pub notice: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1356,6 +1358,7 @@ async fn play_media(
             "quality": req.quality,
             "aspect": req.aspect,
             "qualityOptions": quality_options_json,
+            "notice": req.notice,
         });
         let resp: serde_json::Value = handle
             .0
