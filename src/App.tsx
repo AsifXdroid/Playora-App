@@ -257,6 +257,8 @@ export default function App() {
 
   // Home & Browse search
   const [query, setQuery] = useState('')
+  // Search source: 'all' (default, unified) or one provider key.
+  const [searchSource, setSearchSource] = useState<SearchSource>('all')
   const [searchResults, setSearchResults] = useState<CatalogItem[]>([])
   const [searching, setSearching] = useState(false)
   const [searchError, setSearchError] = useState<string | null>(null)
@@ -348,6 +350,21 @@ export default function App() {
     prevSeason: number | null
     prevEpisode: number | null
   } | null>(null)
+  const bgTorrentRef = useRef<typeof bgTorrent>(null)
+  bgTorrentRef.current = bgTorrent
+  // Clear every torrent UI surface together: floating pill, progress
+  // store, and the detail-page speed strip. Clearing only the pill
+  // left the strip showing stale peers/speed on the next title
+  // (user report 2026-12-29). Generation bump makes late poll/start
+  // results no-ops. stopBackend=false when the torrent itself is
+  // about to play (stream must stay alive).
+  const clearTorrentUi = useCallback((stopBackend: boolean) => {
+    torrentGenRef.current++
+    setBgTorrent(null)
+    torrentProgressStore.setStatus(null)
+    setTorrentStatus(null)
+    if (stopBackend) void stopTorrentStream().catch(() => {})
+  }, [])
   // Instant Play feedback: set synchronously on the first tap, before
   // any await, so Play/episode/source rows spin at once and duplicate
   // taps are ignored while a launch is preparing.
@@ -516,7 +533,7 @@ export default function App() {
     setSearching(true)
     setSearchError(null)
     const timer = window.setTimeout(() => {
-      searchMedia(q)
+      searchMedia(q, searchSource === 'all' ? undefined : searchSource)
         .then((res) => {
           if (seq === searchSeqRef.current) setSearchResults(res)
         })
@@ -528,7 +545,7 @@ export default function App() {
         })
     }, 280)
     return () => window.clearTimeout(timer)
-  }, [query, inTauri])
+  }, [query, searchSource, inTauri])
 
   // Listen to backend provider-switch events so background source search shows live status
   useEffect(() => {
@@ -650,18 +667,23 @@ export default function App() {
   // Poll torrent stream status into external store (zero full-app re-renders)
   useEffect(() => {
     if (!inTauri || !bgTorrent) return
+    let cancelled = false
     const startedAt = Date.now()
     torrentProgressStore.setElapsed(0)
     const tick = window.setInterval(() => {
       torrentProgressStore.setElapsed(Math.floor((Date.now() - startedAt) / 1000))
       void getTorrentStreamStatus()
         .then((s) => {
+          if (cancelled) return
           torrentProgressStore.setStatus(s.active ? s : null)
           setTorrentStatus(s.active ? s : null)
         })
         .catch(() => {})
     }, 1000)
-    return () => window.clearInterval(tick)
+    return () => {
+      cancelled = true
+      window.clearInterval(tick)
+    }
   }, [inTauri, bgTorrent?.title, bgTorrent?.subjectId, bgTorrent?.season, bgTorrent?.episode])
 
   // Touch-down detail prefetch
@@ -1091,8 +1113,7 @@ export default function App() {
             })
             .catch((err) => {
               if (gen !== torrentGenRef.current) return
-              setBgTorrent(null)
-              torrentProgressStore.setStatus(null)
+              clearTorrentUi(false)
               const next = rankReleases(allReleases(), {
                 hasCaptions: (activeStreams?.subtitles.length ?? 0) > 0,
               }).find((r) => !playTriedRef.current.has(`${r.release.provider}:${r.release.filename}`))
@@ -1105,6 +1126,9 @@ export default function App() {
             })
           return true
         }
+        // Non-torrent play: any background torrent pill/strip from a
+        // previous title is stale — clear it and stop its stream.
+        if (bgTorrentRef.current) clearTorrentUi(true)
         await playMedia({
           ...baseReq,
           release,
@@ -1747,6 +1771,7 @@ export default function App() {
         return
       }
       const gen = ++localQueueGenRef.current
+      if (bgTorrentRef.current) clearTorrentUi(true)
       localQueueSeenActiveRef.current = false
       setLocalQueue({ items, index, startedAt: Date.now() })
       const next = items[index + 1]
@@ -2186,8 +2211,7 @@ export default function App() {
             clearLocalQueue()
             endSession()
             const bt = bgTorrent
-            setBgTorrent(null)
-            torrentProgressStore.setStatus(null)
+            clearTorrentUi(false)
             void playMedia({
               player: settings?.default_player ?? 'builtin',
               provider: bt.provider,
@@ -2223,10 +2247,7 @@ export default function App() {
               .catch((e) => showToast(String(e)))
           }}
           onStop={() => {
-            torrentGenRef.current++
-            setBgTorrent(null)
-            torrentProgressStore.setStatus(null)
-            void stopTorrentStream().catch(() => {})
+            clearTorrentUi(true)
             showToast('Torrent cancelled')
           }}
         />
@@ -2237,16 +2258,25 @@ export default function App() {
         <SearchOverlay
           query={query}
           onQueryChange={setQuery}
+          source={searchSource}
+          onSourceChange={(s) => {
+            setSearchSource(s)
+            // Old source's results must not pose as the new source's.
+            setSearchResults([])
+            setSearchError(null)
+          }}
           results={searchResults}
           searching={searching}
           error={searchError}
           onClose={() => {
             setSearchOpen(false)
             setQuery('')
+            setSearchSource('all')
           }}
           onOpenItem={(item) => {
             setSearchOpen(false)
             setQuery('')
+            setSearchSource('all')
             void openDetail(item)
           }}
           onPrefetchItem={handlePrefetch}
@@ -2312,9 +2342,21 @@ function dedupeCatalog(items: CatalogItem[]): CatalogItem[] {
   return out
 }
 
+type SearchSource = 'all' | 'moviebox' | 'fourkhdhub' | 'dramachi' | 'addons'
+
+const SEARCH_SOURCES: { id: SearchSource; label: string }[] = [
+  { id: 'all', label: 'All sources' },
+  { id: 'moviebox', label: 'MovieBox' },
+  { id: 'fourkhdhub', label: '4KHDHub' },
+  { id: 'dramachi', label: 'Dramachi' },
+  { id: 'addons', label: 'Torrentio / Addons' },
+]
+
 function SearchOverlay({
   query,
   onQueryChange,
+  source,
+  onSourceChange,
   results,
   searching,
   error,
@@ -2325,6 +2367,8 @@ function SearchOverlay({
 }: {
   query: string
   onQueryChange: (q: string) => void
+  source: SearchSource
+  onSourceChange: (s: SearchSource) => void
   results: CatalogItem[]
   searching: boolean
   error: string | null
@@ -2334,45 +2378,72 @@ function SearchOverlay({
   onCancelPrefetch: () => void
 }) {
   const hasQuery = query.trim().length > 0
+  const sourceLabel = SEARCH_SOURCES.find((s) => s.id === source)?.label ?? 'All sources'
   return (
     <div className="bc-search-pop fixed inset-0 z-[55] bg-[#07080b] overflow-y-auto">
       <div className="px-3.5 pt-[max(1rem,env(safe-area-inset-top))] pb-16 space-y-4 max-w-5xl mx-auto">
-        <div className="flex items-center gap-2">
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              autoFocus
-              type="search"
-              value={query}
-              onChange={(e) => onQueryChange(e.target.value)}
-              placeholder="Search movies, series, anime…"
-              className="w-full h-11 pl-10 pr-9 rounded-full bg-[#14161d] border border-white/12 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
-            />
-            {hasQuery && (
-              <button
-                type="button"
-                onClick={() => onQueryChange('')}
-                aria-label="Clear search"
-                className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full flex items-center justify-center text-zinc-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
-          </div>
+        <div className="relative">
+          <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            autoFocus
+            // type=text, not type=search: WebView adds its own native
+            // clear ✕ for type=search, which sat beside ours — two
+            // crosses. One ✕ only: clears text, or closes when empty.
+            type="text"
+            inputMode="search"
+            enterKeyHint="search"
+            autoComplete="off"
+            value={query}
+            onChange={(e) => onQueryChange(e.target.value)}
+            placeholder={
+              source === 'all'
+                ? 'Search movies, series, anime…'
+                : `Search on ${sourceLabel}…`
+            }
+            className="w-full h-11 pl-10 pr-11 rounded-full bg-[#14161d] border border-white/12 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
+          />
           <button
             type="button"
-            onClick={onClose}
-            className="h-11 px-3 text-xs font-medium text-zinc-300 hover:text-white shrink-0"
+            onClick={() => (hasQuery ? onQueryChange('') : onClose())}
+            aria-label={hasQuery ? 'Clear search' : 'Close search'}
+            className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full flex items-center justify-center text-zinc-400 hover:text-white"
           >
-            Cancel
+            <X className="w-4 h-4" />
           </button>
+        </div>
+        {/* Source selector — All by default; pick one to search only there */}
+        <div className="flex gap-1.5 overflow-x-auto no-scrollbar -mx-3.5 px-3.5">
+          {SEARCH_SOURCES.map((s) => {
+            const isActive = s.id === source
+            return (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => onSourceChange(s.id)}
+                aria-pressed={isActive}
+                className={`h-8 px-3 rounded-full text-xs font-medium whitespace-nowrap shrink-0 border transition-colors ${
+                  isActive
+                    ? 'bg-white text-[#08090c] border-white'
+                    : 'bg-white/[0.06] text-zinc-300 border-white/10 hover:text-white'
+                }`}
+              >
+                {s.label}
+              </button>
+            )
+          })}
         </div>
         {error && <p className="text-xs text-rose-300 px-1">{error}</p>}
         {hasQuery ? (
           <div className="space-y-2.5">
             <div className="flex items-center justify-between px-0.5">
               <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-400">
-                {searching ? 'Searching…' : 'Results'}
+                {searching
+                  ? source === 'all'
+                    ? 'Searching…'
+                    : `Searching ${sourceLabel}…`
+                  : source === 'all'
+                    ? 'Results'
+                    : `Results · ${sourceLabel}`}
               </h2>
               {!searching && <span className="text-xs text-zinc-500">{results.length}</span>}
             </div>
@@ -2382,12 +2453,23 @@ function SearchOverlay({
               onPrefetch={onPrefetchItem}
               onCancelPrefetch={onCancelPrefetch}
               loading={searching}
-              emptyText={searching ? 'Searching providers…' : 'No matches found.'}
+              showSource
+              emptyText={
+                searching
+                  ? source === 'all'
+                    ? 'Searching providers…'
+                    : `Searching ${sourceLabel}…`
+                  : source === 'all'
+                    ? 'No matches found.'
+                    : `No matches on ${sourceLabel}.`
+              }
             />
           </div>
         ) : (
           <p className="py-16 text-center text-xs text-zinc-500">
-            Search across MovieBox, 4KHDHub, Dramachi & Torrentio
+            {source === 'all'
+              ? 'Search across MovieBox, 4KHDHub, Dramachi & Torrentio'
+              : `Searching only ${sourceLabel} — tap All sources for everywhere`}
           </p>
         )}
       </div>
