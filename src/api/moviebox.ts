@@ -482,6 +482,8 @@ export async function playMedia(req: {
   quality?: string
   aspect?: string
   all_releases?: Release[] | null
+  /** Transient in-player chip, e.g. "Upgraded · 1080p". */
+  notice?: string | null
 }): Promise<string> {
   return invoke<string>('play_media', { req })
 }
