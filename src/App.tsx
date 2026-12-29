@@ -132,6 +132,41 @@ function loadSnapshot(key: string): CatalogItem[] {
   }
 }
 
+// Dead titles: proven no full-length copy on any provider (every
+// provider answered, none had it — never on timeout/network failure).
+// Hidden from every list for 7 days, then retried: a CAM-only title
+// may get a real release within the week.
+const DEAD_TITLES_KEY = 'playora-dead-titles-v1'
+const DEAD_TITLES_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
+function deadTitleKey(item: CatalogItem): string {
+  return `${item.id.provider}:${item.id.value}`
+}
+
+function loadDeadTitles(): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(DEAD_TITLES_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const now = Date.now()
+    const out: Record<string, number> = {}
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'number' && now - v < DEAD_TITLES_TTL_MS) out[k] = v
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function saveDeadTitles(map: Record<string, number>) {
+  try {
+    window.localStorage.setItem(DEAD_TITLES_KEY, JSON.stringify(map))
+  } catch {
+    // ignore quota errors
+  }
+}
+
 function saveSnapshot(key: string, items: CatalogItem[]) {
   try {
     if (items.length === 0) return
@@ -243,8 +278,12 @@ export default function App() {
   }, [showToast])
 
   // Catalog & Browse state (seeded from localStorage snapshots for instant first frame)
-  const [browseItems, setBrowseItems] = useState<CatalogItem[]>(() => loadSnapshot(BROWSE_SNAPSHOT_KEY))
-  const [animeItems, setAnimeItems] = useState<CatalogItem[]>(() => loadSnapshot(ANIME_SNAPSHOT_KEY))
+  const [browseItems, setBrowseItems] = useState<CatalogItem[]>(() =>
+    loadSnapshot(BROWSE_SNAPSHOT_KEY).filter((i) => !loadDeadTitles()[deadTitleKey(i)]),
+  )
+  const [animeItems, setAnimeItems] = useState<CatalogItem[]>(() =>
+    loadSnapshot(ANIME_SNAPSHOT_KEY).filter((i) => !loadDeadTitles()[deadTitleKey(i)]),
+  )
   const [browseFilter, setBrowseFilter] = useState<BrowseFilter>('all')
   const [browsePage, setBrowsePage] = useState(1)
   const [animePage, setAnimePage] = useState(1)
@@ -321,6 +360,35 @@ export default function App() {
   const [streamsError, setStreamsError] = useState<string | null>(null)
   const [alternatives, setAlternatives] = useState<SwitchCandidate[]>([])
   const [alternativesLoading, setAlternativesLoading] = useState(false)
+  const [alternativesUnreachable, setAlternativesUnreachable] = useState<string[]>([])
+  const [deadTitles, setDeadTitles] = useState<Record<string, number>>(() => loadDeadTitles())
+  const deadTitlesRef = useRef(deadTitles)
+  deadTitlesRef.current = deadTitles
+  const markDeadTitle = useCallback((item: CatalogItem) => {
+    const key = deadTitleKey(item)
+    if (deadTitlesRef.current[key]) return
+    const next = { ...deadTitlesRef.current, [key]: Date.now() }
+    deadTitlesRef.current = next
+    setDeadTitles(next)
+    saveDeadTitles(next)
+    const drop = (items: CatalogItem[]) => items.filter((i) => deadTitleKey(i) !== key)
+    setBrowseItems(drop)
+    setAnimeItems(drop)
+    setSearchResults(drop)
+    // Saved row hides too; the favourite itself is not deleted.
+    setFavorites((favs) =>
+      favs.filter((f) => !(f.provider === item.id.provider && f.subject_id === item.id.value)),
+    )
+  }, [])
+  const withoutDead = useCallback(
+    (items: CatalogItem[]) => items.filter((i) => !deadTitlesRef.current[deadTitleKey(i)]),
+    [],
+  )
+  const withoutDeadFavs = useCallback(
+    (favs: FavoriteItem[]) =>
+      favs.filter((f) => !deadTitlesRef.current[`${f.provider}:${f.subject_id}`]),
+    [],
+  )
   // Manual source preference (2026-12-29): his own provider/quality/
   // size pick sticks across sheet/detail reopen; Best is auto only
   // when he has made no manual choice.
@@ -453,11 +521,11 @@ export default function App() {
       getDownloads().catch(() => [] as UiDownloadItem[]),
       getDownloadedLibrary().catch(() => [] as LocalMediaFile[]),
     ])
-    setFavorites(favs)
+    setFavorites(withoutDeadFavs(favs))
     setHistory(hist)
     applyDownloads(dls)
     setLocalFiles(locals)
-  }, [inTauri, applyDownloads])
+  }, [inTauri, applyDownloads, withoutDeadFavs])
 
   useEffect(() => {
     if (!inTauri) return
@@ -478,7 +546,7 @@ export default function App() {
       else setBrowseLoading(true)
       setBrowseNotice(null)
       try {
-        const fetched = await getMergedBrowseCatalog(page, anime)
+        const fetched = withoutDead(await getMergedBrowseCatalog(page, anime))
         if (anime) {
           setAnimeItems((prev) => {
             const next = append ? dedupeCatalog([...prev, ...fetched]) : fetched
@@ -502,7 +570,7 @@ export default function App() {
         setBrowseLoadingMore(false)
       }
     },
-    [inTauri],
+    [inTauri, withoutDead],
   )
 
   // Fetch initial catalog on launch (background-refreshes over localStorage snapshot)
@@ -535,7 +603,7 @@ export default function App() {
     const timer = window.setTimeout(() => {
       searchMedia(q, searchSource === 'all' ? undefined : searchSource)
         .then((res) => {
-          if (seq === searchSeqRef.current) setSearchResults(res)
+          if (seq === searchSeqRef.current) setSearchResults(withoutDead(res))
         })
         .catch((e) => {
           if (seq === searchSeqRef.current) setSearchError(String(e))
@@ -545,7 +613,7 @@ export default function App() {
         })
     }, 280)
     return () => window.clearTimeout(timer)
-  }, [query, searchSource, inTauri])
+  }, [query, searchSource, inTauri, withoutDead])
 
   // Listen to backend provider-switch events so background source search shows live status
   useEffect(() => {
@@ -721,6 +789,7 @@ export default function App() {
       setStreams(null)
       setStreamsError(null)
       setAlternatives([])
+      setAlternativesUnreachable([])
       playTriedRef.current = new Set()
       setSelectedSubtitleUrl(null)
       setSourcesSheetOpen(false)
@@ -765,7 +834,16 @@ export default function App() {
           void loadStreamsRef.current?.(item, d, 0, 0, true)
         }
       } catch (e) {
-        if (seq === detailSeqRef.current) showToast(`Failed to load details: ${e}`)
+        if (seq !== detailSeqRef.current) return
+        // Details failed (e.g. AniList metadata card with no addon
+        // meta): still search every provider by title/alt titles —
+        // the sheet must not show all-"none" without ever asking.
+        const isSeries = isSeriesMedia(null, item)
+        const se = isSeries ? Math.max(1, initialSeason ?? 1) : 0
+        const ep = isSeries ? Math.max(1, initialEpisode ?? 1) : 0
+        setSelectedSeason(se)
+        setSelectedEpisode(ep)
+        void loadStreamsRef.current?.(item, null, se, ep, true)
       } finally {
         if (seq === detailSeqRef.current) setDetailsLoading(false)
       }
@@ -797,6 +875,19 @@ export default function App() {
       const se = seasonOverride ?? selectedSeason
       const ep = episodeOverride ?? selectedEpisode
       const seq = ++streamSeqRef.current
+      // Dead only when BOTH walks answered everywhere and found
+      // nothing; any unreachable/error keeps the title visible.
+      let streamsVerdict: 'pending' | 'dead' | 'alive' | 'unknown' = 'pending'
+      let altsVerdict: 'pending' | 'dead' | 'alive' | 'unknown' = withAlternatives
+        ? 'pending'
+        : 'unknown'
+      const evaluateDead = () => {
+        if (seq !== streamSeqRef.current) return
+        // Movie / first episode only: a missing later episode must
+        // never hide the whole series.
+        if (streamsVerdict === 'dead' && altsVerdict === 'dead' && se <= 1 && ep <= 1)
+          markDeadTitle(target)
+      }
       setStreamsLoading(true)
       setStreamsError(null)
       setSwitchNote(null)
@@ -810,9 +901,19 @@ export default function App() {
           det?.media_type ?? target.media_type,
           se,
           ep,
+          det?.alt_titles ?? target.alt_titles ?? [],
         )
-          .then((alts) => {
+          .then((result) => {
             if (seq !== streamSeqRef.current) return
+            setAlternativesUnreachable(result.unreachable)
+            const alts = result.candidates
+            altsVerdict =
+              alts.some((a) => withoutPreviews(a.releases).length > 0)
+                ? 'alive'
+                : result.checked.length > 0 && result.unreachable.length === 0
+                  ? 'dead'
+                  : 'unknown'
+            evaluateDead()
             setAlternatives((prev) => {
               const merged = [...prev]
               for (const a of alts) {
@@ -825,7 +926,9 @@ export default function App() {
               return merged
             })
           })
-          .catch(() => {})
+          .catch(() => {
+            altsVerdict = 'unknown'
+          })
           .finally(() => {
             if (seq === streamSeqRef.current) setAlternativesLoading(false)
           })
@@ -843,20 +946,23 @@ export default function App() {
             year: det?.year ?? target.year,
             mediaType: det?.media_type ?? target.media_type,
             autoSwitch: settings?.auto_switch ?? true,
+            altTitles: det?.alt_titles ?? target.alt_titles ?? [],
           },
         )
         if (seq !== streamSeqRef.current) return null
         // Previews never show; preview-only title with no full option
         // anywhere is removed from browse lists entirely.
         const cleanRes = { ...res, releases: withoutPreviews(res.releases) }
-        if (cleanRes.releases.length === 0 && res.no_provider?.preview_only) {
-          const drop = (items: CatalogItem[]) =>
-            items.filter(
-              (i) => !(i.id.provider === target.id.provider && i.id.value === target.id.value),
-            )
-          setBrowseItems(drop)
-          setAnimeItems(drop)
-        }
+        streamsVerdict =
+          cleanRes.releases.length > 0 ||
+          (res.alternatives ?? []).some((a) => withoutPreviews(a.releases).length > 0)
+            ? 'alive'
+            : res.no_provider &&
+                res.no_provider.unreachable.length === 0 &&
+                (res.no_provider.unchecked ?? []).length === 0
+              ? 'dead'
+              : 'unknown'
+        evaluateDead()
         setStreams(cleanRes)
         if (res.alternatives?.length) {
           setAlternatives((prev) => {
@@ -876,13 +982,23 @@ export default function App() {
         }
         return cleanRes
       } catch (e) {
+        streamsVerdict = 'unknown'
         if (seq === streamSeqRef.current) setStreamsError(String(e))
         return null
       } finally {
         if (seq === streamSeqRef.current) setStreamsLoading(false)
       }
     },
-    [selectedItem, details, selectedSeason, selectedEpisode, settings?.auto_switch, selectedSubtitleUrl, inTauri],
+    [
+      selectedItem,
+      details,
+      selectedSeason,
+      selectedEpisode,
+      settings?.auto_switch,
+      selectedSubtitleUrl,
+      inTauri,
+      markDeadTitle,
+    ],
   )
 
   loadStreamsRef.current = loadStreams
@@ -1307,7 +1423,10 @@ export default function App() {
         details?.media_type ?? selectedItem?.media_type ?? 'series',
         se,
         ep,
-      ).catch(() => [] as SwitchCandidate[])
+        details?.alt_titles ?? selectedItem?.alt_titles ?? [],
+      )
+        .then((r) => r.candidates)
+        .catch(() => [] as SwitchCandidate[])
       void altPromise.then((alts) => {
         const s = sessionRef.current
         const matches =
@@ -1963,6 +2082,7 @@ export default function App() {
             switchNote={switchNote}
             alternatives={alternatives}
             alternativesLoading={alternativesLoading}
+            alternativesUnreachable={alternativesUnreachable}
             selectedSubtitleUrl={selectedSubtitleUrl}
             torrentStatus={torrentStatus}
             playPreparing={playPreparing}
