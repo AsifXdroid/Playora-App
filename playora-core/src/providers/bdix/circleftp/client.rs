@@ -208,6 +208,7 @@ impl CircleFtpClient {
             genres,
             seasons,
             dubs: vec![],
+        alt_titles: Vec::new(),
         ids: Default::default(),
         })
     }

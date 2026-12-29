@@ -70,6 +70,7 @@ pub fn circleftp_search_to_catalog(response: &CircleFtpSearchResponse) -> Vec<Ca
                 year,
                 poster_url,
                 season_count: None,
+        alt_titles: Vec::new(),
         ids: Default::default(),
             });
     }
