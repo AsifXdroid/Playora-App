@@ -4,10 +4,12 @@
 //
 // variant="brick" (Home Explore, user 2026-12-29): staggered masonry like
 // bricks on a wall — columns start at different heights, poster aspects vary
-// by a deterministic pattern, title + meta sit under the poster. Lines never
-// start or end level. Distribution is greedy shortest-column over estimated
-// heights, which is prefix-stable: Load more appends without reshuffling
-// cards already on screen.
+// by a deterministic pattern. Lines never start or end level. Title sits
+// INSIDE the poster bottom, small, on a gradient scrim; no year/type tags,
+// nothing outside the card (user verdict on preview #135 screenshot).
+// Distribution is greedy shortest-column over estimated heights, which is
+// prefix-stable: Load more appends without reshuffling cards already on
+// screen.
 
 import { memo, useEffect, useMemo, useState } from 'react'
 import type { CatalogItem } from '../../api/moviebox'
@@ -77,8 +79,8 @@ const BRICK_ASPECTS = [
 ]
 /** Each column starts dropped by a different amount — the brick offset. */
 const BRICK_DROPS = [0, 26, 12, 34, 18, 8]
-/** Title + meta block under the poster, in ratio units for balancing. */
-const BRICK_TEXT_RATIO = 0.42
+/** Vertical gap between cards, in ratio units for balancing. */
+const BRICK_GAP_RATIO = 0.08
 
 function brickSlot(index: number): number {
   // Deterministic pseudo-random slot so neighbours rarely share a height,
@@ -118,13 +120,6 @@ const BrickCard = memo(function BrickCard({
   onPrefetch,
   onCancelPrefetch,
 }: PosterCardProps & { slot: number }) {
-  const meta = [
-    item.year,
-    item.media_type,
-    item.season_count ? `${item.season_count} season${item.season_count > 1 ? 's' : ''}` : null,
-  ]
-    .filter(Boolean)
-    .join(' · ')
   return (
     <button
       type="button"
@@ -132,7 +127,7 @@ const BrickCard = memo(function BrickCard({
       onPointerDown={() => onPrefetch?.(item)}
       onPointerCancel={() => onCancelPrefetch?.()}
       onPointerLeave={() => onCancelPrefetch?.()}
-      className="cv-card block w-full text-left active:scale-[0.97] transition-transform"
+      className="cv-card relative block w-full text-left active:scale-[0.97] transition-transform"
     >
       <div
         className={`relative w-full ${BRICK_ASPECTS[slot]} rounded-2xl overflow-hidden border border-white/[0.08] bg-[#101218]`}
@@ -144,11 +139,14 @@ const BrickCard = memo(function BrickCard({
           posterUrl={item.poster_url}
           showOverlayText={false}
         />
+        {/* Title inside the poster bottom, small — readable when the
+            thumbnail itself doesn't show the name. No tags, nothing
+            outside the card. Fake scrim only, no blur. */}
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-[#08090c]/90 via-[#08090c]/45 to-transparent" />
+        <p className="pointer-events-none absolute inset-x-0 bottom-0 p-2 text-[12px] font-medium text-white leading-tight line-clamp-2">
+          {item.title}
+        </p>
       </div>
-      <p className="text-[13px] font-medium text-white leading-tight line-clamp-2 mt-2">
-        {item.title}
-      </p>
-      <p className="text-[11px] text-zinc-400 mt-0.5 capitalize truncate">{meta}</p>
     </button>
   )
 })
@@ -168,7 +166,7 @@ function BrickGrid({ items, onOpen, onPrefetch, onCancelPrefetch }: PosterGridPr
         if (heights[c] < heights[target]) target = c
       }
       buckets[target].push({ item, slot })
-      heights[target] += BRICK_RATIOS[slot] + BRICK_TEXT_RATIO
+      heights[target] += BRICK_RATIOS[slot] + BRICK_GAP_RATIO
     })
     return buckets
   }, [items, cols])
@@ -178,7 +176,7 @@ function BrickGrid({ items, onOpen, onPrefetch, onCancelPrefetch }: PosterGridPr
       {columns.map((bucket, c) => (
         <div
           key={c}
-          className="flex-1 min-w-0 flex flex-col gap-4"
+          className="flex-1 min-w-0 flex flex-col gap-2.5"
           style={{ paddingTop: BRICK_DROPS[c % BRICK_DROPS.length] }}
         >
           {bucket.map(({ item, slot }) => (
@@ -204,17 +202,14 @@ function BrickSkeleton() {
       {Array.from({ length: cols }).map((_, c) => (
         <div
           key={c}
-          className="flex-1 min-w-0 flex flex-col gap-4"
+          className="flex-1 min-w-0 flex flex-col gap-2.5"
           style={{ paddingTop: BRICK_DROPS[c % BRICK_DROPS.length] }}
         >
           {[0, 1, 2].map((r) => (
-            <div key={r} className="space-y-2">
-              <div
-                className={`${BRICK_ASPECTS[brickSlot(c * 3 + r)]} rounded-2xl bg-[#12141b] border border-white/[0.06]`}
-              />
-              <div className="h-3.5 w-4/5 rounded bg-white/[0.07]" />
-              <div className="h-3 w-3/5 rounded bg-white/[0.05]" />
-            </div>
+            <div
+              key={r}
+              className={`${BRICK_ASPECTS[brickSlot(c * 3 + r)]} rounded-2xl bg-[#12141b] border border-white/[0.06]`}
+            />
           ))}
         </div>
       ))}
