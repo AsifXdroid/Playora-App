@@ -230,8 +230,12 @@ export function SourceFolding({
     const isPreparing =
       preparingKey !== null &&
       preparingKey === `${rel.provider}:${rel.filename}:${rel.size_bytes ?? 0}`
-    const isSel = selected === rel || (!selected && best === rel)
-    const isBestRow = pinned || (best !== null && rel === best)
+    const rowKey = (x: Release) => `${x.provider}:${x.filename}:${x.size_bytes ?? 0}`
+    const isSel =
+      selected !== null && selected !== undefined
+        ? rowKey(selected) === rowKey(rel)
+        : best !== null && rowKey(best) === rowKey(rel)
+    const isBestRow = pinned || (best !== null && rowKey(rel) === rowKey(best))
     const quality = qualityLabel(rel)
     const languages = languagesOf(rel)
     const size = rel.size_bytes ? formatBytes(rel.size_bytes) : null
