@@ -84,6 +84,7 @@ pub fn parse_search(base: &Url, html: &str) -> Result<Vec<CatalogItem>, FourKHdH
             year,
             poster_url,
             season_count: parse_season_count(&meta_text),
+        alt_titles: Vec::new(),
         ids: Default::default(),
         });
     }
@@ -148,6 +149,7 @@ pub fn parse_details(id: &str, html: &str) -> Result<MediaDetails, FourKHdHubErr
         genres,
         seasons,
         dubs: vec![],
+        alt_titles: Vec::new(),
         ids: Default::default(),
     })
 }
