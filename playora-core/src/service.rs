@@ -1196,7 +1196,7 @@ impl PlayoraService {
     fn mark_dead_title(&self, title: &str, year: Option<i32>, media_type: MediaType) {
         if let Ok(mut guard) = self.dead_titles.lock() {
             let now = unix_now_secs();
-            guard.retain(|_, at| now - at < DEAD_TITLE_TTL_SECS);
+            guard.retain(|_, at| now - *at < DEAD_TITLE_TTL_SECS);
             guard.insert(match_cache_key(title, year, media_type), now);
             save_dead_titles(&guard);
         }
@@ -1207,7 +1207,7 @@ impl PlayoraService {
             return items;
         };
         let now = unix_now_secs();
-        guard.retain(|_, at| now - at < DEAD_TITLE_TTL_SECS);
+        guard.retain(|_, at| now - *at < DEAD_TITLE_TTL_SECS);
         if guard.is_empty() {
             return items;
         }
