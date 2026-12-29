@@ -54,7 +54,15 @@ interface DetailScreenProps {
   onToggleFavorite: () => void
   onBack: () => void
   onLoadStreams: () => void
-  onPlay: (release?: Release) => void
+  /** Play his manual pick if he made one, else Best. */
+  onPlay: () => void
+  /** His manual source preference for this title/episode, if any. */
+  selectedRelease: Release | null
+  manualPickKind: 'exact' | 'general' | null
+  /** Sheet row tap: save as his preference (or clear, for Best) + play. */
+  onPickSource: (release: Release, isBest: boolean) => void
+  /** Clear the manual preference, back to auto Best. */
+  onUseBest: () => void
   /** Opens the download options sheet — download never starts on tap. */
   onOpenDownload: (preselected: Release | null, season: number, episode: number) => void
   onSelectSubtitle: (url: string | null) => void
@@ -85,6 +93,10 @@ export function DetailScreen({
   onBack,
   onLoadStreams,
   onPlay,
+  selectedRelease,
+  manualPickKind,
+  onPickSource,
+  onUseBest,
   onOpenDownload,
   onSelectSubtitle,
   onOpenSourcesSheet,
@@ -200,7 +212,7 @@ export function DetailScreen({
         </div>
         <button
           type="button"
-          onClick={() => onPlay(bestRelease)}
+          onClick={() => onPlay()}
           disabled={Boolean(playPreparing)}
           aria-busy={Boolean(playPreparing)}
           className="h-9 px-4 rounded-full bg-white text-[#07080b] text-xs font-semibold flex items-center gap-1.5 shrink-0 active:scale-95 transition-transform disabled:opacity-70 max-w-[55vw]"
@@ -288,7 +300,7 @@ export function DetailScreen({
         <div className="flex items-center gap-2.5 pt-0.5">
           <button
             type="button"
-            onClick={() => onPlay(bestRelease)}
+            onClick={() => onPlay()}
             disabled={Boolean(playPreparing)}
             aria-busy={Boolean(playPreparing)}
             className="h-11 px-6 rounded-full bg-white text-[#07080b] text-sm font-semibold flex items-center justify-center gap-2 active:scale-[0.97] transition-transform disabled:opacity-80"
@@ -467,7 +479,9 @@ export function DetailScreen({
                 : streamsLoading
                   ? 'Searching…'
                   : releases.length > 0
-                    ? `Best ${bestRelease?.quality ?? 'Auto'} · ${providerLabel(bestRelease?.provider ?? streams?.served_by ?? item.id.provider)}`
+                    ? selectedRelease
+                      ? `Your pick ${selectedRelease.quality ?? 'Auto'} · ${providerLabel(selectedRelease.provider)}`
+                      : `Best ${bestRelease?.quality ?? 'Auto'} · ${providerLabel(bestRelease?.provider ?? streams?.served_by ?? item.id.provider)}`
                     : 'Tap to retry'}
             </span>
           </button>
@@ -488,13 +502,23 @@ export function DetailScreen({
               <div>
                 <h2 className="text-sm font-semibold text-white">Sources</h2>
                 <p className="text-xs text-zinc-400">
-                  {providerLabel(streams?.served_by ?? item.id.provider)}
-                  {streams?.switched_from
-                    ? ` · switched from ${providerLabel(streams.switched_from)}`
-                    : ''}
+                  {selectedRelease
+                    ? manualPickKind === 'exact'
+                      ? 'Your pick for this title — Play uses it'
+                      : 'Your usual pick — Play uses it'
+                    : `${providerLabel(streams?.served_by ?? item.id.provider)}${streams?.switched_from ? ` · switched from ${providerLabel(streams.switched_from)}` : ''}`}
                 </p>
               </div>
               <div className="flex items-center gap-1.5">
+                {selectedRelease && (
+                  <button
+                    type="button"
+                    onClick={onUseBest}
+                    className="h-8 px-2.5 rounded-full bg-white/[0.08] text-xs text-zinc-200"
+                  >
+                    Use Best
+                  </button>
+                )}
                 {subtitles.length > 0 && (
                   <button
                     type="button"
@@ -563,6 +587,7 @@ export function DetailScreen({
               <SourceFolding
                 groups={providerGroups}
                 best={bestRelease ?? null}
+                selected={selectedRelease}
                 captionsAvailable={subtitles.length > 0}
                 preparingKey={playPreparing?.releaseKey ?? null}
                 onPick={(rel) => {
@@ -571,7 +596,12 @@ export function DetailScreen({
                   // open so another source can be picked. Duplicate
                   // picks while preparing are ignored.
                   if (playPreparing) return
-                  onPlay(rel)
+                  onPickSource(
+                    rel,
+                    bestRelease != null &&
+                      rel.provider === bestRelease.provider &&
+                      rel.filename === bestRelease.filename,
+                  )
                 }}
                 onDownloadRelease={(rel) => {
                   onCloseSourcesSheet()
