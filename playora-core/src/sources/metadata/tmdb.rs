@@ -120,3 +120,47 @@ pub async fn lookup_best(
         },
     })
 }
+
+#[derive(Debug, Deserialize)]
+struct TmdbAltResp {
+    #[serde(default)]
+    results: Vec<TmdbAltEntry>,
+    #[serde(default)]
+    titles: Vec<TmdbAltEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbAltEntry {
+    title: Option<String>,
+}
+
+/// Regional/alternative titles; only called when a TMDB key exists.
+pub async fn alternative_titles(
+    client: &reqwest::Client,
+    api_key: &str,
+    tmdb_id: &str,
+    media_type: MediaType,
+) -> Vec<String> {
+    let kind = if media_type == MediaType::Movie {
+        "movie"
+    } else {
+        "tv"
+    };
+    let url = format!("{TMDB_BASE}/{kind}/{tmdb_id}/alternative_titles");
+    let (req, _) = apply_auth(client.get(&url), api_key);
+    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(4), req.send()).await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(parsed) = resp.json::<TmdbAltResp>().await else {
+        return Vec::new();
+    };
+    parsed
+        .results
+        .into_iter()
+        .chain(parsed.titles)
+        .filter_map(|e| e.title)
+        .collect()
+}

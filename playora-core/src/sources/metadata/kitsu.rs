@@ -31,6 +31,8 @@ struct KitsuAttrs {
     subtype: Option<String>,
     #[serde(rename = "averageRating")]
     average_rating: Option<String>,
+    #[serde(rename = "abbreviatedTitles", default)]
+    abbreviated_titles: Vec<String>,
     #[serde(rename = "posterImage")]
     poster_image: Option<KitsuPoster>,
 }
@@ -39,6 +41,7 @@ struct KitsuAttrs {
 struct KitsuTitles {
     en: Option<String>,
     en_jp: Option<String>,
+    ja_jp: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,9 +59,16 @@ fn map_item(item: KitsuItem) -> Option<MetadataHit> {
         .or(item.attributes.canonical_title)
         .filter(|s| !s.trim().is_empty())?;
     let mut alt_titles = Vec::new();
-    if let Some(romaji) = item.attributes.titles.and_then(|t| t.en_jp) {
-        if !romaji.eq_ignore_ascii_case(&title) {
-            alt_titles.push(romaji);
+    if let Some(titles) = item.attributes.titles {
+        for extra in [titles.en_jp, titles.ja_jp].into_iter().flatten() {
+            if !extra.eq_ignore_ascii_case(&title) {
+                alt_titles.push(extra);
+            }
+        }
+    }
+    for extra in item.attributes.abbreviated_titles {
+        if !extra.eq_ignore_ascii_case(&title) {
+            alt_titles.push(extra);
         }
     }
     let year = item
