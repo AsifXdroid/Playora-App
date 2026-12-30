@@ -1,6 +1,5 @@
-use super::MetadataHit;
+use super::{MetadataHit, pick_verified_hit};
 use crate::crosswalk::CanonicalIds;
-use crate::providers::matcher::{normalize_title, parse_year};
 use crate::providers::models::MediaType;
 use serde::Deserialize;
 use std::time::Duration;
@@ -29,11 +28,7 @@ struct CineMeta {
     imdb_rating: Option<String>,
 }
 
-pub async fn search(
-    client: &reqwest::Client,
-    media_type: &str,
-    query: &str,
-) -> Vec<MetadataHit> {
+pub async fn search(client: &reqwest::Client, media_type: &str, query: &str) -> Vec<MetadataHit> {
     let encoded = percent_encoding::utf8_percent_encode(query, percent_encoding::NON_ALPHANUMERIC);
     let url = format!("{CINEMETA_BASE}/catalog/{media_type}/top/search={encoded}.json");
     let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(4), client.get(&url).send()).await
@@ -79,14 +74,13 @@ pub async fn lookup_best(
     title: &str,
     year: Option<i32>,
 ) -> Option<MetadataHit> {
-    let norm_target = normalize_title(title);
+    // Verified pick over all results (alias/year/type, remake
+    // ambiguity) — never the first exact-looking hit.
     let hits = search(client, media_type, title).await;
-    hits.into_iter().find(|h| {
-        let title_ok = normalize_title(&h.title) == norm_target;
-        let year_ok = match (year, parse_year(h.year.as_deref())) {
-            (Some(a), Some(b)) => (a - b).abs() <= 1,
-            _ => true,
-        };
-        title_ok && year_ok
-    })
+    let query_type = if media_type == "movie" {
+        MediaType::Movie
+    } else {
+        MediaType::Series
+    };
+    pick_verified_hit(hits, title, &[], year, query_type)
 }

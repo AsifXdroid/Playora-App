@@ -1,4 +1,6 @@
 use crate::crosswalk::CanonicalIds;
+use crate::providers::matcher::{parse_year, verified_identity};
+use crate::providers::models::MediaType;
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -8,6 +10,7 @@ const TVMAZE_SINGLE_SEARCH: &str = "https://api.tvmaze.com/singlesearch/shows";
 struct TvMazeShow {
     id: Option<u64>,
     name: Option<String>,
+    premiered: Option<String>,
     externals: Option<TvMazeExternals>,
 }
 
@@ -22,10 +25,13 @@ struct TvMazeExternals {
     thetvdb: Option<u64>,
 }
 
-pub async fn lookup_ids(client: &reqwest::Client, title: &str) -> Option<CanonicalIds> {
+async fn fetch_show(client: &reqwest::Client, title: &str) -> Option<TvMazeShow> {
     let Ok(Ok(resp)) = tokio::time::timeout(
         Duration::from_secs(4),
-        client.get(TVMAZE_SINGLE_SEARCH).query(&[("q", title)]).send(),
+        client
+            .get(TVMAZE_SINGLE_SEARCH)
+            .query(&[("q", title)])
+            .send(),
     )
     .await
     else {
@@ -34,60 +40,89 @@ pub async fn lookup_ids(client: &reqwest::Client, title: &str) -> Option<Canonic
     if !resp.status().is_success() {
         return None;
     }
-    let show = resp.json::<TvMazeShow>().await.ok()?;
-    let ext = show.externals?;
-    let ids = CanonicalIds {
-        imdb: ext.imdb.filter(|s| s.starts_with("tt")),
-        tvdb: ext.thetvdb.map(|v| v.to_string()),
-        ..Default::default()
-    };
-    if ids.is_empty() { None } else { Some(ids) }
+    resp.json::<TvMazeShow>().await.ok()
 }
 
-/// Name + AKAs (regional/alternate names) for a show, free no-key.
-pub async fn lookup_aliases(
-    client: &reqwest::Client,
-    title: &str,
-) -> Option<(CanonicalIds, Vec<String>)> {
-    let Ok(Ok(resp)) = tokio::time::timeout(
-        Duration::from_secs(4),
-        client.get(TVMAZE_SINGLE_SEARCH).query(&[("q", title)]).send(),
-    )
-    .await
-    else {
-        return None;
-    };
-    if !resp.status().is_success() {
-        return None;
-    }
-    let show = resp.json::<TvMazeShow>().await.ok()?;
-    let mut aliases: Vec<String> = Vec::new();
-    if let Some(name) = show.name {
-        aliases.push(name);
-    }
-    if let Some(id) = show.id {
-        let url = format!("https://api.tvmaze.com/shows/{id}/akas");
-        if let Ok(Ok(aka_resp)) =
-            tokio::time::timeout(Duration::from_secs(4), client.get(&url).send()).await
-        {
-            if aka_resp.status().is_success() {
-                if let Ok(akas) = aka_resp.json::<Vec<TvMazeAka>>().await {
-                    for aka in akas {
-                        if let Some(name) = aka.name {
-                            aliases.push(name);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let ids = match show.externals {
+fn show_ids(show: &TvMazeShow) -> CanonicalIds {
+    match &show.externals {
         Some(ext) => CanonicalIds {
-            imdb: ext.imdb.filter(|s| s.starts_with("tt")),
+            imdb: ext.imdb.clone().filter(|s| s.starts_with("tt")),
             tvdb: ext.thetvdb.map(|v| v.to_string()),
             ..Default::default()
         },
         None => CanonicalIds::default(),
-    };
-    Some((ids, aliases))
+    }
+}
+
+/// IDs for a show, only when the single-search hit's name, year and
+/// type verify against the query — TVMaze fuzzy-matches, so its
+/// first hit is not proof (Phase 1 safety).
+pub async fn lookup_ids(
+    client: &reqwest::Client,
+    title: &str,
+    year: Option<i32>,
+    media_type: MediaType,
+) -> Option<CanonicalIds> {
+    let show = fetch_show(client, title).await?;
+    let name = show.name.as_deref()?;
+    let query_names = vec![title.to_string()];
+    if !verified_identity(
+        &query_names,
+        year,
+        media_type,
+        None,
+        name,
+        &[],
+        parse_year(show.premiered.as_deref()),
+        MediaType::Series,
+    ) {
+        return None;
+    }
+    let ids = show_ids(&show);
+    if ids.is_empty() { None } else { Some(ids) }
+}
+
+/// Name + AKAs (regional/alternate names) for a show, free no-key.
+/// Returned only when the show identity verifies against the query
+/// names/year/type (name or an AKA may be the matching alias).
+pub async fn lookup_aliases(
+    client: &reqwest::Client,
+    title: &str,
+    alt_titles: &[String],
+    year: Option<i32>,
+    media_type: MediaType,
+) -> Option<(CanonicalIds, Vec<String>)> {
+    let show = fetch_show(client, title).await?;
+    let name = show.name.clone()?;
+    let mut aliases: Vec<String> = vec![name.clone()];
+    if let Some(id) = show.id {
+        let url = format!("https://api.tvmaze.com/shows/{id}/akas");
+        if let Ok(Ok(aka_resp)) =
+            tokio::time::timeout(Duration::from_secs(4), client.get(&url).send()).await
+            && aka_resp.status().is_success()
+            && let Ok(akas) = aka_resp.json::<Vec<TvMazeAka>>().await
+        {
+            for aka in akas {
+                if let Some(aka_name) = aka.name {
+                    aliases.push(aka_name);
+                }
+            }
+        }
+    }
+    let query_names: Vec<String> = std::iter::once(title.to_string())
+        .chain(alt_titles.iter().cloned())
+        .collect();
+    if !verified_identity(
+        &query_names,
+        year,
+        media_type,
+        None,
+        &name,
+        &aliases[1..],
+        parse_year(show.premiered.as_deref()),
+        MediaType::Series,
+    ) {
+        return None;
+    }
+    Some((show_ids(&show), aliases))
 }

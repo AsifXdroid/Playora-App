@@ -84,12 +84,27 @@ fn to_hit(m: AniMedia) -> Option<MetadataHit> {
         .or_else(|| t.native.as_deref().map(str::trim).filter(|s| !s.is_empty()))?
         .to_string();
 
-    let mut alt_titles = m.synonyms;
-    if let Some(r) = t.romaji.filter(|s| !s.eq_ignore_ascii_case(&primary)) {
-        alt_titles.push(r);
+    // Order is priority (Phase 3): english/romaji/native before
+    // synonyms, so variant caps keep the searchable names instead
+    // of abbreviations and long synonym phrases.
+    let mut alt_titles: Vec<String> = Vec::new();
+    for extra in [t.english, t.romaji, t.native].into_iter().flatten() {
+        let extra = extra.trim().to_string();
+        if !extra.is_empty()
+            && !extra.eq_ignore_ascii_case(&primary)
+            && !alt_titles.iter().any(|a| a.eq_ignore_ascii_case(&extra))
+        {
+            alt_titles.push(extra);
+        }
     }
-    if let Some(n) = t.native {
-        alt_titles.push(n);
+    for extra in m.synonyms {
+        let extra = extra.trim().to_string();
+        if !extra.is_empty()
+            && !extra.eq_ignore_ascii_case(&primary)
+            && !alt_titles.iter().any(|a| a.eq_ignore_ascii_case(&extra))
+        {
+            alt_titles.push(extra);
+        }
     }
 
     let is_movie = m.format.as_deref() == Some("MOVIE");
@@ -104,14 +119,14 @@ fn to_hit(m: AniMedia) -> Option<MetadataHit> {
         alt_titles,
         media_type,
         year: m.season_year.map(|y| y.to_string()),
-        poster_url: m
-            .cover_image
-            .and_then(|c| c.extra_large.or(c.large)),
+        poster_url: m.cover_image.and_then(|c| c.extra_large.or(c.large)),
         backdrop_url: m.banner_image,
         overview: m.description,
         season_count: if is_movie { None } else { Some(1) },
         episode_count: m.episodes,
-        rating: m.average_score.map(|s| format!("{:.1}", f64::from(s) / 10.0)),
+        rating: m
+            .average_score
+            .map(|s| format!("{:.1}", f64::from(s) / 10.0)),
         ids: CanonicalIds {
             anilist: Some(m.id.to_string()),
             mal: m.id_mal.map(|v| v.to_string()),
