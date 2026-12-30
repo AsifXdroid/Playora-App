@@ -1089,11 +1089,17 @@ pub fn negative_cache_key(
     year: Option<i32>,
     media_type: MediaType,
     provider: crate::providers::models::ProviderKind,
+    season: usize,
+    episode: usize,
 ) -> String {
+    // Season/episode in the key (reaudit 2026-12-30): an S2 miss
+    // must never suppress S1 (or any other episode) for 15 minutes.
     format!(
-        "{}|{}",
+        "{}|{}|s{}e{}",
         match_cache_key(title, year, media_type),
-        provider.cache_key()
+        provider.cache_key(),
+        season,
+        episode
     )
 }
 
@@ -1116,6 +1122,15 @@ mod tests {
             alt_titles: Vec::new(),
             ids: Default::default(),
         }
+    }
+
+    #[test]
+    fn negative_key_is_per_episode() {
+        let s1 = negative_cache_key("Show", Some(2024), MediaType::Series, ProviderKind::MovieBox, 1, 1);
+        let s2 = negative_cache_key("Show", Some(2024), MediaType::Series, ProviderKind::MovieBox, 2, 1);
+        let s1e2 = negative_cache_key("Show", Some(2024), MediaType::Series, ProviderKind::MovieBox, 1, 2);
+        assert_ne!(s1, s2);
+        assert_ne!(s1, s1e2);
     }
 
     #[test]
