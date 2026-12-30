@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.content.ContentValues
 import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -89,6 +90,12 @@ class NotifyDownloadDoneArgs {
 
 @InvokeArg
 class PublishDownloadArgs {
+  var path: String = ""
+  var displayName: String = ""
+}
+
+@InvokeArg
+class NotifyMediaDeletedArgs {
   var path: String = ""
   var displayName: String = ""
 }
@@ -739,6 +746,35 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(res)
       } catch (e: Exception) {
         invoke.reject("Could not save to Download/Playora: ${e.message}")
+      }
+    }.start()
+  }
+
+  // A published download was deleted from disk: drop its
+  // MediaStore row so no ghost entry lingers in other apps
+  // until the scanner reconciles (phase 5).
+  @Command
+  fun notifyMediaDeleted(invoke: Invoke) {
+    val args = invoke.parseArgs(NotifyMediaDeletedArgs::class.java)
+    Thread {
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && args.displayName.isNotBlank()) {
+          val resolver = activity.contentResolver
+          for (folder in listOf("Playora", "MovieBox")) {
+            resolver.delete(
+              MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+              "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND " +
+                "${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+              arrayOf(args.displayName, "${Environment.DIRECTORY_DOWNLOADS}/$folder/"),
+            )
+          }
+        }
+        if (args.path.isNotBlank()) {
+          MediaScannerConnection.scanFile(activity, arrayOf(args.path), null, null)
+        }
+        invoke.resolve(JSObject())
+      } catch (e: Exception) {
+        invoke.reject("Could not update media library: ${e.message}")
       }
     }.start()
   }
