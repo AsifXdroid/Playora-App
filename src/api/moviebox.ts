@@ -316,6 +316,7 @@ export async function findAlternatives(
   season: number,
   episode: number,
   altTitles: string[] = [],
+  onlyProviders?: string[],
 ): Promise<AlternativesResult> {
   return invoke<AlternativesResult>('find_alternatives', {
     title,
@@ -324,6 +325,7 @@ export async function findAlternatives(
     mediaType,
     season,
     episode,
+    onlyProviders: onlyProviders ?? null,
   })
 }
 
