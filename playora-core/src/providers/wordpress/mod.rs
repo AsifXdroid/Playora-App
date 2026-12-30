@@ -403,25 +403,86 @@ impl WpClient {
     /// HubCloud folder page -> episode file URL matching SxxExx.
     async fn pick_episode_file(&self, url: &str, season: usize, episode: usize) -> Option<String> {
         let html = self.fetch_text(Url::parse(url).ok()?).await.ok()?;
-        let doc = Html::parse_document(&html);
-        let mut found = None;
-        for node in doc.select(&SEL_LINKS) {
-            let Some(href) = node.value().attr("href") else {
-                continue;
-            };
-            let text = text_of(Some(node)).unwrap_or_default();
-            let hay = format!("{text} {href}");
-            if parse_season_episode(&hay) == Some((season, episode))
-                && href.starts_with("https://")
-                && href.contains("hubcloud.")
-            {
-                found = Some(href.to_string());
-                break;
-            }
-        }
-        found
+        // Sync extraction: Html is non-Send (Cell) and must never be
+        // held across an await in these futures.
+        extract_episode_file(&html, season, episode)
     }
+}
 
+fn extract_episode_file(html: &str, season: usize, episode: usize) -> Option<String> {
+    let doc = Html::parse_document(html);
+    let mut found = None;
+    for node in doc.select(&SEL_LINKS) {
+        let Some(href) = node.value().attr("href") else {
+            continue;
+        };
+        let text = text_of(Some(node)).unwrap_or_default();
+        let hay = format!("{text} {href}");
+        if parse_season_episode(&hay) == Some((season, episode))
+            && href.starts_with("https://")
+            && href.contains("hubcloud.")
+        {
+            found = Some(href.to_string());
+            break;
+        }
+    }
+    found
+}
+
+fn extract_host_page_links(
+    html: &str,
+    parsed: &Url,
+    url: &str,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let doc = Html::parse_document(html);
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut hops: Vec<String> = Vec::new();
+    for node in doc.select(&SEL_LINKS) {
+        let Some(href) = node.value().attr("href") else {
+            continue;
+        };
+        let Ok(abs) = parsed.join(href) else { continue };
+        if abs.scheme() != "https" {
+            continue;
+        }
+        let label = text_of(Some(node)).unwrap_or_else(|| "Source".into());
+        let host = abs.host_str().unwrap_or_default().to_ascii_lowercase();
+        let abs_s = abs.to_string();
+        if is_media_url(&abs_s)
+            && let Ok(valid) = hubcloud::validate_playback_url(&abs_s)
+        {
+            if !out.iter().any(|(u, _)| u == &valid) {
+                out.push((valid, label));
+            }
+            continue;
+        }
+        let hop_host = host.contains("hubcloud.")
+            || host.contains("hubdrive.")
+            || host.contains("gdflix.")
+            || host.contains("driveseed.")
+            || host.contains("driveleech.")
+            || host.contains("pixeldrain.")
+            || host.contains("drive.google.")
+            || label.to_ascii_lowercase().contains("download")
+            || label.to_ascii_lowercase().contains("direct")
+            || label.to_ascii_lowercase().contains("drive");
+        if hop_host && !hops.contains(&abs_s) && abs_s != url {
+            hops.push(abs_s);
+        }
+    }
+    // Meta-refresh / script redirects (shorteners).
+    for target in extract_redirect_targets(html) {
+        if let Ok(abs) = parsed.join(&target)
+            && abs.scheme() == "https"
+            && !hops.contains(&abs.to_string())
+        {
+            hops.push(abs.to_string());
+        }
+    }
+    (out, hops)
+}
+
+impl WpClient {
     async fn resolve_host_page(
         &self,
         url: &str,
@@ -434,51 +495,9 @@ impl WpClient {
         }
         let parsed = Url::parse(url).map_err(|_| WpError::InvalidUrl(url.into()))?;
         let html = self.fetch_text(parsed.clone()).await?;
-        let doc = Html::parse_document(&html);
-        let mut out: Vec<(String, String)> = Vec::new();
-        let mut hops: Vec<String> = Vec::new();
-        for node in doc.select(&SEL_LINKS) {
-            let Some(href) = node.value().attr("href") else {
-                continue;
-            };
-            let Ok(abs) = parsed.join(href) else { continue };
-            if abs.scheme() != "https" {
-                continue;
-            }
-            let label = text_of(Some(node)).unwrap_or_else(|| "Source".into());
-            let host = abs.host_str().unwrap_or_default().to_ascii_lowercase();
-            let abs_s = abs.to_string();
-            if is_media_url(&abs_s)
-                && let Ok(valid) = hubcloud::validate_playback_url(&abs_s)
-            {
-                if !out.iter().any(|(u, _)| u == &valid) {
-                    out.push((valid, label));
-                }
-                continue;
-            }
-            let hop_host = host.contains("hubcloud.")
-                || host.contains("hubdrive.")
-                || host.contains("gdflix.")
-                || host.contains("driveseed.")
-                || host.contains("driveleech.")
-                || host.contains("pixeldrain.")
-                || host.contains("drive.google.")
-                || label.to_ascii_lowercase().contains("download")
-                || label.to_ascii_lowercase().contains("direct")
-                || label.to_ascii_lowercase().contains("drive");
-            if hop_host && !hops.contains(&abs_s) && abs_s != url {
-                hops.push(abs_s);
-            }
-        }
-        // Meta-refresh / script redirects (shorteners).
-        for target in extract_redirect_targets(&html) {
-            if let Ok(abs) = parsed.join(&target)
-                && abs.scheme() == "https"
-                && !hops.contains(&abs.to_string())
-            {
-                hops.push(abs.to_string());
-            }
-        }
+        // Sync extraction into owned strings; Html dropped before
+        // any await below (non-Send across await broke preview #139).
+        let (out, hops) = extract_host_page_links(&html, &parsed, url);
         if !out.is_empty() {
             return Ok(out);
         }
@@ -1376,6 +1395,36 @@ fn parse_size_in(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Preview #139: Html (non-Send) held across await broke Tauri /
+    // tokio::spawn. These futures must stay Send.
+    #[test]
+    fn provider_futures_are_send() {
+        fn assert_send<T: Send>(_: T) {}
+        let client = WpClient::new(MOVIESDRIVE);
+        let release = Release {
+            provider: ProviderKind::MoviesDrive,
+            filename: String::new(),
+            quality: None,
+            codec: None,
+            language: None,
+            size_bytes: None,
+            season: None,
+            episode: None,
+            mirrors: Vec::new(),
+            resource_id: None,
+            file_idx: None,
+            seeders: None,
+        };
+        assert_send(client.search("x"));
+        assert_send(client.resolve_release(&release, ResolutionIntent::Playback));
+        assert_send(client.resolve_host_page(
+            "https://example.com/",
+            &release,
+            ResolutionIntent::Playback,
+            0,
+        ));
+    }
 
     const MOVIE_HTML: &str = r#"<html><head><meta property="og:image" content="https://img.example/p.jpg"></head><body>
     <h1>Download Dune: Part Two (2024) AMZN WEB-DL Dual Audio {Hindi Dubbed + English} 480p [590MB] | 720p [1.5GB]</h1>
