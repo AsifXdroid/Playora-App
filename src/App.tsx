@@ -97,6 +97,14 @@ import {
   sourcePrefKey,
   type SourcePrefs,
 } from './redesign/sourcePref'
+import {
+  getSourcePool,
+  invalidateSourcePool,
+  isPoolFresh,
+  mergeSourcePool,
+  poolHasReleases,
+  putSourcePool,
+} from './redesign/sourcePoolCache'
 import { providerLabel } from './redesign/types'
 import {
   ANIME_SNAPSHOT_KEY,
@@ -681,6 +689,29 @@ export default function App() {
   const [alternatives, setAlternatives] = useState<SwitchCandidate[]>([])
   const [alternativesLoading, setAlternativesLoading] = useState(false)
   const [alternativesUnreachable, setAlternativesUnreachable] = useState<string[]>([])
+  const streamsRef = useRef<StreamsResponse | null>(null)
+  const alternativesRef = useRef<SwitchCandidate[]>([])
+  const unreachableRef = useRef<string[]>([])
+  const applyStreams = useCallback((v: StreamsResponse | null) => {
+    streamsRef.current = v
+    setStreams(v)
+  }, [])
+  const applyAlternatives = useCallback((v: SwitchCandidate[]) => {
+    alternativesRef.current = v
+    setAlternatives(v)
+  }, [])
+  const applyUnreachable = useCallback((v: string[]) => {
+    unreachableRef.current = v
+    setAlternativesUnreachable(v)
+  }, [])
+  // Detail state preserved across player close / detail reopen:
+  // episode selection + scroll, so coming back lands where he was.
+  const lastDetailRef = useRef<{
+    key: string
+    season: number
+    episode: number
+    scrollTop: number
+  } | null>(null)
   const [deadTitles, setDeadTitles] = useState<Record<string, number>>(() => loadDeadTitles())
   const deadTitlesRef = useRef(deadTitles)
   deadTitlesRef.current = deadTitles
@@ -846,6 +877,22 @@ export default function App() {
   const streamSeqRef = useRef(0)
   const prefetchMapRef = useRef<Map<string, Promise<MediaDetails>>>(new Map())
   const prefetchTimerRef = useRef<number | null>(null)
+  const sourcePoolKey = useCallback(
+    (item: CatalogItem, se: number, ep: number) =>
+      `${canonicalKey(catalogCanonical(item))}|s${se}e${ep}`,
+    [],
+  )
+  const paintCachedPool = useCallback(
+    (item: CatalogItem, se: number, ep: number) => {
+      const entry = getSourcePool(sourcePoolKey(item, se, ep))
+      if (!entry || !poolHasReleases(entry)) return null
+      applyStreams(entry.streams)
+      applyAlternatives(entry.alternatives)
+      applyUnreachable(entry.unreachable)
+      return entry
+    },
+    [sourcePoolKey, applyStreams, applyAlternatives, applyUnreachable],
+  )
   const loadStreamsRef = useRef<
     ((
       itemOverride?: CatalogItem,
@@ -853,6 +900,7 @@ export default function App() {
       seasonOverride?: number,
       episodeOverride?: number,
       withAlternatives?: boolean,
+      opts?: { force?: boolean },
     ) => Promise<StreamsResponse | null>) | null
   >(null)
 
@@ -1128,20 +1176,35 @@ export default function App() {
     async (item: CatalogItem, initialSeason?: number, initialEpisode?: number) => {
       endSession()
       const seq = ++detailSeqRef.current
+      // Same title reopened (back from player / detail): restore
+      // episode + scroll, and paint the cached source pool
+      // instantly instead of searching from zero (2026-12-30).
+      const detailKey = `${item.id.provider}:${item.id.value}`
+      const last = lastDetailRef.current?.key === detailKey ? lastDetailRef.current : null
+      const wantSeason = initialSeason ?? last?.season ?? 1
+      const wantEpisode = initialEpisode ?? last?.episode ?? 1
       setSelectedItem(item)
       setDetails(null)
-      setStreams(null)
       setStreamsError(null)
-      setAlternatives([])
-      setAlternativesUnreachable([])
       playTriedRef.current = new Set()
       setSelectedSubtitleUrl(null)
       setSourcesSheetOpen(false)
       setDetailScrolled(false)
       setDockSqueezed(false)
-      setSelectedSeason(initialSeason ?? 1)
-      setSelectedEpisode(initialEpisode ?? 1)
-      if (scrollRef.current) scrollRef.current.scrollTop = 0
+      setSelectedSeason(wantSeason)
+      setSelectedEpisode(wantEpisode)
+      const isMovieGuess = item.media_type === 'movie'
+      const painted = paintCachedPool(
+        item,
+        isMovieGuess ? 0 : wantSeason,
+        isMovieGuess ? 0 : wantEpisode,
+      )
+      if (!painted) {
+        applyStreams(null)
+        applyAlternatives([])
+        applyUnreachable([])
+      }
+      if (scrollRef.current) scrollRef.current.scrollTop = last?.scrollTop ?? 0
 
       if (!inTauri) return
       setDetailsLoading(true)
@@ -1156,17 +1219,16 @@ export default function App() {
         if (isSeries) {
           const se =
             d.seasons.length === 0
-              ? Math.max(1, initialSeason ?? 1)
-              : initialSeason !== undefined && d.seasons.some((s) => s.number === initialSeason)
-                ? initialSeason
+              ? Math.max(1, wantSeason)
+              : d.seasons.some((s) => s.number === wantSeason)
+                ? wantSeason
                 : (d.seasons[0]?.number ?? 1)
           const seasonObj = d.seasons.find((s) => s.number === se) ?? d.seasons[0]
           const ep =
             d.seasons.length === 0
-              ? Math.max(1, initialEpisode ?? 1)
-              : initialEpisode !== undefined &&
-                  seasonObj?.episodes.some((e) => e.number === initialEpisode)
-                ? initialEpisode
+              ? Math.max(1, wantEpisode)
+              : seasonObj?.episodes.some((e) => e.number === wantEpisode)
+                ? wantEpisode
                 : (seasonObj?.episodes[0]?.number ?? 1)
           setSelectedSeason(se)
           setSelectedEpisode(ep)
@@ -1183,8 +1245,8 @@ export default function App() {
         // meta): still search every provider by title/alt titles —
         // the sheet must not show all-"none" without ever asking.
         const isSeries = isSeriesMedia(null, item)
-        const se = isSeries ? Math.max(1, initialSeason ?? 1) : 0
-        const ep = isSeries ? Math.max(1, initialEpisode ?? 1) : 0
+        const se = isSeries ? Math.max(1, wantSeason) : 0
+        const ep = isSeries ? Math.max(1, wantEpisode) : 0
         setSelectedSeason(se)
         setSelectedEpisode(ep)
         void loadStreamsRef.current?.(item, null, se, ep, true)
@@ -1192,17 +1254,25 @@ export default function App() {
         if (seq === detailSeqRef.current) setDetailsLoading(false)
       }
     },
-    [inTauri, showToast, endSession],
+    [inTauri, showToast, endSession, paintCachedPool, applyStreams, applyAlternatives, applyUnreachable],
   )
 
   const closeDetail = useCallback(() => {
     endSession()
     detailSeqRef.current++
+    if (selectedItem) {
+      lastDetailRef.current = {
+        key: `${selectedItem.id.provider}:${selectedItem.id.value}`,
+        season: selectedSeason,
+        episode: selectedEpisode,
+        scrollTop: scrollRef.current?.scrollTop ?? 0,
+      }
+    }
     setSelectedItem(null)
     setSourcesSheetOpen(false)
     setDetailScrolled(false)
     setDockSqueezed(false)
-  }, [endSession])
+  }, [endSession, selectedItem, selectedSeason, selectedEpisode])
 
   // Fetch streams on demand (Play / Sources sheet)
   const loadStreams = useCallback(
@@ -1212,13 +1282,35 @@ export default function App() {
       seasonOverride?: number,
       episodeOverride?: number,
       withAlternatives = false,
+      opts?: { force?: boolean },
     ): Promise<StreamsResponse | null> => {
       const target = itemOverride ?? selectedItem
       const det = detailsOverride !== undefined ? detailsOverride : details
       if (!target || !inTauri) return null
       const se = seasonOverride ?? selectedSeason
       const ep = episodeOverride ?? selectedEpisode
+      // Source-pool cache SWR: paint earlier results instantly;
+      // fresh (<10 min) = no search at all, stale = refresh behind
+      // while Play/Sources already work from the cached pool.
+      const poolKey = sourcePoolKey(target, se, ep)
+      const cachedPool = opts?.force ? null : paintCachedPool(target, se, ep)
+      if (cachedPool && isPoolFresh(cachedPool)) {
+        setStreamsLoading(false)
+        setAlternativesLoading(false)
+        return cachedPool.streams
+      }
       const seq = ++streamSeqRef.current
+      let streamsSettled = false
+      let altsSettled = !withAlternatives
+      const savePool = () => {
+        if (!streamsSettled || !altsSettled) return
+        putSourcePool(poolKey, {
+          at: Date.now(),
+          streams: streamsRef.current,
+          alternatives: alternativesRef.current,
+          unreachable: unreachableRef.current,
+        })
+      }
       // Dead only when BOTH walks answered everywhere and found
       // nothing; any unreachable/error keeps the title visible.
       let streamsVerdict: 'pending' | 'dead' | 'alive' | 'unknown' = 'pending'
@@ -1232,7 +1324,13 @@ export default function App() {
         if (streamsVerdict === 'dead' && altsVerdict === 'dead' && se <= 1 && ep <= 1)
           markDeadTitle(target)
       }
-      setStreamsLoading(true)
+      // Cached pool visible: no blocking spinner, refresh is behind.
+      setStreamsLoading(!cachedPool)
+      if (!cachedPool) {
+        applyStreams(null)
+        applyAlternatives([])
+        applyUnreachable([])
+      }
       setStreamsError(null)
       setSwitchNote(null)
       // Alternatives run IN PARALLEL with streams (not after), so every
@@ -1250,8 +1348,8 @@ export default function App() {
         )
           .then((result) => {
             if (seq !== streamSeqRef.current) return
-            setAlternativesUnreachable(result.unreachable)
-            firstUnreachable = result.unreachable
+            applyUnreachable(result.unreachable as string[])
+            firstUnreachable = result.unreachable as string[]
             const alts = result.candidates
             altsVerdict =
               alts.some((a) => withoutPreviews(a.releases).length > 0)
@@ -1260,22 +1358,27 @@ export default function App() {
                   ? 'dead'
                   : 'unknown'
             evaluateDead()
-            setAlternatives((prev) => {
-              const merged = [...prev]
+            {
+              const merged = [...alternativesRef.current]
               for (const a of alts) {
                 const clean = { ...a, releases: withoutPreviews(a.releases) }
                 const i = merged.findIndex((x) => x.provider === clean.provider)
-                // Wholesale replace incl. empty: a provider that now
-                // answers none must not keep stale releases forever.
+                // Wholesale replace incl. empty — except a provider
+                // that couldn't be checked keeps its cached slice.
                 if (clean.releases.length === 0) {
-                  if (i >= 0) merged.splice(i, 1)
+                  if (i >= 0 && !result.unreachable.includes(clean.provider))
+                    merged.splice(i, 1)
                   continue
                 }
                 if (i >= 0) merged[i] = clean
                 else merged.push(clean)
               }
-              return dedupeAlternatives(merged)
-            })
+              applyAlternatives(dedupeAlternatives(merged))
+              mergeSourcePool(poolKey, {
+                alternatives: alternativesRef.current,
+                unreachable: unreachableRef.current,
+              })
+            }
           })
           .catch(() => {
             altsVerdict = 'unknown'
@@ -1284,6 +1387,10 @@ export default function App() {
             if (seq === streamSeqRef.current) {
               setAlternativesLoading(false)
               if (firstUnreachable.length > 0) retryUnreachable(0)
+              else {
+                altsSettled = true
+                savePool()
+              }
             }
           })
         // Couldn't-check providers get one automatic extended retry
@@ -1302,21 +1409,30 @@ export default function App() {
           )
             .then((result) => {
               if (seq !== streamSeqRef.current) return
-              setAlternativesUnreachable(result.unreachable)
-              setAlternatives((prev) => {
-                const merged = [...prev]
+              applyUnreachable(result.unreachable as string[])
+              {
+                const merged = [...alternativesRef.current]
                 for (const a of result.candidates) {
                   const clean = { ...a, releases: withoutPreviews(a.releases) }
                   const i = merged.findIndex((x) => x.provider === clean.provider)
                   if (clean.releases.length === 0) {
-                    if (i >= 0) merged.splice(i, 1)
+                    if (i >= 0 && !result.unreachable.includes(clean.provider))
+                      merged.splice(i, 1)
                     continue
                   }
                   if (i >= 0) merged[i] = clean
                   else merged.push(clean)
                 }
-                return dedupeAlternatives(merged)
-              })
+                applyAlternatives(dedupeAlternatives(merged))
+                mergeSourcePool(poolKey, {
+                  alternatives: alternativesRef.current,
+                  unreachable: unreachableRef.current,
+                })
+              }
+              if (result.unreachable.length === 0) {
+                altsSettled = true
+                savePool()
+              }
               if (result.unreachable.length > 0 && attempt < 1) {
                 setTimeout(() => {
                   if (seq === streamSeqRef.current) retryUnreachable(attempt + 1, result.unreachable)
@@ -1360,19 +1476,23 @@ export default function App() {
               ? 'dead'
               : 'unknown'
         evaluateDead()
-        setStreams(cleanRes)
+        applyStreams(cleanRes)
         if (res.alternatives?.length) {
-          setAlternatives((prev) => {
-            const merged = [...prev]
-            for (const a of res.alternatives) {
-              if (a.provider === res.served_by) continue
-              const clean = { ...a, releases: withoutPreviews(a.releases) }
-              if (clean.releases.length === 0) continue
-              if (!merged.some((x) => x.provider === clean.provider)) merged.push(clean)
-            }
-            return dedupeAlternatives(merged)
-          })
+          const merged = [...alternativesRef.current]
+          for (const a of res.alternatives) {
+            if (a.provider === res.served_by) continue
+            const clean = { ...a, releases: withoutPreviews(a.releases) }
+            if (clean.releases.length === 0) continue
+            if (!merged.some((x) => x.provider === clean.provider)) merged.push(clean)
+          }
+          applyAlternatives(dedupeAlternatives(merged))
         }
+        mergeSourcePool(poolKey, {
+          streams: cleanRes,
+          alternatives: alternativesRef.current,
+        })
+        streamsSettled = true
+        savePool()
         setSwitchNote(null)
         if (res.subtitles.length > 0 && !selectedSubtitleUrl) {
           setSelectedSubtitleUrl(res.subtitles[0].url)
@@ -1380,7 +1500,10 @@ export default function App() {
         return cleanRes
       } catch (e) {
         streamsVerdict = 'unknown'
-        if (seq === streamSeqRef.current) setStreamsError(String(e))
+        // Refresh failed but cached pool is on screen: keep it,
+        // no error state over working sources.
+        if (seq === streamSeqRef.current && !cachedPool) setStreamsError(String(e))
+        if (cachedPool) return cachedPool.streams
         return null
       } finally {
         if (seq === streamSeqRef.current) setStreamsLoading(false)
@@ -1395,6 +1518,11 @@ export default function App() {
       selectedSubtitleUrl,
       inTauri,
       markDeadTitle,
+      sourcePoolKey,
+      paintCachedPool,
+      applyStreams,
+      applyAlternatives,
+      applyUnreachable,
     ],
   )
 
@@ -1424,9 +1552,10 @@ export default function App() {
 
   const handleOpenSourcesSheet = useCallback(() => {
     setSourcesSheetOpen(true)
-    // Already loaded on detail open — opening the sheet must not reload.
-    if (!streams) void loadStreams(undefined, undefined, undefined, undefined, true)
-  }, [loadStreams, streams])
+    // Cached pool paints instantly; fresh = no search, stale =
+    // refresh behind the open sheet.
+    void loadStreams(undefined, undefined, undefined, undefined, true)
+  }, [loadStreams])
 
   // Internal launch path. The guarded handlePlay entry below owns the
   // instant-feedback state; the fallback cascade recurses in here so
@@ -1983,15 +2112,15 @@ export default function App() {
             ((s.season === se && s.episode === ep) ||
               (s.pendingTarget?.season === se && s.pendingTarget?.episode === ep))
           if (!matches) return
-          setAlternatives((prev) => {
-            const merged = [...prev]
+          {
+            const merged = [...alternativesRef.current]
             for (const a of cleanAlts(alts)) {
               const i = merged.findIndex((x) => x.provider === a.provider)
               if (i >= 0) merged[i] = a
               else merged.push(a)
             }
-            return dedupeAlternatives(merged)
-          })
+            applyAlternatives(dedupeAlternatives(merged))
+          }
         })
       }
       const streamsPromise: Promise<StreamsResponse | null> = silent
@@ -2040,9 +2169,17 @@ export default function App() {
         ...(res?.releases ?? []),
         ...dedupedAlts.flatMap((a) => a.releases),
       ])
+      if (selectedItem && pool.length > 0) {
+        putSourcePool(sourcePoolKey(selectedItem, se, ep), {
+          at: Date.now(),
+          streams: res,
+          alternatives: dedupedAlts,
+          unreachable: [],
+        })
+      }
       return { res, alts: dedupedAlts, pool }
     },
-    [selectedItem, details, loadStreams, settings?.auto_switch, sourcePrefs],
+    [selectedItem, details, loadStreams, settings?.auto_switch, sourcePrefs, sourcePoolKey, applyAlternatives],
   )
 
   const poolCacheKey = useCallback(
@@ -2076,15 +2213,27 @@ export default function App() {
     async (se: number, ep: number) => {
       setSelectedSeason(se)
       setSelectedEpisode(ep)
-      setStreams(null)
-      setAlternatives([])
+      // Paint cached pool instantly (no blank sheet on Next/return);
+      // stale pools refresh behind via fetchEpisodePool below.
+      const painted = selectedItem ? paintCachedPool(selectedItem, se, ep) : null
+      if (!painted) {
+        applyStreams(null)
+        applyAlternatives([])
+      } else if (isPoolFresh(painted)) {
+        const pool = dedupeReleases([
+          ...(painted.streams?.releases ?? []),
+          ...painted.alternatives.flatMap((a) => a.releases),
+        ])
+        if (pool.length > 0)
+          return { res: painted.streams, alts: painted.alternatives, pool }
+      }
       const key = poolCacheKey(se, ep)
       const hit = key ? episodePoolCacheRef.current.get(key) : undefined
       if (hit && Date.now() - hit.at < 10 * 60 * 1000) {
         const cached = await hit.promise
         if (cached.pool.length > 0) {
-          setStreams(cached.res)
-          setAlternatives(cached.alts)
+          applyStreams(cached.res)
+          applyAlternatives(cached.alts)
           return cached
         }
         if (key) episodePoolCacheRef.current.delete(key)
@@ -2095,10 +2244,10 @@ export default function App() {
           at: Date.now(),
           promise: Promise.resolve(fresh),
         })
-      setAlternatives(fresh.alts)
+      applyAlternatives(fresh.alts)
       return fresh
     },
-    [poolCacheKey, fetchEpisodePool],
+    [poolCacheKey, fetchEpisodePool, selectedItem, paintCachedPool, applyStreams, applyAlternatives],
   )
 
   // Resolve a target episode and swap it into the open player.
@@ -2214,11 +2363,33 @@ export default function App() {
   )
 
   // Latest closures for the session poll (interval stays stable).
+  const onPlayerClosed = useCallback(
+    (se: number, ep: number) => {
+      if (!selectedItem) return
+      const isSeries = isSeriesMedia(details, selectedItem)
+      const season = isSeries ? se : 0
+      const episode = isSeries ? ep : 0
+      setSelectedSeason(season)
+      setSelectedEpisode(episode)
+      lastDetailRef.current = {
+        key: `${selectedItem.id.provider}:${selectedItem.id.value}`,
+        season,
+        episode,
+        scrollTop: scrollRef.current?.scrollTop ?? 0,
+      }
+      // Paint cached sources instantly; loadStreams refreshes
+      // behind only when stale, and does nothing when fresh.
+      void loadStreams(selectedItem, details, season, episode, true)
+      void refreshLibrary()
+    },
+    [selectedItem, details, loadStreams, refreshLibrary],
+  )
   const sessionActionsRef = useRef({
     resolveInPlayer,
     fallbackCurrentEpisode,
     neighbours: (se: number, ep: number) => episodeNeighbours(details, se, ep),
     prefetchEpisodePool,
+    onPlayerClosed,
     autoNext: true,
   })
   sessionActionsRef.current = {
@@ -2226,6 +2397,7 @@ export default function App() {
     fallbackCurrentEpisode,
     neighbours: (se: number, ep: number) => episodeNeighbours(details, se, ep),
     prefetchEpisodePool,
+    onPlayerClosed,
     autoNext: playerPrefs?.auto_next ?? true,
   }
 
@@ -2343,6 +2515,10 @@ export default function App() {
         }
       }
       if (st.closed && (s.seenActive || age > 2500)) {
+        // Back from player: detail keeps episode + cached sources,
+        // no search from zero (user, 2026-12-30 16:41).
+        const actions2 = sessionActionsRef.current
+        actions2.onPlayerClosed(s.season, s.episode)
         endSession()
       }
     }
@@ -2770,11 +2946,11 @@ export default function App() {
             playPreparing={playPreparing}
             onSelectEpisode={(se, ep) => {
               playTriedRef.current = new Set()
-              setAlternativesUnreachable([])
+              applyUnreachable([])
               setSelectedSeason(se)
               setSelectedEpisode(ep)
-              setStreams(null)
-              setAlternatives([])
+              // Cached pool for this episode paints instantly;
+              // loadStreams clears only on a cache miss.
               // Preload streams immediately for the newly selected episode
               if (selectedItem) {
                 void loadStreams(selectedItem, details, se, ep, true)
@@ -2782,7 +2958,7 @@ export default function App() {
             }}
             onToggleFavorite={() => void handleToggleFavorite()}
             onBack={closeDetail}
-            onLoadStreams={() => void loadStreams(undefined, undefined, undefined, undefined, true)}
+            onLoadStreams={() => void loadStreams(undefined, undefined, undefined, undefined, true, { force: true })}
             onPlay={() => {
               playTriedRef.current = new Set()
               void handlePlay()
@@ -2927,6 +3103,9 @@ export default function App() {
                 provider_toggles: providerToggles ?? settings.provider_toggles,
               }
               setSettings(updated)
+              // Provider toggles change the pool: cached results
+              // from a now-disabled source must not paint.
+              invalidateSourcePool()
               void saveSettings(
                 settings.default_player,
                 activeProvider,
