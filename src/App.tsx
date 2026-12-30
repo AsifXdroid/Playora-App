@@ -243,6 +243,14 @@ interface PlayInternalOpts {
   subtitleOverride?: string | null
   /** Launch swaps inside the open player: torrent awaited, no bg pill. */
   inPlayer?: boolean
+  /** Release was auto-chosen (Best), not tapped: instant-start
+   *  upgrade may still apply. In-player Next passes its Best here —
+   *  treating it as a manual tap silently disabled instant-start
+   *  and made Next wait on torrent peers (2026-12-30). */
+  autoPicked?: boolean
+  /** Release came from his manual source preference: never
+   *  instant-upgrade away from what he chose. */
+  manualPick?: boolean
   /** new/advance = fresh session; fallback = same episode, keep attempts. */
   sessionMode?: 'new' | 'advance' | 'fallback'
 }
@@ -448,6 +456,24 @@ export default function App() {
   // Streaming playback session (next/prev/auto-next/failure fallback
   // resolved inside the player). Refs + a generation state to run the
   // poll effect; the session object itself is mutated by the poll.
+  // Next-episode source pool prefetched during playback (metadata
+  // only — no media/torrent download, so mobile-data cost is a few
+  // small API calls). Detail Play felt faster than in-player Next
+  // because detail preloads sources while he browses; Next started
+  // the whole search from zero on tap (2026-12-30).
+  const episodePoolCacheRef = useRef<
+    Map<
+      string,
+      {
+        at: number
+        promise: Promise<{
+          res: StreamsResponse | null
+          alts: SwitchCandidate[]
+          pool: Release[]
+        }>
+      }
+    >
+  >(new Map())
   const sessionRef = useRef<PlaybackSession | null>(null)
   const sessionGenRef = useRef(0)
   const [sessionGen, setSessionGen] = useState(0)
@@ -1171,7 +1197,8 @@ export default function App() {
       // from what he chose. Wi-Fi only (double-streaming on mobile
       // data costs real money); dead torrent = stay on instant.
       const tryInstantUpgrade = async (): Promise<boolean> => {
-        if (pickedRelease || preferred || !rawUrl) return false
+        if ((pickedRelease && !opts.autoPicked) || opts.manualPick || preferred || !rawUrl)
+          return false
         const magnetUrl = rawUrl
         const bestQ = qualityRank(release.quality)
         const instant = rankReleases(allReleases(), {
@@ -1181,6 +1208,7 @@ export default function App() {
           .map((r) => r.release)
           .find(
             (r) =>
+              !playTriedRef.current.has(`${r.provider}:${r.filename}`) &&
               !isMagnetUrl(releaseBestUrl(r)) &&
               qualityRank(r.quality) > 0 &&
               qualityRank(r.quality) < bestQ &&
@@ -1384,7 +1412,11 @@ export default function App() {
         }
         // Non-torrent play: any background torrent pill/strip from a
         // previous title is stale — clear it and stop its stream.
+        // In-player next to a direct source must also stop the old
+        // episode's torrent promptly: left running it keeps eating
+        // bandwidth while the new episode buffers (2026-12-30).
         if (bgTorrentRef.current) clearTorrentUi(true)
+        else if (inPlayer) void stopTorrentStream().catch(() => {})
         await playMedia({
           ...baseReq,
           release,
@@ -1545,15 +1577,15 @@ export default function App() {
     showToast,
   ])
 
-  // Fresh streams + alternatives for one episode, alternatives awaited
-  // with an 8s race so a slow provider can't stall an in-player
-  // next/prev. Late alternatives still merge into the sheet state.
-  const loadEpisodePool = useCallback(
-    async (se: number, ep: number) => {
-      setSelectedSeason(se)
-      setSelectedEpisode(ep)
-      setStreams(null)
-      setAlternatives([])
+  // Streams + alternatives for one episode. Alternatives get only a
+  // short grace once streams already offer something playable —
+  // waiting the full 8s race before playing anything was the main
+  // in-player Next delay (detail Play never waits: it uses whatever
+  // loaded while browsing). No playable streams = wait longer, a
+  // manual preference may live in alternatives = medium grace.
+  // Late alternatives still merge into the sheet state.
+  const fetchEpisodePool = useCallback(
+    async (se: number, ep: number, silent: boolean) => {
       const cleanAlts = (alts: SwitchCandidate[]) =>
         alts
           .map((a) => ({ ...a, releases: withoutPreviews(a.releases) }))
@@ -1568,29 +1600,58 @@ export default function App() {
       )
         .then((r) => r.candidates)
         .catch(() => [] as SwitchCandidate[])
-      void altPromise.then((alts) => {
-        const s = sessionRef.current
-        const matches =
-          s &&
-          ((s.season === se && s.episode === ep) ||
-            (s.pendingTarget?.season === se && s.pendingTarget?.episode === ep))
-        if (!matches) return
-        setAlternatives((prev) => {
-          const merged = [...prev]
-          for (const a of cleanAlts(alts)) {
-            const i = merged.findIndex((x) => x.provider === a.provider)
-            if (i >= 0) merged[i] = a
-            else merged.push(a)
-          }
-          return merged
+      if (!silent) {
+        void altPromise.then((alts) => {
+          const s = sessionRef.current
+          const matches =
+            s &&
+            ((s.season === se && s.episode === ep) ||
+              (s.pendingTarget?.season === se && s.pendingTarget?.episode === ep))
+          if (!matches) return
+          setAlternatives((prev) => {
+            const merged = [...prev]
+            for (const a of cleanAlts(alts)) {
+              const i = merged.findIndex((x) => x.provider === a.provider)
+              if (i >= 0) merged[i] = a
+              else merged.push(a)
+            }
+            return merged
+          })
         })
-      })
-      const altTimeout = new Promise<SwitchCandidate[]>((resolve) => {
-        window.setTimeout(() => resolve([]), 8000)
-      })
-      const [res, altsRaw] = await Promise.all([
-        loadStreams(selectedItem ?? undefined, details, se, ep, false),
-        Promise.race([altPromise, altTimeout]),
+      }
+      const streamsPromise: Promise<StreamsResponse | null> = silent
+        ? selectedItem
+          ? getEpisodeStreams(
+              details?.id.provider ?? selectedItem.id.provider,
+              details?.id.value ?? selectedItem.id.value,
+              se,
+              ep,
+              details?.dubs?.map((x) => x.subject_id) ?? [],
+              {
+                title: details?.title ?? selectedItem.title,
+                year: details?.year ?? selectedItem.year,
+                mediaType: details?.media_type ?? selectedItem.media_type,
+                autoSwitch: settings?.auto_switch ?? true,
+                altTitles: details?.alt_titles ?? selectedItem.alt_titles ?? [],
+              },
+            )
+              .then((r) => ({ ...r, releases: withoutPreviews(r.releases) }))
+              .catch(() => null)
+          : Promise.resolve(null)
+        : loadStreams(selectedItem ?? undefined, details, se, ep, false)
+      const res = await streamsPromise
+      const hasManual =
+        Boolean(
+          selectedItem &&
+            sourcePrefs.exact[sourcePrefKey(selectedItem.id.value, se, Math.max(1, ep))],
+        ) || Boolean(sourcePrefs.general)
+      const graceMs =
+        (res?.releases.length ?? 0) > 0 ? (hasManual ? 4000 : 1500) : 8000
+      const altsRaw = await Promise.race([
+        altPromise,
+        new Promise<SwitchCandidate[]>((resolve) => {
+          window.setTimeout(() => resolve([]), graceMs)
+        }),
       ])
       const alts = cleanAlts(altsRaw)
       for (const a of res?.alternatives ?? []) {
@@ -1599,11 +1660,66 @@ export default function App() {
         if (clean.releases.length === 0) continue
         if (!alts.some((x) => x.provider === clean.provider)) alts.push(clean)
       }
-      setAlternatives(alts)
       const pool = [...(res?.releases ?? []), ...alts.flatMap((a) => a.releases)]
       return { res, alts, pool }
     },
-    [selectedItem, details, loadStreams],
+    [selectedItem, details, loadStreams, settings?.auto_switch, sourcePrefs],
+  )
+
+  const poolCacheKey = useCallback(
+    (se: number, ep: number) =>
+      selectedItem
+        ? `${selectedItem.id.provider}:${selectedItem.id.value}:${se}:${ep}`
+        : null,
+    [selectedItem],
+  )
+
+  // Prefetch the next episode's pool while this one plays, so Next /
+  // auto-next tap is instant like detail Play. Metadata only.
+  const prefetchEpisodePool = useCallback(
+    (se: number, ep: number) => {
+      const key = poolCacheKey(se, ep)
+      if (!key || !inTauri) return
+      const hit = episodePoolCacheRef.current.get(key)
+      if (hit && Date.now() - hit.at < 10 * 60 * 1000) return
+      const promise = fetchEpisodePool(se, ep, true)
+      // A failed/empty prefetch must not poison Next for 10 minutes.
+      void promise.then((p) => {
+        if (p.pool.length === 0 && episodePoolCacheRef.current.get(key)?.promise === promise)
+          episodePoolCacheRef.current.delete(key)
+      })
+      episodePoolCacheRef.current.set(key, { at: Date.now(), promise })
+    },
+    [poolCacheKey, inTauri, fetchEpisodePool],
+  )
+
+  const loadEpisodePool = useCallback(
+    async (se: number, ep: number) => {
+      setSelectedSeason(se)
+      setSelectedEpisode(ep)
+      setStreams(null)
+      setAlternatives([])
+      const key = poolCacheKey(se, ep)
+      const hit = key ? episodePoolCacheRef.current.get(key) : undefined
+      if (hit && Date.now() - hit.at < 10 * 60 * 1000) {
+        const cached = await hit.promise
+        if (cached.pool.length > 0) {
+          setStreams(cached.res)
+          setAlternatives(cached.alts)
+          return cached
+        }
+        if (key) episodePoolCacheRef.current.delete(key)
+      }
+      const fresh = await fetchEpisodePool(se, ep, false)
+      if (key && fresh.pool.length > 0)
+        episodePoolCacheRef.current.set(key, {
+          at: Date.now(),
+          promise: Promise.resolve(fresh),
+        })
+      setAlternatives(fresh.alts)
+      return fresh
+    },
+    [poolCacheKey, fetchEpisodePool],
   )
 
   // Resolve a target episode and swap it into the open player.
@@ -1622,6 +1738,9 @@ export default function App() {
       session.retryArmed = false
       const sameEpisode =
         target.season === session.season && target.episode === session.episode
+      // A background instant-upgrade for the old episode must never
+      // swap/stop anything once Next is resolving.
+      if (!sameEpisode) upgradeGenRef.current++
       try {
         if (resetTried) {
           playTriedRef.current = new Set()
@@ -1634,8 +1753,9 @@ export default function App() {
         const untried = pool.filter(
           (r) => !playTriedRef.current.has(`${r.provider}:${r.filename}`),
         )
+        const prefChoice = preferredFor(untried, target.season, target.episode)
         const best =
-          preferredFor(untried, target.season, target.episode)?.release ??
+          prefChoice?.release ??
           bestRelease(untried, { hasCaptions: (res?.subtitles.length ?? 0) > 0, ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)) })
         if (!best) throw new Error('no-source')
         const subtitle = res?.subtitles[0]?.url ?? null
@@ -1647,6 +1767,11 @@ export default function App() {
           alternativesOverride: alts,
           subtitleOverride: subtitle,
           inPlayer: true,
+          // Best is auto, not a tap: instant-start upgrade applies
+          // to in-player Next exactly like detail Play. Only his
+          // manual preference blocks it.
+          autoPicked: true,
+          manualPick: Boolean(prefChoice),
           sessionMode: sameEpisode ? 'fallback' : 'advance',
         })
         if (!ok) throw new Error('launch-failed')
@@ -1697,12 +1822,14 @@ export default function App() {
     resolveInPlayer,
     fallbackCurrentEpisode,
     neighbours: (se: number, ep: number) => episodeNeighbours(details, se, ep),
+    prefetchEpisodePool,
     autoNext: true,
   })
   sessionActionsRef.current = {
     resolveInPlayer,
     fallbackCurrentEpisode,
     neighbours: (se: number, ep: number) => episodeNeighbours(details, se, ep),
+    prefetchEpisodePool,
     autoNext: playerPrefs?.auto_next ?? true,
   }
 
@@ -1751,6 +1878,20 @@ export default function App() {
         return
       }
       const actions = sessionActionsRef.current
+      // Prefetch next episode's sources during playback (once
+      // actually watching, or near the end for auto-next) so the
+      // Next tap starts from a warm pool like detail Play does.
+      if (
+        s.seenActive &&
+        !st.closed &&
+        !st.ended &&
+        (st.position_seconds > 20 ||
+          (st.duration_seconds > 0 &&
+            st.duration_seconds - st.position_seconds < 300))
+      ) {
+        const nextEp = actions.neighbours(s.season, s.episode).next
+        if (nextEp) actions.prefetchEpisodePool(nextEp.season, nextEp.episode)
+      }
       // Playback failure first, even before seen-active (403 at
       // 00:00). Only a short grace for the flag reset on new intent;
       // the handled key is per-launch so a relaunch failing again is
@@ -1809,7 +1950,9 @@ export default function App() {
         endSession()
       }
     }
-    const id = window.setInterval(() => void tick(), 1000)
+    // 500ms: a 1s poll added up to a second of dead time between
+    // tapping Next and anything happening.
+    const id = window.setInterval(() => void tick(), 500)
     return () => window.clearInterval(id)
   }, [inTauri, sessionGen, endSession])
 
