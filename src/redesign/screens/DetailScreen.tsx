@@ -15,7 +15,7 @@ import {
   Subtitles,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   formatBytes,
   type CatalogItem,
@@ -28,7 +28,7 @@ import {
 } from '../../api/moviebox'
 import { WatchlistMorphButton } from '../../components/WatchlistMorphButton'
 import { extractPosterTint, getCachedPosterTint } from '../../utils/posterTint'
-import { bestRelease as pickBest, runtimeScoreOpts, withoutPreviews } from '../smartPick'
+import { isTorrentRelease, languageTier, rankReleases, runtimeScoreOpts, withoutPreviews } from '../smartPick'
 import { SourceFolding, type ProviderGroup } from '../components/SourceFolding'
 import { isSeriesMedia, providerLabel } from '../types'
 
@@ -161,7 +161,10 @@ export function DetailScreen({
           alternativesLoading || streamsLoading
             ? 'checking'
             : alternativesUnreachable.includes(provider) ||
-                (streams?.no_provider?.unreachable ?? []).includes(provider)
+                (streams?.no_provider?.unreachable ?? []).includes(provider) ||
+                // Unchecked = never actually asked; showing it as
+                // "No sources found" is a fake none (2026-12-30).
+                (streams?.no_provider?.unchecked ?? []).includes(provider)
               ? 'unreachable'
               : 'none',
       } as ProviderGroup
@@ -177,17 +180,39 @@ export function DetailScreen({
     releases.length === 0 &&
     alternatives.every((a) => withoutPreviews(a.releases).length === 0) &&
     providerGroups.every((g) => g.state === 'none')
-  const bestRelease = useMemo(
-    () =>
-      pickBest(
-        providerGroups.flatMap((g) => g.releases),
-        {
-          hasCaptions: subtitles.length > 0,
-          ...runtimeScoreOpts(details?.duration, mediaType !== 'movie'),
-        },
-      ) ?? undefined,
-    [providerGroups, subtitles.length, details?.duration, mediaType],
-  )
+  // Best hysteresis (race, 2026-12-30): fast providers paint first;
+  // a late provider replaces Best only when clearly better (better
+  // language tier, or score +15) — never flip-flops as results land.
+  const bestRef = useRef<Release | null>(null)
+  const bestRelease = useMemo(() => {
+    const ranked = rankReleases(providerGroups.flatMap((g) => g.releases), {
+      hasCaptions: subtitles.length > 0,
+      ...runtimeScoreOpts(details?.duration, mediaType !== 'movie'),
+    })
+    const candidate = ranked[0]?.release
+    if (!candidate) { bestRef.current = null; return undefined }
+    const prev = bestRef.current
+    const key = (r: Release) => `${r.provider}:${r.filename}:${r.size_bytes ?? 0}`
+    if (prev && key(prev) !== key(candidate)) {
+      const prevRanked = ranked.find((r) => key(r.release) === key(prev))
+      if (prevRanked) {
+        // Torrentio is a later option (user, 2026-12-30 12:59): a
+        // late direct copy in the same language tier always
+        // replaces an early torrent Best — near-equal quality/size
+        // must not stay torrent just because it arrived first and
+        // its seeder bonus kept the score gap under 15.
+        const clearlyBetter =
+          languageTier(candidate) < languageTier(prev) ||
+          (languageTier(candidate) === languageTier(prev) &&
+            isTorrentRelease(prev) &&
+            !isTorrentRelease(candidate)) ||
+          (ranked[0]?.score ?? 0) >= prevRanked.score + 15
+        if (!clearlyBetter) return prev
+      }
+    }
+    bestRef.current = candidate
+    return candidate
+  }, [providerGroups, subtitles.length, details?.duration, mediaType])
 
   const metaChips = useMemo(() => {
     const chips: string[] = []
@@ -540,7 +565,11 @@ export function DetailScreen({
                     ? manualPickKind === 'exact'
                       ? 'Your pick for this title — Play uses it'
                       : 'Your usual pick — Play uses it'
-                    : `${providerLabel(streams?.served_by ?? item.id.provider)}${streams?.switched_from ? ` · switched from ${providerLabel(streams.switched_from)}` : ''}`}
+                    : alternativesLoading || streamsLoading
+                      ? 'Checking every source…'
+                      : bestRelease
+                        ? `Best · ${providerLabel(bestRelease.provider)}${bestRelease.quality ? ` · ${bestRelease.quality}` : ''}`
+                        : 'No source yet'}
                 </p>
               </div>
               <div className="flex items-center gap-1.5">
