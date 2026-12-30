@@ -1238,6 +1238,7 @@ export default function App() {
       // Alternatives run IN PARALLEL with streams (not after), so every
       // provider is accounted for in the folding without extra waiting.
       if (withAlternatives) {
+        let firstUnreachable: string[] = []
         setAlternativesLoading(true)
         findAlternatives(
           det?.title ?? target.title,
@@ -1250,6 +1251,7 @@ export default function App() {
           .then((result) => {
             if (seq !== streamSeqRef.current) return
             setAlternativesUnreachable(result.unreachable)
+            firstUnreachable = result.unreachable
             const alts = result.candidates
             altsVerdict =
               alts.some((a) => withoutPreviews(a.releases).length > 0)
@@ -1262,8 +1264,13 @@ export default function App() {
               const merged = [...prev]
               for (const a of alts) {
                 const clean = { ...a, releases: withoutPreviews(a.releases) }
-                if (clean.releases.length === 0) continue
                 const i = merged.findIndex((x) => x.provider === clean.provider)
+                // Wholesale replace incl. empty: a provider that now
+                // answers none must not keep stale releases forever.
+                if (clean.releases.length === 0) {
+                  if (i >= 0) merged.splice(i, 1)
+                  continue
+                }
                 if (i >= 0) merged[i] = clean
                 else merged.push(clean)
               }
@@ -1274,8 +1281,50 @@ export default function App() {
             altsVerdict = 'unknown'
           })
           .finally(() => {
-            if (seq === streamSeqRef.current) setAlternativesLoading(false)
+            if (seq === streamSeqRef.current) {
+              setAlternativesLoading(false)
+              if (firstUnreachable.length > 0) retryUnreachable(0)
+            }
           })
+        // Couldn't-check providers get one automatic extended retry
+        // (race, 2026-12-30) — never left decorative. Late results
+        // merge; Best hysteresis keeps the sheet stable.
+        const retryUnreachable = (attempt: number, only: string[] = firstUnreachable) => {
+          if (only.length === 0) return
+          findAlternatives(
+            det?.title ?? target.title,
+            det?.year ?? target.year,
+            det?.media_type ?? target.media_type,
+            se,
+            ep,
+            det?.alt_titles ?? target.alt_titles ?? [],
+            only,
+          )
+            .then((result) => {
+              if (seq !== streamSeqRef.current) return
+              setAlternativesUnreachable(result.unreachable)
+              setAlternatives((prev) => {
+                const merged = [...prev]
+                for (const a of result.candidates) {
+                  const clean = { ...a, releases: withoutPreviews(a.releases) }
+                  const i = merged.findIndex((x) => x.provider === clean.provider)
+                  if (clean.releases.length === 0) {
+                    if (i >= 0) merged.splice(i, 1)
+                    continue
+                  }
+                  if (i >= 0) merged[i] = clean
+                  else merged.push(clean)
+                }
+                return dedupeAlternatives(merged)
+              })
+              if (result.unreachable.length > 0 && attempt < 1) {
+                setTimeout(() => {
+                  if (seq === streamSeqRef.current) retryUnreachable(attempt + 1, result.unreachable)
+                }, 4000)
+              }
+            })
+            .catch(() => {})
+        }
       }
       try {
         const siblings = det?.dubs?.map((x) => x.subject_id) ?? []
@@ -1860,6 +1909,7 @@ export default function App() {
         })
         showToast('Saved as your pick')
       }
+      playTriedRef.current = new Set()
       void handlePlay(rel)
     },
     [
@@ -2719,6 +2769,8 @@ export default function App() {
             torrentStatus={torrentStatus}
             playPreparing={playPreparing}
             onSelectEpisode={(se, ep) => {
+              playTriedRef.current = new Set()
+              setAlternativesUnreachable([])
               setSelectedSeason(se)
               setSelectedEpisode(ep)
               setStreams(null)
@@ -2731,7 +2783,10 @@ export default function App() {
             onToggleFavorite={() => void handleToggleFavorite()}
             onBack={closeDetail}
             onLoadStreams={() => void loadStreams(undefined, undefined, undefined, undefined, true)}
-            onPlay={() => void handlePlay()}
+            onPlay={() => {
+              playTriedRef.current = new Set()
+              void handlePlay()
+            }}
             selectedRelease={currentPreferred?.release ?? null}
             manualPickKind={currentPreferred?.kind ?? null}
             onPickSource={handlePickSource}
