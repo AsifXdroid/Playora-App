@@ -10,6 +10,115 @@ static SEL_DOWNLOAD: LazyLock<Selector> = LazyLock::new(|| {
 });
 static SEL_LINKS: LazyLock<Selector> = LazyLock::new(|| Selector::parse("a[href]").unwrap());
 
+
+/// Outcome of looking for one episode inside a folder page
+/// (phase 5): a folder that lists episodes but not the requested
+/// one must fail that mirror — resolving the folder URL itself
+/// made HubCloud take the first download-like link, i.e. the
+/// wrong episode plays fine and nothing detects it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EpisodeFolderPick {
+    /// Exact SxxExx file link found.
+    Exact(String),
+    /// Page lists episode files, none is the requested episode.
+    FolderWithoutEpisode,
+    /// No episode links at all: a single-file page, resolve as-is.
+    NotAFolder,
+}
+
+/// Parse `SxxExx` (also `S1E2`) from a label/href.
+pub fn parse_season_episode(value: &str) -> Option<(usize, usize)> {
+    let upper = value.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    for index in 0..bytes.len().saturating_sub(4) {
+        if bytes[index] != b'S' {
+            continue;
+        }
+        let Some(season_end) = bytes[index + 1..]
+            .iter()
+            .position(|b| !b.is_ascii_digit())
+            .map(|o| index + 1 + o)
+        else {
+            continue;
+        };
+        if season_end == index + 1 || bytes.get(season_end) != Some(&b'E') {
+            continue;
+        }
+        let episode_end = bytes[season_end + 1..]
+            .iter()
+            .position(|b| !b.is_ascii_digit())
+            .map(|o| season_end + 1 + o)
+            .unwrap_or(bytes.len());
+        if episode_end == season_end + 1 {
+            continue;
+        }
+        if let (Ok(s), Ok(e)) = (
+            upper[index + 1..season_end].parse(),
+            upper[season_end + 1..episode_end].parse(),
+        ) {
+            return Some((s, e));
+        }
+    }
+    None
+}
+
+/// True for a browsable folder host whose page can be searched
+/// for the exact episode file (season packs are only kept on
+/// these; a zip on any host is still dropped).
+pub fn is_browsable_folder_host(url: &str) -> bool {
+    let host = Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+    host.contains("hubcloud.") || host.contains("gdflix.") || host.contains("driveseed.")
+}
+
+/// True when a mirror label names a whole-season pack/folder.
+pub fn is_season_pack_label(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    lower.contains("complete season") || lower.contains("season pack")
+}
+
+/// Scan a folder page's links for the exact episode. `base` is
+/// the page URL (relative hrefs resolve against it). Only https
+/// links count; zip links never count as an episode file.
+pub fn pick_episode_from_folder(
+    html: &str,
+    base: &str,
+    season: usize,
+    episode: usize,
+) -> EpisodeFolderPick {
+    let doc = Html::parse_document(html);
+    let base_url = Url::parse(base).ok();
+    let mut saw_episode = false;
+    for node in doc.select(&SEL_LINKS) {
+        let Some(href) = node.value().attr("href") else {
+            continue;
+        };
+        let abs = match base_url.as_ref().and_then(|b| b.join(href).ok()) {
+            Some(u) if u.scheme() == "https" => u.to_string(),
+            _ if href.starts_with("https://") => href.to_string(),
+            _ => continue,
+        };
+        if abs.to_ascii_lowercase().split(['?', '#']).next().is_some_and(|p| p.ends_with(".zip")) {
+            continue;
+        }
+        let text = node.text().collect::<Vec<_>>().join(" ");
+        let hay = format!("{text} {abs}");
+        if let Some(found) = parse_season_episode(&hay) {
+            saw_episode = true;
+            if found == (season, episode) {
+                return EpisodeFolderPick::Exact(abs);
+            }
+        }
+    }
+    if saw_episode {
+        EpisodeFolderPick::FolderWithoutEpisode
+    } else {
+        EpisodeFolderPick::NotAFolder
+    }
+}
+
 pub async fn resolve(
     client: &reqwest::Client,
     drive_url: &str,
@@ -498,6 +607,40 @@ mod tests {
         assert!(validate_playback_url("https://192.168.1.100/file.mkv").is_err());
         assert!(validate_playback_url("https://example.com/archive.zip").is_err());
         assert!(validate_playback_url("https://example.com/login.php").is_err());
+    }
+
+    #[test]
+    fn episode_folder_pick_exact_or_fail_never_first() {
+        let html = r#"<a href="https://hubcloud.ist/drive/e1">Show S01E01 1080p</a>
+        <a href="https://hubcloud.ist/drive/e2">Show S01E02 1080p</a>
+        <a href="https://hubcloud.ist/drive/pack.zip">Show S01E03</a>"#;
+        // Exact SxxExx wins; the .zip link is never an episode file.
+        assert_eq!(
+            pick_episode_from_folder(html, "https://hubcloud.ist/drive/folder", 1, 2),
+            EpisodeFolderPick::Exact("https://hubcloud.ist/drive/e2".into())
+        );
+        assert_eq!(
+            pick_episode_from_folder(html, "https://hubcloud.ist/drive/folder", 1, 3),
+            EpisodeFolderPick::FolderWithoutEpisode
+        );
+        assert_eq!(
+            pick_episode_from_folder(html, "https://hubcloud.ist/drive/folder", 1, 9),
+            EpisodeFolderPick::FolderWithoutEpisode
+        );
+        assert_eq!(
+            pick_episode_from_folder(
+                r#"<a href="https://hubcloud.ist/drive/x">Download</a>"#,
+                "https://hubcloud.ist/drive/x",
+                1,
+                1
+            ),
+            EpisodeFolderPick::NotAFolder
+        );
+        assert!(is_browsable_folder_host("https://gdflix.io/folder/abc"));
+        assert!(is_browsable_folder_host("https://driveseed.example/folder/abc"));
+        assert!(!is_browsable_folder_host("https://pixeldrain.com/u/abc"));
+        assert!(is_season_pack_label("Complete Season 1 1080p"));
+        assert!(!is_season_pack_label("Single Episode 1080p"));
     }
 
     #[test]
