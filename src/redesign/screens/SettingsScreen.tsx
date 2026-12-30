@@ -34,7 +34,11 @@ interface SettingsScreenProps {
   activePerfTier: 'low' | 'balanced'
   onPerfPrefChange: (pref: PerfModePref) => void
   settings: UiSettings | null
-  onSaveSettings: (activeProvider: string, autoSwitch: boolean) => void
+  onSaveSettings: (
+    activeProvider: string,
+    autoSwitch: boolean,
+    providerToggles?: Record<string, boolean>,
+  ) => void
   playerPrefs: PlayerPrefs | null
   onSavePlayerPrefs: (prefs: PlayerPrefs) => void
   addons: UiAddon[]
@@ -317,6 +321,28 @@ export function SettingsScreen({
                     )
                   })}
                 </div>
+                {(['moviesdrive', 'hdhub4u', 'uhdmovies'] as const).map((p) => (
+                  <label
+                    key={p}
+                    className="flex items-center justify-between gap-3 pt-2 border-t border-white/[0.06]"
+                  >
+                    <div>
+                      <p className="text-sm text-zinc-100">{providerLabel(p)}</p>
+                      <p className="text-xs text-zinc-400">Hindi movies, series & anime source</p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.provider_toggles?.[p] ?? true}
+                      onChange={(e) =>
+                        onSaveSettings(settings.active_provider, settings.auto_switch, {
+                          ...(settings.provider_toggles ?? {}),
+                          [p]: e.target.checked,
+                        })
+                      }
+                      className="w-5 h-5 accent-white"
+                    />
+                  </label>
+                ))}
                 <label className="flex items-center justify-between gap-3 pt-2 border-t border-white/[0.06]">
                   <div>
                     <p className="text-sm text-zinc-100">Auto-switch provider</p>

@@ -140,7 +140,7 @@ export function DetailScreen({
   // cross-provider Best pinned and used by Play by default.
   const providerGroups: ProviderGroup[] = useMemo(() => {
     const serving = streams?.served_by
-    const all = ['moviebox', 'fourkhdhub', 'dramachi', 'addons'] as const
+    const all = ['moviebox', 'fourkhdhub', 'moviesdrive', 'hdhub4u', 'uhdmovies', 'dramachi', 'addons'] as const
     return all.map((provider) => {
       if (provider === serving) {
         return {
