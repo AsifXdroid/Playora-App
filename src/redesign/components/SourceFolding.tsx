@@ -14,6 +14,7 @@
 import { Captions, Check, ChevronDown, Download, Loader2, Star, Users } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { formatBytes, type ProviderKind, type Release } from '../../api/moviebox'
+import { dedupeReleaseList } from '../releaseIdentity'
 import { preferredLanguageLabel, rankReleases, type RankedRelease, type ScoreOptions } from '../smartPick'
 import { providerLabel } from '../types'
 
@@ -40,13 +41,13 @@ function qualityLabel(rel: Release): string {
 
 /** The one language shown (user rule, 2026-12-30): Hindi if
  *  present, else English, else Original. No multi/dual labels. */
-function languagesOf(rel: Release): string[] {
-  return [preferredLanguageLabel(rel)]
+function languagesOf(rel: Release, title?: string | null): string[] {
+  return [preferredLanguageLabel(rel, title)]
 }
 
 /** Best language present in the group, one chip only. */
-function groupLanguages(ranked: RankedRelease[]): string[] {
-  const labels = ranked.map((r) => preferredLanguageLabel(r.release))
+function groupLanguages(ranked: RankedRelease[], title?: string | null): string[] {
+  const labels = ranked.map((r) => preferredLanguageLabel(r.release, title))
   if (labels.includes('Hindi')) return ['Hindi']
   if (labels.includes('English')) return ['English']
   return ['Original']
@@ -102,7 +103,7 @@ export function SourceFolding({
   /** Row key (`provider:filename:size`) currently preparing to play:
    *  that row spins and duplicate picks are ignored. */
   preparingKey?: string | null
-  scoreOpts?: Pick<ScoreOptions, 'runtimeMinutes' | 'isEpisode'>
+  scoreOpts?: Pick<ScoreOptions, 'runtimeMinutes' | 'isEpisode' | 'title'>
   onPick: (release: Release) => void
   onDownloadRelease?: (release: Release) => void
 }) {
@@ -110,10 +111,11 @@ export function SourceFolding({
     () =>
       groups.map((g) => ({
         ...g,
+        // Identity dedupe (phase 3): infohash/mirror+size, never
+        // filename alone — same name at another size/encode is a
+        // different option; duplicates merge mirrors/seeders in.
         ranked: rankReleases(
-          g.releases.filter(
-            (r, i, arr) => arr.findIndex((x) => x.filename === r.filename) === i,
-          ),
+          dedupeReleaseList(g.releases),
           { forDownload, hasCaptions: captionsAvailable, ...scoreOpts },
         ),
       })),
@@ -191,7 +193,7 @@ export function SourceFolding({
         : best !== null && rowKey(best) === rowKey(rel)
     const isBestRow = pinned || (best !== null && rowKey(rel) === rowKey(best))
     const quality = qualityLabel(rel)
-    const languages = languagesOf(rel)
+    const languages = languagesOf(rel, scoreOpts?.title)
     const size = rel.size_bytes ? formatBytes(rel.size_bytes) : null
     // Inside an unfolded group the header already names the provider
     // (and Torrentio = torrent), so rows don't repeat it — the space
@@ -368,7 +370,7 @@ export function SourceFolding({
         const normal = g.ranked.filter((r) => (r.release.size_bytes ?? 0) <= HUGE_BYTES)
         const pool = showHuge.has(g.provider) ? [...normal, ...huge] : normal
         const visible = showAll.has(g.provider) ? pool : pool.slice(0, FOLD_AT)
-        const languages = groupLanguages(g.ranked)
+        const languages = groupLanguages(g.ranked, scoreOpts?.title)
         const range = sizeRange(g.ranked)
         const bestQuality = g.ranked[0] ? qualityLabel(g.ranked[0].release) : null
         return (
