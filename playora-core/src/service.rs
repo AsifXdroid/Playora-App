@@ -65,6 +65,19 @@ pub struct PlayoraService {
     /// share one metadata round instead of duplicating it.
     alias_inflight:
         Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<Option<AliasEntry>>>>>>,
+    /// Single-flight alternatives walks (phase 5): detail
+    /// preload + Play + Next for the same title/episode join one
+    /// 7-provider walk instead of blasting providers in parallel
+    /// (the duplicate walk caused the 429s/timeouts it then
+    /// retried). Key includes enabled set + dead-verdict flag.
+    alternatives_inflight: Arc<
+        Mutex<
+            HashMap<
+                String,
+                tokio::sync::watch::Receiver<Option<Option<AlternativesResult>>>,
+            >,
+        >,
+    >,
 }
 
 /// One cached alias resolution: verified names + canonical IDs.
@@ -412,6 +425,107 @@ fn variant_batches(base: &[String], season_variants: &[String]) -> (Vec<String>,
         }
     }
     (first, rest)
+}
+
+
+/// Early-exit softening (content-yield phase 4): identity exit
+/// stays, but while the pool lacks Hindi the search continues in
+/// the background — batch 2, extra tied candidates, learned
+/// re-search — bounded by the existing batches/deadline/take(3).
+/// Hindi > English > Original strict; multi/dual name no language
+/// and never count as Hindi.
+fn release_has_hindi(rel: &Release, title: &str) -> bool {
+    use crate::providers::language::{
+        detect_language_excluding_title, detect_named_languages, is_hindi_label,
+    };
+    if is_hindi_label(rel.language.as_deref()) {
+        return true;
+    }
+    // Backend language is authoritative when it names a language
+    // (or Original): the filename cannot invent Hindi over it.
+    if let Some(label) = rel.language.as_deref() {
+        if !detect_named_languages(label, false).is_empty()
+            || label.eq_ignore_ascii_case("original")
+        {
+            return false;
+        }
+    }
+    is_hindi_label(detect_language_excluding_title(&rel.filename, title).as_deref())
+}
+
+fn candidate_has_hindi_full(cand: &SwitchCandidate, title: &str) -> bool {
+    cand.releases
+        .iter()
+        .any(|r| r.is_full_length() && release_has_hindi(r, title))
+}
+
+/// Language named by a search hit's title tag (Hindi dub listing
+/// vs Original listing of the same title), for tie-breaking.
+fn hit_language_rank(hit: &CatalogItem) -> usize {
+    crate::providers::language::label_rank(
+        crate::providers::language::title_tag_language(&hit.title).as_deref(),
+    )
+}
+
+/// Candidate order: identity score first, then language tie-break
+/// (Hindi-tagged listing ahead of an equal-score Original one —
+/// was subject_id lexicographic, which could cut the Hindi post
+/// at take(3)), then subject_id for determinism.
+fn sort_candidates(candidates: &mut [(f32, CatalogItem)]) {
+    candidates.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| hit_language_rank(&a.1).cmp(&hit_language_rank(&b.1)))
+            .then_with(|| a.1.id.value.cmp(&b.1.id.value))
+    });
+}
+
+/// Batch 2 runs while no auto-strength Hindi-tagged hit is known:
+/// an Original listing at 0.95 must not block the Hindi listing
+/// batch 2 would find. Identity exit is kept once Hindi is found.
+fn needs_batch2(candidates: &[(f32, CatalogItem)]) -> bool {
+    !candidates
+        .iter()
+        .any(|(score, hit)| *score >= AUTO_SWITCH_THRESHOLD && hit_language_rank(hit) == 0)
+}
+
+/// Merge releases from another listing of the same title/provider
+/// into `base` (tied posts, learned + re-search, addon ID
+/// namespaces): duplicates merge mirrors/seeders/language instead
+/// of dropping the backup mirror.
+fn merge_releases_into(base: &mut Vec<Release>, extra: Vec<Release>) {
+    for rel in extra {
+        let existing = base.iter_mut().find(|x| {
+            x.filename == rel.filename && x.size_bytes == rel.size_bytes
+                || x.mirrors.iter().any(|m| {
+                    rel.mirrors
+                        .iter()
+                        .any(|n| n.resolver_url == m.resolver_url)
+                })
+        });
+        match existing {
+            Some(kept) => {
+                for mirror in rel.mirrors {
+                    if !kept
+                        .mirrors
+                        .iter()
+                        .any(|m| m.resolver_url == mirror.resolver_url)
+                    {
+                        kept.mirrors.push(mirror);
+                    }
+                }
+                kept.seeders = match (kept.seeders, rel.seeders) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                crate::providers::language::merge_language_label(
+                    &mut kept.language,
+                    rel.language,
+                );
+            }
+            None => base.push(rel),
+        }
+    }
 }
 
 /// Single-flight: concurrent callers with the same key share one
@@ -1091,6 +1205,7 @@ impl PlayoraService {
             learned: Arc::new(Mutex::new(load_learned())),
             alias_cache: Arc::new(Mutex::new(HashMap::new())),
             alias_inflight: Arc::new(Mutex::new(HashMap::new())),
+            alternatives_inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -2508,7 +2623,13 @@ impl PlayoraService {
             || ProviderError::Network(format!("{} check ran out of time", provider.label()));
         // Learned fast path: known provider subject from a previous
         // stream-verified match — verify, never trust blindly.
+        // Phase 4: a learned Original/English subject no longer
+        // locks out a same-provider Hindi sibling — it is kept as
+        // the base pool and the search below re-runs for Hindi
+        // (bounded by the same batches/deadline). Hindi learned =
+        // fast return, exactly as before.
         let learned = self.learned_entry(title, year, media_type);
+        let mut learned_candidate: Option<SwitchCandidate> = None;
         if let Some(entry) = &learned
             && let Some(subject_id) = entry.subjects.get(provider.cache_key())
         {
@@ -2536,7 +2657,15 @@ impl PlayoraService {
                 Some(VerifyOutcome::Candidate(cand))
                     if cand.releases.iter().any(|r| r.is_full_length()) =>
                 {
-                    return Ok(ProviderAttempt::Candidate(cand));
+                    if candidate_has_hindi_full(&cand, title) {
+                        return Ok(ProviderAttempt::Candidate(cand));
+                    }
+                    learned_candidate = Some(cand);
+                }
+                Some(VerifyOutcome::Candidate(cand)) => {
+                    // Preview-only learned subject: keep as the
+                    // preview fallback, search for a full copy.
+                    learned_candidate = Some(cand);
                 }
                 Some(VerifyOutcome::IdentityMismatch) => {
                     self.forget_learned(title, year, media_type);
@@ -2598,12 +2727,11 @@ impl PlayoraService {
         let mut candidates: Vec<(f32, CatalogItem)> = Vec::new();
         let mut first_err: Option<ProviderError> = None;
         let mut any_search_ok = false;
-        for batch in [batch1, batch2] {
-            if batch.is_empty()
-                || candidates
-                    .iter()
-                    .any(|(s, _)| *s >= AUTO_SWITCH_THRESHOLD)
-            {
+        for (batch_idx, batch) in [batch1, batch2].into_iter().enumerate() {
+            // Identity exit kept once a Hindi-tagged auto hit is
+            // known; batch 2 still runs while the pool lacks Hindi
+            // (phase 4) — bounded to the existing variant batches.
+            if batch.is_empty() || (batch_idx == 1 && !needs_batch2(&candidates)) {
                 continue;
             }
             let Some(cap) = capped_timeout(SEARCH_TIMEOUT, deadline) else {
@@ -2671,15 +2799,34 @@ impl PlayoraService {
                         }
                     }
                 }
-                if candidates
+                // Batch 1: an auto hit cancels the rest (batch 2
+                // then looks for Hindi). Batch 2: only a Hindi
+                // auto hit cancels — it exists to find Hindi.
+                let auto_hit = candidates
                     .iter()
-                    .any(|(s, _)| *s >= AUTO_SWITCH_THRESHOLD)
-                {
+                    .any(|(s, _)| *s >= AUTO_SWITCH_THRESHOLD);
+                if auto_hit && (batch_idx == 0 || !needs_batch2(&candidates)) {
                     break;
                 }
             }
         }
         if candidates.is_empty() {
+            // Learned pool is playable even when the Hindi
+            // re-search found nothing / couldn't check: never
+            // discard it for ProvenNone or an error.
+            if let Some(cand) = learned_candidate.take() {
+                if cand.releases.iter().any(|r| r.is_full_length()) {
+                    return Ok(ProviderAttempt::Candidate(cand));
+                }
+                // Preview-only learned + proven search miss keeps
+                // the preview verdict below via preview_candidate.
+                if any_search_ok && first_err.is_none() {
+                    return Ok(ProviderAttempt::Candidate(cand));
+                }
+                return Err(first_err.unwrap_or_else(|| {
+                    ProviderError::Network(format!("{} search failed", provider.label()))
+                }));
+            }
             if !any_search_ok || first_err.is_some() {
                 // Any variant failed/timed out: the provider was not
                 // fully checked, so this is unreachable, NOT absent.
@@ -2700,20 +2847,37 @@ impl PlayoraService {
         // candidate per provider; if its details/episode/streams
         // failed, the second listing was never tried and the
         // title could be dead-marked on a single bad listing).
-        candidates.sort_by(|a, b| {
-            b.0.partial_cmp(&a.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.1.id.value.cmp(&b.1.id.value))
-        });
+        sort_candidates(&mut candidates);
         let learned_counts = learned
             .as_ref()
             .map(|e| e.counts_by_season())
             .unwrap_or_default();
+        // Base pool: learned full-length candidate (no Hindi) that
+        // extra tied listings merge into; preview learned subject
+        // seeds the preview fallback.
+        let mut base_candidate: Option<SwitchCandidate> = None;
         let mut preview_candidate: Option<SwitchCandidate> = None;
+        if let Some(cand) = learned_candidate.take() {
+            if cand.releases.iter().any(|r| r.is_full_length()) {
+                base_candidate = Some(cand);
+            } else {
+                preview_candidate = Some(cand);
+            }
+        }
         let mut saw_ask_band = false;
         let mut saw_mapping_unknown = false;
         let mut first_trial_err: Option<ProviderError> = None;
         for (confidence, hit) in candidates.into_iter().take(3) {
+            // The learned subject was already stream-fetched
+            // above; re-trying it wastes the bounded trial slots
+            // that should go to sibling listings.
+            let already_pooled = [&base_candidate, &preview_candidate]
+                .into_iter()
+                .flatten()
+                .any(|c| c.details.id.value == hit.id.value);
+            if already_pooled {
+                continue;
+            }
             if confidence < AUTO_SWITCH_THRESHOLD {
                 saw_ask_band = true;
             }
@@ -2804,13 +2968,51 @@ impl PlayoraService {
                 confidence,
             };
             if cand.releases.iter().any(|r| r.is_full_length()) {
-                return Ok(ProviderAttempt::Candidate(cand));
+                // Ask-band full copy: never auto, never merged
+                // into an auto pool (wrong-title risk). Return it
+                // as the ask candidate unless a verified base
+                // already plays.
+                if confidence < AUTO_SWITCH_THRESHOLD {
+                    if base_candidate.is_none() {
+                        return Ok(ProviderAttempt::Candidate(cand));
+                    }
+                    continue;
+                }
+                let cand_has_hindi = candidate_has_hindi_full(&cand, title);
+                match base_candidate.take() {
+                    None => {
+                        if cand_has_hindi {
+                            return Ok(ProviderAttempt::Candidate(cand));
+                        }
+                        base_candidate = Some(cand);
+                    }
+                    Some(mut base) => {
+                        // Top tied posts merge (phase 4): releases
+                        // from every tried auto listing pool
+                        // together. A Hindi-bearing listing becomes
+                        // the base details so learning records the
+                        // Hindi subject, not the Original one.
+                        if cand_has_hindi {
+                            let mut merged = cand;
+                            merge_releases_into(&mut merged.releases, base.releases);
+                            return Ok(ProviderAttempt::Candidate(merged));
+                        }
+                        merge_releases_into(&mut base.releases, cand.releases);
+                        base_candidate = Some(base);
+                    }
+                }
+                // Extra candidates only while no Hindi yet, and
+                // only inside the bounded take(3) trial.
+                continue;
             }
             // Preview-only: keep the best, but try the next
             // candidate for a full-length copy first.
             if preview_candidate.is_none() {
                 preview_candidate = Some(cand);
             }
+        }
+        if let Some(cand) = base_candidate {
+            return Ok(ProviderAttempt::Candidate(cand));
         }
         if let Some(cand) = preview_candidate {
             // An ask-band preview match is not proof the title is
@@ -3196,6 +3398,69 @@ impl PlayoraService {
         enabled: &[ProviderKind],
         allow_dead_verdict: bool,
     ) -> AlternativesResult {
+        // Single-flight (phase 5): concurrent walks for the same
+        // title/episode/enabled-set share one provider blast.
+        let mut enabled_keys: Vec<&str> = enabled.iter().map(|p| p.cache_key()).collect();
+        enabled_keys.sort_unstable();
+        let mut alt_keys: Vec<String> =
+            alt_titles.iter().map(|a| a.to_ascii_lowercase()).collect();
+        alt_keys.sort();
+        let key = format!(
+            "{}|s{season}e{episode}|{}|{}|dead={allow_dead_verdict}",
+            match_cache_key(title, year, media_type),
+            enabled_keys.join(","),
+            alt_keys.join(",")
+        );
+        let svc = self.clone();
+        let title_owned = title.to_string();
+        let alt_owned = alt_titles.to_vec();
+        let enabled_owned = enabled.to_vec();
+        let result = single_flight(
+            &self.alternatives_inflight,
+            &key,
+            ALTERNATIVES_BUDGET + Duration::from_secs(10),
+            move || async move {
+                Some(
+                    svc.find_alternatives_inner(
+                        &title_owned,
+                        &alt_owned,
+                        year,
+                        media_type,
+                        season,
+                        episode,
+                        &enabled_owned,
+                        allow_dead_verdict,
+                    )
+                    .await,
+                )
+            },
+        )
+        .await;
+        result.unwrap_or_else(|| {
+            // Join timed out: couldn't-check for every enabled
+            // provider, never proven-none / dead-markable.
+            let checked: Vec<ProviderKind> =
+                enabled.iter().copied().filter(|p| !p.is_bdix()).collect();
+            AlternativesResult {
+                candidates: Vec::new(),
+                unreachable: checked.clone(),
+                checked,
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn find_alternatives_inner(
+        &self,
+        title: &str,
+        alt_titles: &[String],
+        year: Option<i32>,
+        media_type: MediaType,
+        season: usize,
+        episode: usize,
+        enabled: &[ProviderKind],
+        allow_dead_verdict: bool,
+    ) -> AlternativesResult {
         let deadline = Instant::now() + ALTERNATIVES_BUDGET;
         let is_series = media_type == MediaType::Series || season > 0 || episode > 0;
         let alias_key = match_cache_key(title, year, media_type);
@@ -3230,6 +3495,7 @@ impl PlayoraService {
         // list, so the combined order is MovieBox + type order, deduped.
         let mut seen: Vec<ProviderKind> = Vec::new();
         let mut providers: Vec<ProviderKind> = Vec::new();
+        let mut breaker_unreachable: Vec<ProviderKind> = Vec::new();
         let mut skipped_negative_cache = false;
         for provider in order {
             if seen.contains(&provider) || !enabled.contains(&provider) || provider.is_bdix() {
@@ -3247,6 +3513,16 @@ impl PlayoraService {
                 // Recently proven no-match: counts as checked for the
                 // sheet, but a dead verdict needs fresh answers.
                 skipped_negative_cache = true;
+                continue;
+            }
+            // Breaker admission (phase 5): alternatives used to
+            // blast all 7 providers bypassing circuit breakers, so
+            // a cooling-down provider was re-hit every walk. Open
+            // (or half-open probe already claimed) = couldn't
+            // check this round: unreachable, never proven-none,
+            // and it blocks any dead verdict below.
+            if !self.router.try_admit(provider) {
+                breaker_unreachable.push(provider);
                 continue;
             }
             providers.push(provider);
@@ -3334,7 +3610,7 @@ impl PlayoraService {
         let alias_cap = Instant::now() + ALIAS_WAIT_CAP;
 
         let mut out: Vec<SwitchCandidate> = Vec::new();
-        let mut unreachable: Vec<ProviderKind> = Vec::new();
+        let mut unreachable: Vec<ProviderKind> = breaker_unreachable;
         let mut missed_none: Vec<ProviderKind> = Vec::new();
         let mut missed_err: Vec<ProviderKind> = Vec::new();
         let mut missed_preview: Vec<ProviderKind> = Vec::new();
@@ -3557,8 +3833,14 @@ impl PlayoraService {
         // Query every verified canonical ID subject (Phase 4:
         // was IMDb-or-Kitsu, one candidate only — an addon that
         // only answers the other ID namespace was never asked).
-        // IDs here are identity-verified, so asking each is safe;
-        // first non-empty answer wins, deadline caps the rest.
+        // IDs here are identity-verified, so asking each is safe.
+        // Phase 4 softening: a preview/dead-only pool or a
+        // non-Hindi pool does not stop the loop — remaining
+        // namespaces are still asked (bounded: <=3 subjects,
+        // deadline-capped). Direct-ID errors are remembered: they
+        // are couldn't-check, so a later title-search ProvenNone
+        // must never negative-cache or dead-mark the title (the
+        // sharpest false-none hole in the reaudit).
         let mut subject_ids: Vec<String> = Vec::new();
         if let Some(imdb) = &ids.imdb {
             subject_ids.push(imdb.clone());
@@ -3569,21 +3851,48 @@ impl PlayoraService {
         if let Some(tmdb) = ids.tmdb_numeric() {
             subject_ids.push(format!("tmdb:{tmdb}"));
         }
+        let mut direct_candidate: Option<SwitchCandidate> = None;
+        let mut direct_preview: Option<SwitchCandidate> = None;
+        let mut direct_error: Option<ProviderError> = None;
         for subject_id in subject_ids {
             let streams = match capped_timeout(STREAMS_TIMEOUT, deadline) {
-                Some(cap) => tokio::time::timeout(
+                Some(cap) => match tokio::time::timeout(
                     cap,
                     self.episode_streams_typed(ProviderKind::Addons, &subject_id, season, episode),
                 )
                 .await
-                .ok()
-                .and_then(Result::ok),
-                None => None,
+                {
+                    Ok(Ok(releases)) => Some(releases),
+                    Ok(Err(e)) => {
+                        if direct_error.is_none() {
+                            direct_error = Some(e);
+                        }
+                        None
+                    }
+                    Err(_) => {
+                        if direct_error.is_none() {
+                            direct_error = Some(ProviderError::Network(
+                                "Addons check timed out".to_string(),
+                            ));
+                        }
+                        None
+                    }
+                },
+                None => {
+                    if direct_error.is_none() {
+                        direct_error = Some(ProviderError::Network(
+                            "Addons check ran out of time".to_string(),
+                        ));
+                    }
+                    None
+                }
             };
-            if let Some(releases) = streams
-                && !releases.is_empty()
-            {
-                let details = MediaDetails {
+            let Some(releases) = streams.filter(|r| !r.is_empty()) else {
+                continue;
+            };
+            let cand = SwitchCandidate {
+                provider: ProviderKind::Addons,
+                details: MediaDetails {
                     id: crate::providers::models::ProviderMediaId {
                         provider: ProviderKind::Addons,
                         value: subject_id,
@@ -3605,15 +3914,32 @@ impl PlayoraService {
                     dubs: vec![],
                     alt_titles: enriched_alt.clone(),
                     ids: ids.clone(),
-                };
-                return Ok(ProviderAttempt::Candidate(SwitchCandidate {
-                    provider: ProviderKind::Addons,
-                    details,
-                    releases,
-                    confidence: verified_confidence(year),
-                }));
+                },
+                releases,
+                confidence: verified_confidence(year),
+            };
+            if cand.releases.iter().any(|r| r.is_full_length()) {
+                if candidate_has_hindi_full(&cand, title) {
+                    // Hindi found: identity exit, merge any pool
+                    // gathered from earlier namespaces.
+                    let mut merged = cand;
+                    if let Some(base) = direct_candidate.take() {
+                        merge_releases_into(&mut merged.releases, base.releases);
+                    }
+                    return Ok(ProviderAttempt::Candidate(merged));
+                }
+                match direct_candidate.as_mut() {
+                    Some(base) => merge_releases_into(&mut base.releases, cand.releases),
+                    None => direct_candidate = Some(cand),
+                }
+            } else if direct_preview.is_none() {
+                // Preview/dead-only: keep, but keep asking.
+                direct_preview = Some(cand);
             }
         }
+        // No Hindi yet (or nothing playable): title search is the
+        // last bounded chance. A playable direct pool is never
+        // discarded for a search miss/error.
         let fallback = self
             .try_fallback_provider(
                 ProviderKind::Addons,
@@ -3629,10 +3955,63 @@ impl PlayoraService {
             )
             .await;
         match fallback {
-            Ok(ProviderAttempt::ProvenNone) if !alias_completed => Err(ProviderError::Network(
-                "Addons alias check did not finish".to_string(),
-            )),
-            other => other,
+            Ok(ProviderAttempt::Candidate(mut cand))
+                if cand.releases.iter().any(|r| r.is_full_length()) =>
+            {
+                if let Some(base) = direct_candidate.take() {
+                    // Only merge a verified/auto search pool into
+                    // the verified direct pool; ask-band releases
+                    // must not ride in under verified confidence.
+                    if cand.confidence >= AUTO_SWITCH_THRESHOLD {
+                        merge_releases_into(&mut cand.releases, base.releases);
+                        return Ok(ProviderAttempt::Candidate(cand));
+                    }
+                    return Ok(ProviderAttempt::Candidate(base));
+                }
+                Ok(ProviderAttempt::Candidate(cand))
+            }
+            Ok(ProviderAttempt::Candidate(cand)) => {
+                // Search found preview-only.
+                if let Some(base) = direct_candidate.take() {
+                    return Ok(ProviderAttempt::Candidate(base));
+                }
+                if direct_error.is_some() {
+                    // Couldn't fully check: never a dead verdict.
+                    return Err(direct_error.unwrap());
+                }
+                Ok(ProviderAttempt::Candidate(cand))
+            }
+            Ok(ProviderAttempt::ProvenNone) => {
+                if let Some(base) = direct_candidate.take() {
+                    return Ok(ProviderAttempt::Candidate(base));
+                }
+                if let Some(e) = direct_error.take() {
+                    // Direct-ID failure forgotten was the false-
+                    // none hole: errors are never ProvenNone.
+                    return Err(e);
+                }
+                if !alias_completed {
+                    return Err(ProviderError::Network(
+                        "Addons alias check did not finish".to_string(),
+                    ));
+                }
+                if let Some(preview) = direct_preview.take() {
+                    return Ok(ProviderAttempt::Candidate(preview));
+                }
+                Ok(ProviderAttempt::ProvenNone)
+            }
+            Ok(ProviderAttempt::Unknown) => {
+                if let Some(base) = direct_candidate.take() {
+                    return Ok(ProviderAttempt::Candidate(base));
+                }
+                Ok(ProviderAttempt::Unknown)
+            }
+            Err(e) => {
+                if let Some(base) = direct_candidate.take() {
+                    return Ok(ProviderAttempt::Candidate(base));
+                }
+                Err(e)
+            }
         }
     }
 
@@ -4497,6 +4876,130 @@ mod tests {
         let (first, rest) = variant_batches(&base, &[]);
         assert_eq!(first, vec!["black clover", "burakku kuroba"]);
         assert_eq!(rest, vec!["bc"]);
+    }
+
+    #[test]
+    fn candidate_sort_language_tiebreak_before_take3() {
+        // Equal identity scores: Hindi-tagged listing first even
+        // when its subject_id sorts later; higher score still wins.
+        let mut cands = vec![
+            (0.95, catalog_item(ProviderKind::MoviesDrive, "a-original", "Show (2024)", Some("2024"), MediaType::Series)),
+            (0.95, catalog_item(ProviderKind::MoviesDrive, "z-hindi", "Show (2024) - Hindi Dub", Some("2024"), MediaType::Series)),
+            (0.96, catalog_item(ProviderKind::MoviesDrive, "m-best", "Show (2024)", Some("2024"), MediaType::Series)),
+            (0.95, catalog_item(ProviderKind::MoviesDrive, "b-english", "Show (2024) - English Dub", Some("2024"), MediaType::Series)),
+        ];
+        sort_candidates(&mut cands);
+        let ids: Vec<&str> = cands.iter().map(|(_, h)| h.id.value.as_str()).collect();
+        assert_eq!(ids, vec!["m-best", "z-hindi", "b-english", "a-original"]);
+    }
+
+    #[test]
+    fn batch2_runs_only_while_no_hindi_auto_hit() {
+        let original = vec![(0.95, catalog_item(ProviderKind::MoviesDrive, "a", "Show (2024)", Some("2024"), MediaType::Series))];
+        assert!(needs_batch2(&original), "Original auto hit must not block Hindi search");
+        let hindi = vec![(0.95, catalog_item(ProviderKind::MoviesDrive, "z", "Show (2024) - Hindi Dub", Some("2024"), MediaType::Series))];
+        assert!(!needs_batch2(&hindi), "Hindi auto hit keeps identity exit");
+        let ask_hindi = vec![(0.80, catalog_item(ProviderKind::MoviesDrive, "z", "Show (2024) - Hindi Dub", Some("2024"), MediaType::Series))];
+        assert!(needs_batch2(&ask_hindi), "ask-band Hindi is not an exit");
+        assert!(needs_batch2(&[]));
+    }
+
+    #[test]
+    fn release_hindi_backend_authoritative_no_multi() {
+        let mut rel = Release {
+            provider: ProviderKind::MoviesDrive,
+            filename: "Show S01E01 Hindi 1080p.mkv".to_string(),
+            quality: Some("1080p".to_string()),
+            codec: None,
+            language: None,
+            size_bytes: Some(1_000),
+            season: Some(1),
+            episode: Some(1),
+            mirrors: vec![],
+            resource_id: None,
+            file_idx: None,
+            seeders: None,
+        };
+        assert!(release_has_hindi(&rel, "Show"));
+        // Backend says English: filename cannot invent Hindi.
+        rel.language = Some("English".to_string());
+        assert!(!release_has_hindi(&rel, "Show"));
+        // Multi names no language; filename Hindi still counts.
+        rel.language = Some("Multi Audio".to_string());
+        assert!(release_has_hindi(&rel, "Show"));
+        rel.filename = "Show S01E01 Multi Audio 1080p.mkv".to_string();
+        assert!(!release_has_hindi(&rel, "Show"), "multi never implies Hindi");
+        // Title words are not audio.
+        rel.language = None;
+        rel.filename = "Hindi Medium 2017 1080p.mkv".to_string();
+        assert!(!release_has_hindi(&rel, "Hindi Medium"));
+    }
+
+    #[test]
+    fn merge_releases_into_preserves_mirrors_seeders_hindi() {
+        use crate::providers::models::SourceMirror;
+        let mirror = |url: &str| SourceMirror {
+            label: "Source".to_string(),
+            resolver_url: url.to_string(),
+            headers: vec![],
+            direct_file: true,
+        };
+        let base_rel = Release {
+            provider: ProviderKind::MoviesDrive,
+            filename: "Show S01E01 1080p.mkv".to_string(),
+            quality: Some("1080p".to_string()),
+            codec: None,
+            language: Some("English".to_string()),
+            size_bytes: Some(1_000),
+            season: Some(1),
+            episode: Some(1),
+            mirrors: vec![mirror("https://a.example/file")],
+            resource_id: None,
+            file_idx: None,
+            seeders: Some(5),
+        };
+        let mut dup = base_rel.clone();
+        dup.language = Some("Hindi".to_string());
+        dup.seeders = Some(42);
+        dup.mirrors = vec![mirror("https://b.example/file")];
+        let mut other = base_rel.clone();
+        other.filename = "Show S01E01 720p.mkv".to_string();
+        other.size_bytes = Some(500);
+        other.mirrors = vec![mirror("https://c.example/file")];
+        let mut base = vec![base_rel];
+        merge_releases_into(&mut base, vec![dup, other]);
+        assert_eq!(base.len(), 2);
+        assert_eq!(base[0].mirrors.len(), 2, "backup mirror survives");
+        assert_eq!(base[0].seeders, Some(42));
+        assert_eq!(base[0].language.as_deref(), Some("Hindi"));
+    }
+
+    #[tokio::test]
+    async fn alternatives_respects_open_breaker_as_unreachable() {
+        // Phase 5 admission: an open-breaker provider is not
+        // blasted by alternatives; it reports couldn't-check.
+        let svc = PlayoraService::new();
+        for _ in 0..3 {
+            svc.router.record_failure(
+                ProviderKind::MoviesDrive,
+                &ProviderError::Network("timeout".into()),
+            );
+        }
+        let result = svc
+            .find_alternatives(
+                "Some Title",
+                &[],
+                Some(2024),
+                MediaType::Movie,
+                0,
+                0,
+                &[ProviderKind::MoviesDrive],
+                true,
+            )
+            .await;
+        assert!(result.candidates.is_empty());
+        assert_eq!(result.unreachable, vec![ProviderKind::MoviesDrive]);
+        assert!(result.checked.contains(&ProviderKind::MoviesDrive));
     }
 
     #[tokio::test]
