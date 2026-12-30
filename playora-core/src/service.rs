@@ -47,10 +47,14 @@ pub struct PlayoraService {
     /// Learned aliases (name engine Phase 2): stream-verified
     /// name -> provider subject mappings, persisted 90 days.
     learned: Arc<Mutex<HashMap<String, LearnedTitle>>>,
-    /// Enriched alias names per title (positive results only), so a
-    /// later enrichment timeout cannot shrink the search variants
-    /// and make sources flap (Pyramid/Peerless Great Lord report).
-    alias_cache: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// Enriched alias names per title with fetch time, so a later
+    /// enrichment timeout cannot shrink the search variants and make
+    /// sources flap (Pyramid/Peerless Great Lord report). A fresh
+    /// entry is reused WITHOUT re-running enrichment: re-running the
+    /// sequential metadata searches (up to the 6 s timeout) before
+    /// every provider walk made in-player Next crawl while detail
+    /// Play hid the same cost in the background (2026-12-30).
+    alias_cache: Arc<Mutex<HashMap<String, (Instant, Vec<String>)>>>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -2011,38 +2015,47 @@ impl PlayoraService {
         // name becomes a search variant. Failure keeps original names.
         let cfg = crate::config::load();
         let alias_key = match_cache_key(title, year, media_type);
-        let cached_aliases = self
-            .alias_cache
-            .lock()
-            .ok()
-            .and_then(|g| g.get(&alias_key).cloned());
-        let enriched_names: Vec<String> = match tokio::time::timeout(
-            Duration::from_secs(6),
-            crate::sources::metadata::resolve_aliases(
-                &self.http_client,
-                &self.crosswalk,
-                title,
-                alt_titles,
-                year,
-                media_type,
-                cfg.tmdb_api_key.as_deref(),
-            ),
-        )
-        .await
-        {
-            Ok((_ids, names)) if names.len() > 1 => {
-                if let Ok(mut g) = self.alias_cache.lock() {
-                    g.insert(alias_key.clone(), names.clone());
+        let cached_aliases = self.alias_cache.lock().ok().and_then(|g| {
+            g.get(&alias_key).and_then(|(at, names)| {
+                // Rich alias sets are stable (24 h); a bare title-only
+                // result may just be a bad network moment, retry it
+                // after 30 min instead of never.
+                let ttl = if names.len() > 1 {
+                    Duration::from_secs(24 * 60 * 60)
+                } else {
+                    Duration::from_secs(30 * 60)
+                };
+                (at.elapsed() < ttl).then(|| names.clone())
+            })
+        });
+        let enriched_names: Vec<String> = if let Some(names) = cached_aliases {
+            names
+        } else {
+            match tokio::time::timeout(
+                Duration::from_secs(6),
+                crate::sources::metadata::resolve_aliases(
+                    &self.http_client,
+                    &self.crosswalk,
+                    title,
+                    alt_titles,
+                    year,
+                    media_type,
+                    cfg.tmdb_api_key.as_deref(),
+                ),
+            )
+            .await
+            {
+                Ok((_ids, names)) if !names.is_empty() => {
+                    if let Ok(mut g) = self.alias_cache.lock() {
+                        g.insert(alias_key.clone(), (Instant::now(), names.clone()));
+                    }
+                    names
                 }
-                names
-            }
-            // Enrichment timed out/failed: reuse last good alias set
-            // instead of shrinking variants run-to-run.
-            _ if cached_aliases.is_some() => cached_aliases.unwrap(),
-            _ => {
-                let mut names = vec![title.to_string()];
-                names.extend(alt_titles.iter().cloned());
-                names
+                _ => {
+                    let mut names = vec![title.to_string()];
+                    names.extend(alt_titles.iter().cloned());
+                    names
+                }
             }
         };
         let enriched_alt: Vec<String> = enriched_names.into_iter().skip(1).collect();
