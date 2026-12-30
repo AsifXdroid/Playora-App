@@ -505,13 +505,8 @@ fn detect_language(value: &str) -> Option<String> {
         return Some(joined);
     }
 
-    if lower.contains("multi audio") || lower.contains("multi-audio") {
-        Some("Multi Audio".into())
-    } else if lower.contains("dual audio") || lower.contains("dual-audio") {
-        Some("Dual Audio".into())
-    } else {
-        None
-    }
+    // No multi/dual labels (user rule 2026-12-30).
+    None
 }
 
 fn normalize_language_label(value: &str) -> Option<String> {
