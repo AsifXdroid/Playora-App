@@ -187,6 +187,7 @@ export function DetailScreen({
   const bestRelease = useMemo(() => {
     const ranked = rankReleases(providerGroups.flatMap((g) => g.releases), {
       hasCaptions: subtitles.length > 0,
+      title,
       ...runtimeScoreOpts(details?.duration, mediaType !== 'movie'),
     })
     const candidate = ranked[0]?.release
@@ -202,8 +203,8 @@ export function DetailScreen({
         // must not stay torrent just because it arrived first and
         // its seeder bonus kept the score gap under 15.
         const clearlyBetter =
-          languageTier(candidate) < languageTier(prev) ||
-          (languageTier(candidate) === languageTier(prev) &&
+          languageTier(candidate, title) < languageTier(prev, title) ||
+          (languageTier(candidate, title) === languageTier(prev, title) &&
             isTorrentRelease(prev) &&
             !isTorrentRelease(candidate)) ||
           (ranked[0]?.score ?? 0) >= prevRanked.score + 15
@@ -212,7 +213,7 @@ export function DetailScreen({
     }
     bestRef.current = candidate
     return candidate
-  }, [providerGroups, subtitles.length, details?.duration, mediaType])
+  }, [providerGroups, subtitles.length, details?.duration, mediaType, title])
 
   const metaChips = useMemo(() => {
     const chips: string[] = []
@@ -653,7 +654,7 @@ export function DetailScreen({
                 selected={selectedRelease}
                 captionsAvailable={subtitles.length > 0}
                 preparingKey={playPreparing?.releaseKey ?? null}
-                scoreOpts={runtimeScoreOpts(details?.duration, mediaType !== 'movie')}
+                scoreOpts={{ title, ...runtimeScoreOpts(details?.duration, mediaType !== 'movie') }}
                 onPick={(rel) => {
                   // Sheet stays open while preparing: App closes it on
                   // a successful launch, and on final failure it stays
