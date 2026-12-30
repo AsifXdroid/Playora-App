@@ -3240,6 +3240,91 @@ pub extern "system" fn Java_com_moviebox_gui_DownloadActionBridge_requestDownloa
     1
 }
 
+/// Every on-disk artifact belonging to one download, found by
+/// actual filename (phase 5): the staging dest is always
+/// `<stem>.mp4`, but a finished torrent lands as `<stem>.mkv`
+/// (real extension kept), direct partials are
+/// `<stem>.mp4.part` + `.part.json`, torrent pieces live in
+/// `.{stem}.torrent-part`, and a subtitle sidecar may sit beside
+/// the finished file as `<stem>.srt`. The old delete hardcoded
+/// `mp4.part` names and swallowed every error, so a failed
+/// staging delete was an invisible GB leak with no retry path.
+fn download_artifacts(dest: &std::path::Path, entry_path: Option<&str>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |path: PathBuf, out: &mut Vec<PathBuf>| {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    };
+    push(dest.to_path_buf(), &mut out);
+    if let Some(entry) = entry_path {
+        push(PathBuf::from(entry), &mut out);
+    }
+    let mut scan = |anchor: &std::path::Path, out: &mut Vec<PathBuf>| {
+        let (Some(parent), Some(stem)) = (
+            anchor.parent(),
+            anchor.file_stem().map(|s| s.to_string_lossy().into_owned()),
+        ) else {
+            return;
+        };
+        if stem.is_empty() {
+            return;
+        }
+        // Torrent work folder.
+        push(parent.join(format!(".{stem}.torrent-part")), out);
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // Same stem, any extension/sidecar suffix:
+                // <stem>.mkv, <stem>.mp4.part, <stem>.srt, ...
+                if name == stem
+                    || name
+                        .strip_prefix(&stem)
+                        .is_some_and(|rest| rest.starts_with('.'))
+                {
+                    push(entry.path(), out);
+                }
+            }
+        }
+    };
+    scan(dest, &mut out);
+    if let Some(entry) = entry_path {
+        scan(std::path::Path::new(entry), &mut out);
+    }
+    out
+}
+
+/// Tell Android MediaStore a published file is gone (phase 5),
+/// so no ghost row lingers until the scanner reconciles.
+/// Best-effort: the file itself is already deleted.
+async fn notify_media_deleted(app: &tauri::AppHandle, path: &PathBuf) {
+    #[cfg(target_os = "android")]
+    {
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let path_str = path.to_string_lossy().into_owned();
+        let app_clone = app.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            let handle = app_clone.state::<AndroidPlayerHandle<tauri::Wry>>();
+            let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin(
+                "notifyMediaDeleted",
+                serde_json::json!({ "path": path_str, "displayName": display_name }),
+            );
+            res.map(|_| ()).map_err(|e| e.to_string())
+        })
+        .await;
+        if let Ok(Err(e)) = joined {
+            log::warn!("MediaStore delete notify failed: {e}");
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, path);
+    }
+}
+
 #[tauri::command]
 async fn delete_download(
     app: tauri::AppHandle,
@@ -3247,41 +3332,77 @@ async fn delete_download(
     id: String,
     delete_file: bool,
 ) -> Result<(), String> {
-    if let Some(c) = state.download_controls.lock().await.remove(&id) {
+    // Restore-before-delete guard (phase 5): deleting before any
+    // get_downloads used to persist an empty list, orphaning
+    // every other download on disk.
+    restore_downloads(&state).await;
+    let entry_path = {
+        let list = state.downloads.lock().await;
+        list.iter().find(|d| d.id == id).map(|d| d.path.clone())
+    };
+    let control = state.download_controls.lock().await.remove(&id);
+    if let Some(c) = &control {
         c.cancel.store(true, Ordering::SeqCst);
         c.await_exit().await;
+        #[cfg(not(target_os = "android"))]
         if let Some(pid) = *c.pid.lock().await {
             let _ = std::process::Command::new("kill")
                 .args(["-TERM", &pid.to_string()])
                 .status();
         }
-        if delete_file {
-            let _ = tokio::fs::remove_file(&c.dest).await;
-            let part = c.dest.with_extension("mp4.part");
-            let meta = c.dest.with_extension("mp4.part.json");
-            let _ = tokio::fs::remove_file(part).await;
-            let _ = tokio::fs::remove_file(meta).await;
-            // Torrent downloads keep pieces in .{stem}.torrent-part
-            // beside the dest — delete that too, or a deleted
-            // download leaves gigabytes behind.
-            if let (Some(parent), Some(stem)) = (
-                c.dest.parent(),
-                c.dest.file_stem().map(|s| s.to_string_lossy().into_owned()),
-            ) {
-                let work = parent.join(format!(".{stem}.torrent-part"));
-                let _ = tokio::fs::remove_dir_all(work).await;
+    }
+    if delete_file {
+        // After publishing, entry.path is the public
+        // Download/Playora file while the control still points
+        // at staging — clean both, by actual filename.
+        let dest = control
+            .as_ref()
+            .map(|c| c.dest.clone())
+            .unwrap_or_else(|| PathBuf::from(entry_path.clone().unwrap_or_default()));
+        let mut errors: Vec<String> = Vec::new();
+        let mut public_deleted: Option<PathBuf> = None;
+        for artifact in download_artifacts(&dest, entry_path.as_deref()) {
+            let is_dir = artifact.is_dir();
+            let res = if is_dir {
+                tokio::fs::remove_dir_all(&artifact).await
+            } else {
+                tokio::fs::remove_file(&artifact).await
+            };
+            match res {
+                Ok(()) => {
+                    if entry_path.as_deref() == Some(artifact.to_string_lossy().as_ref()) {
+                        public_deleted = Some(artifact);
+                    }
+                }
+                // Already gone is success; anything else is a
+                // real failure the user must see and can retry.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!(
+                    "Couldn't delete {}: {}",
+                    artifact
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    plain_failed_status(&format!("Failed: {e}")).trim_start_matches("Failed: ")
+                )),
             }
+        }
+        if !errors.is_empty() {
+            // Keep the entry + control so delete can be retried;
+            // removing them would orphan the leftover files.
+            if let Some(c) = control {
+                state.download_controls.lock().await.insert(id.clone(), c);
+            }
+            persist_downloads(&state.downloads, &state.download_controls).await;
+            refresh_download_service(&app, &state.downloads).await;
+            return Err(errors.join("; "));
+        }
+        if let Some(public) = public_deleted {
+            notify_media_deleted(&app, &public).await;
         }
     }
     {
         let mut list = state.downloads.lock().await;
-        // After publishing, entry.path is the public Download/Playora
-        // file while the control still points at staging — delete both.
-        if delete_file {
-            if let Some(entry) = list.iter().find(|d| d.id == id) {
-                let _ = tokio::fs::remove_file(&entry.path).await;
-            }
-        }
         list.retain(|d| d.id != id);
     }
     persist_downloads(&state.downloads, &state.download_controls).await;
@@ -4699,4 +4820,45 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod delete_contract_tests {
+    use super::download_artifacts;
+
+    #[test]
+    fn artifacts_found_by_actual_filename() {
+        let dir = std::env::temp_dir().join(format!("playora-delete-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".Show - S01E01.torrent-part")).unwrap();
+        for name in [
+            "Show - S01E01.mkv",
+            "Show - S01E01.mp4.part",
+            "Show - S01E01.mp4.part.json",
+            "Show - S01E01.srt",
+            "Other - S01E01.mkv",
+            "Show - S01E02.mkv",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let dest = dir.join("Show - S01E01.mp4");
+        let artifacts = download_artifacts(&dest, None);
+        let names: Vec<String> = artifacts
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        for expected in [
+            "Show - S01E01.mp4",
+            "Show - S01E01.mkv",
+            "Show - S01E01.mp4.part",
+            "Show - S01E01.mp4.part.json",
+            "Show - S01E01.srt",
+            ".Show - S01E01.torrent-part",
+        ] {
+            assert!(names.iter().any(|n| n == expected), "{names:?}");
+        }
+        assert!(!names.iter().any(|n| n.starts_with("Other")));
+        assert!(!names.iter().any(|n| n.contains("S01E02")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
