@@ -3318,7 +3318,7 @@ async fn notify_media_deleted(app: &tauri::AppHandle, path: &PathBuf) {
         })
         .await;
         if let Ok(Err(e)) = joined {
-            log::warn!("MediaStore delete notify failed: {e}");
+            eprintln!("MediaStore delete notify failed: {e}");
         }
     }
     #[cfg(not(target_os = "android"))]
