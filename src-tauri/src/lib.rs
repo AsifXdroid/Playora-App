@@ -194,7 +194,7 @@ async fn persist_downloads(
     let persisted: Vec<PersistedDownload> = items
         .into_iter()
         .filter_map(|item| {
-            ctrls.get(&item.id).map(|c| PersistedDownload {
+            ctrls.get(item.id.as_str()).map(|c| PersistedDownload {
                 item,
                 req: c.req.clone(),
                 dest: c.dest.to_string_lossy().into_owned(),
@@ -817,7 +817,7 @@ async fn get_episode_streams(
             let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
             let pinned = cfg
                 .provider_pins
-                .get(&pin_key(title, year_num, media))
+                .get(pin_key(title, year_num, media).as_str())
                 .copied();
             let enabled = enabled_providers(&cfg);
             // Live progress for the inline status line (§4): the trigger
@@ -1007,7 +1007,7 @@ async fn clear_provider_pin(
         let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
         let key = pin_key(&title, year_num, media);
         config::update(|cfg| {
-            cfg.provider_pins.remove(&key);
+            cfg.provider_pins.remove(key.as_str());
         });
     })
     .await
@@ -1025,7 +1025,7 @@ async fn get_provider_pin(
         let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
         let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
         cfg.provider_pins
-            .get(&pin_key(&title, year_num, media))
+            .get(pin_key(&title, year_num, media).as_str())
             .map(|k| k.cache_key().to_string())
     })
     .await
@@ -1285,7 +1285,8 @@ async fn play_media(
             flat_headers.push(v.clone());
         }
         let mut quality_opts: Vec<serde_json::Value> = Vec::new();
-        let mut seen_labels = std::collections::HashSet::new();
+        let mut seen_labels: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         if let Some(all_rels) = req.all_releases.as_ref() {
             for rel in all_rels {
                 if rel.provider == ProviderKind::FourKHdHub || rel.provider.is_wp_index() {
@@ -1506,7 +1507,8 @@ async fn play_media(
             };
 
             let mut quality_opts: Vec<serde_json::Value> = Vec::new();
-            let mut seen_labels = std::collections::HashSet::new();
+            let mut seen_labels: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
             if let Some(all_rels) = req.all_releases.as_ref() {
                 for rel in all_rels {
                     if rel.provider == ProviderKind::FourKHdHub || rel.provider.is_wp_index() || rel.is_torrent() {
@@ -2917,7 +2919,7 @@ async fn start_download(
             .iter()
             .find(|d| {
                 d.path == dest_str
-                    || ctrls.get(&d.id).is_some_and(|c| {
+                    || ctrls.get(d.id.as_str()).is_some_and(|c| {
                         c.dest.to_string_lossy() == dest_str
                             || same_download_identity(
                                 &d.title, d.season, d.episode, Some(&c.req.release),
@@ -2999,7 +3001,7 @@ async fn start_download(
     // request (a fallback retry may be a different source for the same
     // file). The old worker must fully exit before its replacement
     // touches the same partial files — same rule as retry_download.
-    let old_control = state.download_controls.lock().await.get(&dl_id).cloned();
+    let old_control = state.download_controls.lock().await.get(dl_id.as_str()).cloned();
     if let Some(old) = old_control {
         old.await_exit().await;
     }
@@ -3340,7 +3342,7 @@ async fn delete_download(
         let list = state.downloads.lock().await;
         list.iter().find(|d| d.id == id).map(|d| d.path.clone())
     };
-    let control = state.download_controls.lock().await.remove(&id);
+    let control = state.download_controls.lock().await.remove(id.as_str());
     if let Some(c) = &control {
         c.cancel.store(true, Ordering::SeqCst);
         c.await_exit().await;
@@ -3775,7 +3777,7 @@ async fn add_tv_playlist(url: String) -> Result<usize, String> {
     let count = channels.len();
 
     let mut playlists = load_tv_playlists();
-    if !playlists.contains(&trimmed) {
+    if !playlists.iter().any(|x: &String| x.as_str() == trimmed.as_str()) {
         playlists.push(trimmed);
         if let Some(path) = config::tv_path() {
             if let Some(parent) = path.parent() {
