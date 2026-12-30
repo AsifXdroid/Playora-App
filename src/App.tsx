@@ -88,7 +88,7 @@ import { HomeScreen } from './redesign/screens/HomeScreen'
 import { LibraryScreen } from './redesign/screens/LibraryScreen'
 import { SavedScreen } from './redesign/screens/SavedScreen'
 import { SettingsScreen } from './redesign/screens/SettingsScreen'
-import { bestRelease, isHindi, parseRuntimeMinutes, qualityRank, rankReleases, runtimeScoreOpts, withoutPreviews } from './redesign/smartPick'
+import { bestRelease, fallbackCandidates, isHindi, parseRuntimeMinutes, preferredLanguageLabel, qualityRank, rankReleases, runtimeScoreOpts, withoutPreviews } from './redesign/smartPick'
 import {
   loadSourcePrefs,
   prefOfRelease,
@@ -139,8 +139,302 @@ function loadSnapshot(key: string): CatalogItem[] {
 const DEAD_TITLES_KEY = 'playora-dead-titles-v1'
 const DEAD_TITLES_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
+// Canonical title identity (Phase 4): base|year|type|season|part,
+// mirroring the backend dead-title key (matcher pin_key) instead
+// of provider:subject_id — the same title from another provider
+// is the same dead title. Episodic flavour collapses to 'series'
+// (anime vs series labelling differs per provider; Saved/History
+// only know stype 1/2).
+interface CanonicalTitle {
+  base: string
+  year: string
+  episodic: boolean
+  season: string
+  part: string
+  finalSeason: boolean
+}
+
+const WORD_NUMBERS: Record<string, number> = {
+  one: 1, first: 1, two: 2, second: 2, three: 3, third: 3,
+  four: 4, fourth: 4, five: 5, fifth: 5, six: 6, sixth: 6,
+  seven: 7, seventh: 7, eight: 8, eighth: 8, nine: 9, ninth: 9,
+  ten: 10, tenth: 10, eleven: 11, eleventh: 11, twelve: 12, twelfth: 12,
+}
+const RELEASE_TAGS = new Set([
+  'cam', 'hdcam', 'hdrip', 'webrip', 'webdl', 'bluray', 'brrip', 'dvdrip',
+  'hdts', 'telesync', 'telecine', 'predvd', 'dvdscr', 'hdtv', 'hd', 'sd',
+  '4k', 'uhd', '2160p', '1440p', '1080p', '720p', '576p', '480p', '360p',
+  '240p', 'hindi', 'english', 'tamil', 'telugu', 'kannada', 'malayalam',
+  'bengali', 'marathi', 'punjabi', 'gujarati', 'urdu', 'dubbed', 'dub',
+  'subbed', 'subs', 'sub', 'esub', 'esubs', 'audio', 'multi', 'dual',
+  'org', 'original',
+])
+
+function smallNumber(token: string): number | null {
+  if (/^\d{1,2}$/.test(token)) {
+    const n = Number(token)
+    return n >= 1 && n <= 50 ? n : null
+  }
+  const ordinal = token.match(/^(\d{1,2})(?:st|nd|rd|th)$/)
+  if (ordinal) return Number(ordinal[1])
+  const roman: Record<string, number> = {
+    i: 1, ii: 2, iii: 3, iv: 4, v: 5, vi: 6, vii: 7, viii: 8, ix: 9, x: 10,
+  }
+  return roman[token] ?? WORD_NUMBERS[token] ?? null
+}
+
+function parseCanonicalTitle(
+  title: string,
+  year: string | null | undefined,
+  episodic: boolean,
+): CanonicalTitle {
+  // Strip leading bracket tag blocks: "[Hindi] King", "(2026) King".
+  let raw = title.trim()
+  for (;;) {
+    const m = raw.match(/^[[(【]([^\])】]*)[\])】]\s*/)
+    if (!m) break
+    const inner = m[1].toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+    if (!inner.every((t) => RELEASE_TAGS.has(t) || /^[12]\d{3}$/.test(t))) break
+    raw = raw.slice(m[0].length)
+  }
+  const tokens = raw
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .split(/[^a-z0-9\u0080-\uffff]+/)
+    .filter(Boolean)
+  while (tokens.length > 1 && ['the', 'a', 'an'].includes(tokens[0])) tokens.shift()
+  let season = ''
+  let part = ''
+  let finalSeason = false
+  let parsedYear = ''
+  const yearOf = (t: string) => (/^[12]\d{3}$/.test(t) ? t : '')
+  // Prefix tags / year (never a lone title word).
+  while (tokens.length >= 2) {
+    if (yearOf(tokens[0])) {
+      parsedYear = parsedYear || tokens[0]
+      tokens.shift()
+    } else if (
+      ['cam', 'hdcam', 'hdts', 'telesync', 'telecine', 'hdrip', 'webrip',
+       'webdl', 'bluray', '2160p', '1080p', '720p', '480p', '4k', 'uhd'].includes(tokens[0])
+    ) {
+      tokens.shift()
+    } else break
+  }
+  // Season-at-front: "Season 2 X", "S02 X", "2nd Season X", "Final Season X".
+  if (tokens.length >= 3) {
+    if (tokens[0] === 'season' && tokens[1] === 'final') {
+      finalSeason = true
+      tokens.splice(0, 2)
+    } else if (tokens[0] === 'season' && smallNumber(tokens[1]) !== null) {
+      season = String(smallNumber(tokens[1]))
+      tokens.splice(0, 2)
+    } else if (tokens[0] === 'final' && tokens[1] === 'season') {
+      finalSeason = true
+      tokens.splice(0, 2)
+    } else if (tokens[1] === 'season' && smallNumber(tokens[0]) !== null) {
+      season = String(smallNumber(tokens[0]))
+      tokens.splice(0, 2)
+    } else if (/^s\d{1,2}$/.test(tokens[0])) {
+      season = String(Number(tokens[0].slice(1)))
+      tokens.shift()
+    }
+  }
+  // Suffix forms, mirroring the backend parser.
+  for (;;) {
+    if (tokens.length < 2) break
+    const last = tokens[tokens.length - 1]
+    const prev = tokens[tokens.length - 2]
+    if (yearOf(last)) {
+      parsedYear = parsedYear || last
+      tokens.pop()
+    } else if (prev === 'season' && last === 'final') {
+      finalSeason = true
+      tokens.splice(-2)
+    } else if (prev === 'season' && smallNumber(last) !== null) {
+      season = season || String(smallNumber(last))
+      tokens.splice(-2)
+    } else if (last === 'season' && prev === 'final') {
+      finalSeason = true
+      tokens.splice(-2)
+    } else if (last === 'season' && smallNumber(prev) !== null) {
+      season = season || String(smallNumber(prev))
+      tokens.splice(-2)
+    } else if (/^s\d{1,2}(e\d{1,4})?$/.test(last)) {
+      season = season || String(Number(last.match(/^s(\d+)/)![1]))
+      tokens.pop()
+    } else if (
+      episodic &&
+      ['part', 'cour', 'volume', 'vol'].includes(prev) &&
+      smallNumber(last) !== null
+    ) {
+      part = part || String(smallNumber(last))
+      tokens.splice(-2)
+    } else if (
+      episodic &&
+      ['part', 'cour'].includes(last) &&
+      smallNumber(prev) !== null
+    ) {
+      part = part || String(smallNumber(prev))
+      tokens.splice(-2)
+    } else if (
+      tokens.length >= 3 &&
+      [
+        'directors cut', 'director cut', 'extended cut', 'extended edition',
+        'special edition', 'anniversary edition', 'ultimate cut',
+        'theatrical cut', 'imax edition', 'web dl', 'dual audio',
+        'multi audio', 'hindi dubbed', 'hindi dub', 'english dubbed',
+        'english dub', 'english sub',
+      ].includes(`${prev} ${last}`)
+    ) {
+      tokens.splice(-2)
+    } else if (['the', 'a', 'an'].includes(last)) {
+      tokens.pop()
+    } else if (
+      RELEASE_TAGS.has(last) ||
+      ['unrated', 'remastered', 'imax', 'extended', 'theatrical'].includes(last)
+    ) {
+      tokens.pop()
+    } else break
+  }
+  const yearMatch = (year ?? '').match(/[12]\d{3}/)
+  return {
+    base: tokens.join(' '),
+    year: yearMatch ? yearMatch[0] : parsedYear,
+    episodic,
+    season,
+    part,
+    finalSeason,
+  }
+}
+
+function canonicalKey(c: CanonicalTitle): string {
+  const key = `${c.base}|${c.year}|${c.episodic ? 'series' : 'movie'}|s${c.season}|p${c.part}`
+  return c.finalSeason ? `${key}|f1` : key
+}
+
+/** Same canonical title; a missing year on either side does not
+ *  disprove identity, a known different year does (unless the
+ *  guarded ±1 catalog rule applies — see dedupeCatalog). */
+function canonicalMatches(a: CanonicalTitle, b: CanonicalTitle): boolean {
+  return (
+    a.base !== '' &&
+    a.base === b.base &&
+    a.episodic === b.episodic &&
+    a.season === b.season &&
+    a.part === b.part &&
+    a.finalSeason === b.finalSeason &&
+    (!a.year || !b.year || a.year === b.year)
+  )
+}
+
+function catalogCanonical(item: CatalogItem): CanonicalTitle {
+  return parseCanonicalTitle(item.title, item.year, item.media_type !== 'movie')
+}
+
 function deadTitleKey(item: CatalogItem): string {
-  return `${item.id.provider}:${item.id.value}`
+  return canonicalKey(catalogCanonical(item))
+}
+
+/** Dead check incl. legacy provider:subject_id keys from before
+ *  the canonical key, and yearless-card matching. */
+function isDeadTitle(dead: Record<string, number>, item: CatalogItem): boolean {
+  if (dead[deadTitleKey(item)] || dead[`${item.id.provider}:${item.id.value}`]) return true
+  const c = catalogCanonical(item)
+  // A dead base show also hides its season-pack cards.
+  if (c.season && Number(c.season) >= 2) {
+    const baseKey = canonicalKey({ ...c, season: '' })
+    const s1Key = canonicalKey({ ...c, season: '1' })
+    if (dead[baseKey] || dead[s1Key]) return true
+  }
+  if (c.year) return false
+  return Object.keys(dead).some((key) => {
+    const f = key.split('|')
+    return (
+      f.length >= 5 &&
+      f[0] === c.base &&
+      f[2] === (c.episodic ? 'series' : 'movie') &&
+      f[3] === `s${c.season}` &&
+      f[4] === `p${c.part}`
+    )
+  })
+}
+
+function favoriteCanonical(fav: FavoriteItem): CanonicalTitle {
+  return parseCanonicalTitle(fav.title, fav.release_year, fav.stype === 2)
+}
+
+function historyCanonical(h: UiHistoryItem): CanonicalTitle {
+  return parseCanonicalTitle(h.title, h.release_year, h.stype === 2)
+}
+
+/** Saved dedupe by canonical identity (Phase 4): the same title
+ *  saved from two providers is one row; newest save wins. */
+function dedupeFavorites(favs: FavoriteItem[]): FavoriteItem[] {
+  const out: FavoriteItem[] = []
+  for (const fav of favs) {
+    const c = favoriteCanonical(fav)
+    const i = out.findIndex((x) => canonicalMatches(favoriteCanonical(x), c))
+    if (i < 0) out.push(fav)
+    else if (fav.added_at > out[i].added_at) out[i] = fav
+  }
+  return out
+}
+
+/** History dedupe by canonical identity + episode: progress for
+ *  the same episode from two providers is one row, latest wins. */
+function dedupeHistory(items: UiHistoryItem[]): UiHistoryItem[] {
+  const out: UiHistoryItem[] = []
+  for (const h of items) {
+    const c = historyCanonical(h)
+    const i = out.findIndex(
+      (x) =>
+        x.season === h.season &&
+        x.episode === h.episode &&
+        canonicalMatches(historyCanonical(x), c),
+    )
+    if (i < 0) out.push(h)
+    else if (h.timestamp > out[i].timestamp) out[i] = h
+  }
+  return out
+}
+
+/** Release identity across providers: magnet infohash (+file
+ *  index), else normalised filename + size. */
+function releaseIdentityKey(rel: Release): string {
+  for (const mirror of rel.mirrors ?? []) {
+    const m = mirror.resolver_url.match(/btih:([a-z0-9]+)/i)
+    if (m) return `hash:${m[1].toLowerCase()}:${rel.file_idx ?? ''}`
+  }
+  const name = rel.filename.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+  return `file:${name}:${rel.size_bytes ?? 0}`
+}
+
+function dedupeReleases(releases: Release[]): Release[] {
+  const seen = new Set<string>()
+  return releases.filter((rel) => {
+    const key = releaseIdentityKey(rel)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+/** Alternatives dedupe (Phase 4): the same release offered by
+ *  two providers appears once, under the first provider. */
+function dedupeAlternatives(cands: SwitchCandidate[]): SwitchCandidate[] {
+  const seen = new Set<string>()
+  const out: SwitchCandidate[] = []
+  for (const cand of cands) {
+    const releases = cand.releases.filter((rel) => {
+      const key = releaseIdentityKey(rel)
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+    if (releases.length > 0) out.push({ ...cand, releases })
+  }
+  return out
 }
 
 function loadDeadTitles(): Record<string, number> {
@@ -253,6 +547,18 @@ interface PlayInternalOpts {
   manualPick?: boolean
   /** new/advance = fresh session; fallback = same episode, keep attempts. */
   sessionMode?: 'new' | 'advance' | 'fallback'
+  /** Chip shown in the player (e.g. switch + language change). */
+  notice?: string
+}
+
+/** Visible switch message with language (user, 2026-12-30): never
+ *  silently lose Hindi — say what language the new source has. */
+function switchMessage(failed: Release, next: Release): string {
+  const lang = preferredLanguageLabel(next)
+  const base = `Switched to ${providerLabel(next.provider)} · ${lang}`
+  return isHindi(failed) && lang !== 'Hindi'
+    ? `${base} (Hindi not available there)`
+    : base
 }
 
 export default function App() {
@@ -287,10 +593,10 @@ export default function App() {
 
   // Catalog & Browse state (seeded from localStorage snapshots for instant first frame)
   const [browseItems, setBrowseItems] = useState<CatalogItem[]>(() =>
-    loadSnapshot(BROWSE_SNAPSHOT_KEY).filter((i) => !loadDeadTitles()[deadTitleKey(i)]),
+    loadSnapshot(BROWSE_SNAPSHOT_KEY).filter((i) => !isDeadTitle(loadDeadTitles(), i)),
   )
   const [animeItems, setAnimeItems] = useState<CatalogItem[]>(() =>
-    loadSnapshot(ANIME_SNAPSHOT_KEY).filter((i) => !loadDeadTitles()[deadTitleKey(i)]),
+    loadSnapshot(ANIME_SNAPSHOT_KEY).filter((i) => !isDeadTitle(loadDeadTitles(), i)),
   )
   const [browseFilter, setBrowseFilter] = useState<BrowseFilter>('all')
   const [browsePage, setBrowsePage] = useState(1)
@@ -382,22 +688,27 @@ export default function App() {
     deadTitlesRef.current = next
     setDeadTitles(next)
     saveDeadTitles(next)
-    const drop = (items: CatalogItem[]) => items.filter((i) => deadTitleKey(i) !== key)
+    const drop = (items: CatalogItem[]) =>
+      items.filter((i) => !canonicalMatches(catalogCanonical(i), catalogCanonical(item)))
     setBrowseItems(drop)
     setAnimeItems(drop)
     setSearchResults(drop)
     // Saved row hides too; the favourite itself is not deleted.
     setFavorites((favs) =>
-      favs.filter((f) => !(f.provider === item.id.provider && f.subject_id === item.id.value)),
+      favs.filter((f) => !canonicalMatches(favoriteCanonical(f), catalogCanonical(item))),
     )
   }, [])
   const withoutDead = useCallback(
-    (items: CatalogItem[]) => items.filter((i) => !deadTitlesRef.current[deadTitleKey(i)]),
+    (items: CatalogItem[]) => items.filter((i) => !isDeadTitle(deadTitlesRef.current, i)),
     [],
   )
   const withoutDeadFavs = useCallback(
     (favs: FavoriteItem[]) =>
-      favs.filter((f) => !deadTitlesRef.current[`${f.provider}:${f.subject_id}`]),
+      favs.filter(
+        (f) =>
+          !deadTitlesRef.current[canonicalKey(favoriteCanonical(f))] &&
+          !deadTitlesRef.current[`${f.provider}:${f.subject_id}`],
+      ),
     [],
   )
   // Manual source preference (2026-12-29): his own provider/quality/
@@ -551,8 +862,8 @@ export default function App() {
       getDownloads().catch(() => [] as UiDownloadItem[]),
       getDownloadedLibrary().catch(() => [] as LocalMediaFile[]),
     ])
-    setFavorites(withoutDeadFavs(favs))
-    setHistory(hist)
+    setFavorites(dedupeFavorites(withoutDeadFavs(favs)))
+    setHistory(dedupeHistory(hist))
     applyDownloads(dls)
     setLocalFiles(locals)
   }, [inTauri, applyDownloads, withoutDeadFavs])
@@ -953,7 +1264,7 @@ export default function App() {
                 if (i >= 0) merged[i] = clean
                 else merged.push(clean)
               }
-              return merged
+              return dedupeAlternatives(merged)
             })
           })
           .catch(() => {
@@ -985,6 +1296,10 @@ export default function App() {
         const cleanRes = { ...res, releases: withoutPreviews(res.releases) }
         streamsVerdict =
           cleanRes.releases.length > 0 ||
+          // Ask-band match with a full copy: alive, never dead.
+          (res.pending_candidate
+            ? withoutPreviews(res.pending_candidate.releases).length > 0
+            : false) ||
           (res.alternatives ?? []).some((a) => withoutPreviews(a.releases).length > 0)
             ? 'alive'
             : res.no_provider &&
@@ -1003,7 +1318,7 @@ export default function App() {
               if (clean.releases.length === 0) continue
               if (!merged.some((x) => x.provider === clean.provider)) merged.push(clean)
             }
-            return merged
+            return dedupeAlternatives(merged)
           })
         }
         setSwitchNote(null)
@@ -1212,8 +1527,9 @@ export default function App() {
               !isMagnetUrl(releaseBestUrl(r)) &&
               qualityRank(r.quality) > 0 &&
               qualityRank(r.quality) < bestQ &&
-              // Same language: never silently jump Hindi -> English.
-              isHindi(r) === isHindi(release),
+              // Same shown language (Hindi/English/Original):
+              // never silently jump language on upgrade.
+              preferredLanguageLabel(r) === preferredLanguageLabel(release),
           )
         if (!instant) return false
         const onWifi = await isWifiConnected().catch(() => false)
@@ -1282,7 +1598,7 @@ export default function App() {
               direct_url: info.stream_url,
               subtitle_url: subUrl ?? info.subtitle_url,
               resume_seconds: Math.floor(position),
-              notice: `Upgraded · ${bestReleaseRef.quality ?? 'Best'}`,
+              notice: `Upgraded · ${bestReleaseRef.quality ?? 'Best'} · ${preferredLanguageLabel(bestReleaseRef)}`,
             })
             // Duration guard: different cut (CAM vs WEB, recap,
             // logos) would land seconds off — swap back to the
@@ -1339,6 +1655,7 @@ export default function App() {
               release: null,
               direct_url: info.stream_url,
               subtitle_url: subUrl ?? info.subtitle_url,
+              notice: opts.notice ?? null,
             })
             onLaunched()
             return true
@@ -1397,12 +1714,12 @@ export default function App() {
             .catch((err) => {
               if (gen !== torrentGenRef.current) return
               clearTorrentUi(false)
-              const next = rankReleases(allReleases(), {
+              const next = fallbackCandidates(allReleases(), release, {
                 hasCaptions: (activeStreams?.subtitles.length ?? 0) > 0,
                 ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)),
               }).find((r) => !playTriedRef.current.has(`${r.release.provider}:${r.release.filename}`))
               if (next) {
-                showToast(`Switched to ${providerLabel(next.release.provider)}`)
+                showToast(switchMessage(release, next.release))
                 void handlePlayRef.current?.(next.release)
               } else {
                 showToast(String(err))
@@ -1422,21 +1739,26 @@ export default function App() {
           release,
           direct_url: null,
           subtitle_url: subUrl,
+          notice: opts.notice ?? null,
         })
         onLaunched()
         return true
       } catch (e) {
         // Never a dead error: fall back to the next working source.
-        const next = rankReleases(allReleases(), {
+        const next = fallbackCandidates(allReleases(), release, {
           hasCaptions: (activeStreams?.subtitles.length ?? 0) > 0,
           ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)),
         }).find((r) => !playTriedRef.current.has(`${r.release.provider}:${r.release.filename}`))
         if (next && playTriedRef.current.size < 5) {
+          const msg = switchMessage(release, next.release)
           if (!inPlayer) {
-            showToast(`Switched to ${providerLabel(next.release.provider)}`)
-            setSwitchNote(`Switched to ${providerLabel(next.release.provider)}`)
+            showToast(msg)
+            setSwitchNote(msg)
           }
-          return (await playInternalRef.current?.(next.release, opts)) ?? false
+          return (
+            (await playInternalRef.current?.(next.release, { ...opts, notice: msg })) ??
+            false
+          )
         }
         if (!inPlayer) showToast(String(e))
         return false
@@ -1615,7 +1937,7 @@ export default function App() {
               if (i >= 0) merged[i] = a
               else merged.push(a)
             }
-            return merged
+            return dedupeAlternatives(merged)
           })
         })
       }
@@ -1660,8 +1982,12 @@ export default function App() {
         if (clean.releases.length === 0) continue
         if (!alts.some((x) => x.provider === clean.provider)) alts.push(clean)
       }
-      const pool = [...(res?.releases ?? []), ...alts.flatMap((a) => a.releases)]
-      return { res, alts, pool }
+      const dedupedAlts = dedupeAlternatives(alts)
+      const pool = dedupeReleases([
+        ...(res?.releases ?? []),
+        ...dedupedAlts.flatMap((a) => a.releases),
+      ])
+      return { res, alts: dedupedAlts, pool }
     },
     [selectedItem, details, loadStreams, settings?.auto_switch, sourcePrefs],
   )
@@ -1754,9 +2080,22 @@ export default function App() {
           (r) => !playTriedRef.current.has(`${r.provider}:${r.filename}`),
         )
         const prefChoice = preferredFor(untried, target.season, target.episode)
+        // Playback-failure fallback: same provider first, then
+        // Hindi > English > original (user, 2026-12-30) — an HDHub
+        // Hindi failure must try other Hindi copies before a
+        // Japanese torrent.
+        const triedKeys = [...playTriedRef.current]
+        const failedRelease = sameEpisode
+          ? pool.find(
+              (r) => `${r.provider}:${r.filename}` === triedKeys[triedKeys.length - 1],
+            )
+          : undefined
+        const scoreOpts = { hasCaptions: (res?.subtitles.length ?? 0) > 0, ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)) }
         const best =
           prefChoice?.release ??
-          bestRelease(untried, { hasCaptions: (res?.subtitles.length ?? 0) > 0, ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)) })
+          (failedRelease
+            ? (fallbackCandidates(untried, failedRelease, scoreOpts)[0]?.release ?? null)
+            : bestRelease(untried, scoreOpts))
         if (!best) throw new Error('no-source')
         const subtitle = res?.subtitles[0]?.url ?? null
         setSelectedSubtitleUrl(subtitle)
@@ -1773,6 +2112,10 @@ export default function App() {
           autoPicked: true,
           manualPick: Boolean(prefChoice),
           sessionMode: sameEpisode ? 'fallback' : 'advance',
+          notice:
+            failedRelease && best !== prefChoice?.release
+              ? switchMessage(failedRelease, best)
+              : undefined,
         })
         if (!ok) throw new Error('launch-failed')
         session.pendingTarget = null
@@ -1986,12 +2329,12 @@ export default function App() {
     try {
       const added = await toggleFavorite(details.id.provider, details)
       const favs = await getFavorites()
-      setFavorites(favs)
+      setFavorites(dedupeFavorites(withoutDeadFavs(favs)))
       showToast(added ? 'Saved to Library' : 'Removed from Library')
     } catch (e) {
       showToast(String(e))
     }
-  }, [details, inTauri, showToast])
+  }, [details, inTauri, showToast, withoutDeadFavs])
 
   // Download confirmed from the options sheet (slide-to-download).
   // Instant add: the sheet has already closed; the current episode's
@@ -2410,7 +2753,7 @@ export default function App() {
               if (!inTauri) return
               void getMediaDetails(fav.provider as ProviderKind, fav.subject_id)
                 .then((d) => toggleFavorite(d.id.provider, d))
-                .then(() => getFavorites().then(setFavorites))
+                .then(() => getFavorites().then((favs) => setFavorites(dedupeFavorites(withoutDeadFavs(favs)))))
                 .then(() => showToast('Removed from Saved'))
                 .catch((e) => showToast(String(e)))
             }}
@@ -2445,7 +2788,7 @@ export default function App() {
                 .then((d) => toggleFavorite(d.id.provider, d))
                 .then((added) =>
                   getFavorites().then((favs) => {
-                    setFavorites(favs)
+                    setFavorites(dedupeFavorites(withoutDeadFavs(favs)))
                     showToast(added ? 'Saved' : 'Removed from Saved')
                   }),
                 )
@@ -2480,7 +2823,7 @@ export default function App() {
                 ),
               )
               void removeHistoryItem(h.provider, h.subject_id, h.season, h.episode)
-                .then(() => getHistory().then(setHistory))
+                .then(() => getHistory().then((hist) => setHistory(dedupeHistory(hist))))
                 .catch((e) => showToast(String(e)))
             }}
             onPauseDownload={(id) => {
@@ -2735,14 +3078,62 @@ export default function App() {
   )
 }
 
+/** Load-more dedupe by canonical identity (Phase 4: was
+ *  provider:subject_id only, so the same title from another
+ *  provider duplicated on append). Exact provider id, shared
+ *  canonical ID, or canonical title match (guarded ±1 year on an
+ *  exact base, part must agree) merges into the first card,
+ *  keeping its poster/year and unioning alt titles/IDs. */
 function dedupeCatalog(items: CatalogItem[]): CatalogItem[] {
-  const seen = new Set<string>()
   const out: CatalogItem[] = []
+  const sameIdentity = (a: CatalogItem, b: CatalogItem): boolean => {
+    if (a.id.provider === b.id.provider && a.id.value === b.id.value) return true
+    if ((a.media_type !== 'movie') !== (b.media_type !== 'movie')) return false
+    const ca = catalogCanonical(a)
+    const cb = catalogCanonical(b)
+    if (ca.part !== cb.part) return false
+    const aIds = a.ids ?? {}
+    const bIds = b.ids ?? {}
+    const sharedId = (Object.keys(aIds) as (keyof typeof aIds)[]).some(
+      (k) => aIds[k] && aIds[k] === bIds[k],
+    )
+    if (sharedId) return true
+    if (canonicalMatches(ca, cb)) return true
+    // Season packs of one show are one card; guarded ±1 year on
+    // an exact base (part already checked equal above).
+    return (
+      ca.base !== '' &&
+      ca.base === cb.base &&
+      ca.finalSeason === cb.finalSeason &&
+      (!ca.year ||
+        !cb.year ||
+        ca.year === cb.year ||
+        Math.abs(Number(ca.year) - Number(cb.year)) === 1)
+    )
+  }
   for (const item of items) {
-    const key = `${item.id.provider}:${item.id.value}`
-    if (!seen.has(key)) {
-      seen.add(key)
+    const i = out.findIndex((x) => sameIdentity(x, item))
+    if (i < 0) {
       out.push(item)
+      continue
+    }
+    const kept = out[i]
+    const altTitles = [...(kept.alt_titles ?? [])]
+    for (const name of [item.title, ...(item.alt_titles ?? [])]) {
+      if (
+        name.toLowerCase() !== kept.title.toLowerCase() &&
+        !altTitles.some((t) => t.toLowerCase() === name.toLowerCase())
+      ) {
+        altTitles.push(name)
+      }
+    }
+    out[i] = {
+      ...kept,
+      poster_url: kept.poster_url ?? item.poster_url,
+      year: kept.year ?? item.year,
+      season_count: kept.season_count ?? item.season_count,
+      alt_titles: altTitles,
+      ids: { ...(item.ids ?? {}), ...(kept.ids ?? {}) },
     }
   }
   return out
