@@ -16,15 +16,24 @@ pub enum ProviderKind {
     Addons,
     #[serde(rename = "dramachi")]
     Dramachi,
+    #[serde(rename = "moviesdrive")]
+    MoviesDrive,
+    #[serde(rename = "hdhub4u")]
+    HdHub4u,
+    #[serde(rename = "uhdmovies")]
+    UhdMovies,
 }
 
 impl ProviderKind {
-    pub const ENABLED: [Self; 5] = [
+    pub const ENABLED: [Self; 8] = [
         Self::MovieBox,
         Self::FourKHdHub,
         Self::Dramachi,
         Self::BdixCircleFtp,
         Self::BdixDhakaFlix,
+        Self::MoviesDrive,
+        Self::HdHub4u,
+        Self::UhdMovies,
     ];
 
     pub const fn cache_key(self) -> &'static str {
@@ -35,6 +44,9 @@ impl ProviderKind {
             Self::BdixDhakaFlix => "bdix_dhakaflix",
             Self::Addons => "addons",
             Self::Dramachi => "dramachi",
+            Self::MoviesDrive => "moviesdrive",
+            Self::HdHub4u => "hdhub4u",
+            Self::UhdMovies => "uhdmovies",
         }
     }
 
@@ -46,6 +58,9 @@ impl ProviderKind {
             Self::BdixDhakaFlix => "DhakaFlix (BDIX)",
             Self::Addons => "Addons",
             Self::Dramachi => "Dramachi",
+            Self::MoviesDrive => "MoviesDrive",
+            Self::HdHub4u => "HDHub4U",
+            Self::UhdMovies => "UHDMovies",
         }
     }
 
@@ -57,8 +72,17 @@ impl ProviderKind {
             "bdix_dhakaflix" | "dhakaflix (bdix)" => Some(Self::BdixDhakaFlix),
             "addons" | "addon" => Some(Self::Addons),
             "dramachi" => Some(Self::Dramachi),
+            "moviesdrive" => Some(Self::MoviesDrive),
+            "hdhub4u" => Some(Self::HdHub4u),
+            "uhdmovies" => Some(Self::UhdMovies),
             _ => None,
         }
+    }
+
+    /// WordPress download-index providers whose mirrors need
+    /// resolver extraction before playback/download.
+    pub const fn is_wp_index(self) -> bool {
+        matches!(self, Self::MoviesDrive | Self::HdHub4u | Self::UhdMovies)
     }
 
     pub const fn is_bdix(self) -> bool {
@@ -313,6 +337,9 @@ impl Release {
                 ProviderKind::BdixDhakaFlix => "DhakaFlix",
                 ProviderKind::Addons => "Addon",
                 ProviderKind::Dramachi => "Dramachi",
+                ProviderKind::MoviesDrive => "MoviesDrive",
+                ProviderKind::HdHub4u => "HDHub4U",
+                ProviderKind::UhdMovies => "UHDMovies",
                 ProviderKind::MovieBox => "Direct",
             })
     }

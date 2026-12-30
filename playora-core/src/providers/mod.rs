@@ -7,6 +7,7 @@ pub mod models;
 pub mod moviebox;
 pub mod serde_helpers;
 pub mod tv;
+pub mod wordpress;
 
 pub use tv as m3u;
 
