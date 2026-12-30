@@ -40,8 +40,6 @@ pub async fn resolve(
         .error_for_status()?
         .text()
         .await?;
-    let resolver = Html::parse_document(&resolver_html);
-
     let mut candidates = extract_script_pixeldrain_urls(&resolver_html)
         .into_iter()
         .map(|url| {
@@ -52,7 +50,10 @@ pub async fn resolve(
             )
         })
         .collect::<Vec<_>>();
-    candidates.extend(
+    // Sync scope: Html is non-Send; extract owned candidates and
+    // drop it here so this future stays Send.
+    candidates.extend({
+        let resolver = Html::parse_document(&resolver_html);
         resolver
             .select(&SEL_LINKS)
             .filter_map(|node| {
@@ -72,8 +73,8 @@ pub async fn resolve(
                     (score(&url, &label, intent), url, clean_label(&label))
                 })
             })
-            .collect::<Vec<_>>(),
-    );
+            .collect::<Vec<_>>()
+    });
     candidates.sort_by_key(|candidate| candidate.0);
     let mut resolved = candidates
         .into_iter()
