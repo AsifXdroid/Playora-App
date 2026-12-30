@@ -163,8 +163,6 @@ impl CircleFtpClient {
             ("telugu", "Telugu"),
             ("malayalam", "Malayalam"),
             ("korean", "Korean"),
-            ("dual audio", "Dual Audio"),
-            ("multi audio", "Multi Audio"),
         ]
         .iter()
         .find(|(k, _)| t_lower.contains(k))
