@@ -2374,8 +2374,10 @@ impl PlayoraService {
         year: Option<i32>,
         media_type: MediaType,
         provider: ProviderKind,
+        season: usize,
+        episode: usize,
     ) -> bool {
-        let key = negative_cache_key(title, year, media_type, provider);
+        let key = negative_cache_key(title, year, media_type, provider, season, episode);
         let mut guard = match self.negative_cache.lock() {
             Ok(g) => g,
             Err(_) => return false,
@@ -2396,12 +2398,14 @@ impl PlayoraService {
         year: Option<i32>,
         media_type: MediaType,
         provider: ProviderKind,
+        season: usize,
+        episode: usize,
     ) {
         if let Ok(mut guard) = self.negative_cache.lock() {
             guard.retain(|_, t| t.elapsed() <= NEGATIVE_CACHE_TTL);
             cap_map(&mut guard, 511, |t| -(t.elapsed().as_secs() as i64));
             guard.insert(
-                negative_cache_key(title, year, media_type, provider),
+                negative_cache_key(title, year, media_type, provider, season, episode),
                 Instant::now(),
             );
         }
@@ -2688,7 +2692,7 @@ impl PlayoraService {
             // Title-level no-match — the one case the negative
             // cache records, and only when the name set is final.
             if store_negative {
-                self.store_negative(title, year, media_type, provider);
+                self.store_negative(title, year, media_type, provider, season, episode);
             }
             return Ok(ProviderAttempt::ProvenNone);
         }
@@ -2977,7 +2981,7 @@ impl PlayoraService {
                 if checked.contains(p) {
                     return false;
                 }
-                if self.negative_cached(title, year, media_type, *p) {
+                if self.negative_cached(title, year, media_type, *p, season, episode) {
                     checked.push(*p);
                     skipped_negative_cache = true;
                     return false;
@@ -3239,7 +3243,7 @@ impl PlayoraService {
                 continue;
             }
             seen.push(provider);
-            if self.negative_cached(title, year, media_type, provider) {
+            if self.negative_cached(title, year, media_type, provider, season, episode) {
                 // Recently proven no-match: counts as checked for the
                 // sheet, but a dead verdict needs fresh answers.
                 skipped_negative_cache = true;
@@ -3434,7 +3438,7 @@ impl PlayoraService {
                             // misses are proven. Record negatives
                             // now that the name set is final.
                             for provider in missed_none.drain(..) {
-                                self.store_negative(title, year, media_type, provider);
+                                self.store_negative(title, year, media_type, provider, season, episode);
                             }
                             unreachable.extend(missed_err.drain(..));
                             missed_preview.clear();
