@@ -80,15 +80,28 @@ pub async fn aggregate_streams_for_ids_mapped(
     let mut tasks = FuturesUnordered::new();
 
     for addon in stream_addons {
-        let picked_id = if addon.id_prefixes.is_empty() {
-            candidate_ids[0].clone()
+        // Query every candidate ID namespace this addon declares
+        // (Phase 4: was one picked ID — a Torrentio-style addon
+        // answering both tt and kitsu was only asked one, and
+        // the other namespace's streams never appeared). IDs are
+        // identity-verified upstream and releases dedupe by
+        // hash/URL below, so asking both is safe. Bounded at 3.
+        let picked_ids: Vec<String> = if addon.id_prefixes.is_empty() {
+            vec![candidate_ids[0].clone()]
         } else {
-            candidate_ids
+            let matching: Vec<String> = candidate_ids
                 .iter()
-                .find(|cid| addon.id_prefixes.iter().any(|p| cid.starts_with(p.as_str())))
+                .filter(|cid| addon.id_prefixes.iter().any(|p| cid.starts_with(p.as_str())))
+                .take(3)
                 .cloned()
-                .unwrap_or_else(|| candidate_ids[0].clone())
+                .collect();
+            if matching.is_empty() {
+                vec![candidate_ids[0].clone()]
+            } else {
+                matching
+            }
         };
+      for picked_id in picked_ids {
         let base_url = AddonClient::base_addon_url(&addon.manifest_url);
         let addon_name = addon.name.clone();
         let client_clone = client.clone();
@@ -132,6 +145,7 @@ pub async fn aggregate_streams_for_ids_mapped(
                 }
             }
         });
+      }
     }
 
     let mut all_releases = Vec::new();
