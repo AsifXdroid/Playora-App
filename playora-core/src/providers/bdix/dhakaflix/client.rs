@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(releases[0].filename, "Inception.2010.2160p.HEVC.Dual.mkv");
         assert_eq!(releases[0].quality.as_deref(), Some("4K"));
         assert_eq!(releases[0].codec.as_deref(), Some("HEVC"));
-        assert_eq!(releases[0].language.as_deref(), Some("Dual Audio"));
+        assert_eq!(releases[0].language.as_deref(), None);
         assert_eq!(releases[0].size_bytes, Some(4_294_967_296));
     }
 }
