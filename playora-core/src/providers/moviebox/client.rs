@@ -18,6 +18,14 @@ const HOST_POOL: &[&str] = &[
 ];
 
 const RETRY_STATUS_CODES: &[u16] = &[403, 406, 407, 429, 500, 502, 503, 504];
+/// Storm cap (phase 5): at most 3 hosts per request round inside
+/// a 10 s budget, each attempt capped at 4 s. Was all 7 hosts
+/// sequentially at 12 s each, and a 401/403/exhaustion invalidated
+/// the session and repeated the whole walk — up to ~28 requests
+/// for one call on mobile data.
+const MAX_HOSTS_PER_ROUND: usize = 3;
+const ROUND_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+const ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
 #[derive(thiserror::Error, Debug)]
 pub enum ScraperError {
@@ -31,6 +39,8 @@ pub enum ScraperError {
     Json(#[from] serde_json::Error),
     #[error("Missing expected token")]
     MissingToken,
+    #[error("Rate limited")]
+    RateLimited(Option<u64>),
 }
 
 #[derive(Clone)]
@@ -212,13 +222,11 @@ impl MovieBoxClient {
             .request_hosts(method, path_and_query, body, Some(&token))
             .await
         {
-            Err(ScraperError::ApiStatus(401 | 403)) => {
-                self.invalidate_session();
-                let fresh_token = self.ensure_session().await?;
-                self.request_hosts(method, path_and_query, body, Some(&fresh_token))
-                    .await
-            }
-            Err(ScraperError::HostsExhausted) => {
+            // Session invalidate ONLY on 401 (phase 5): 403 is a
+            // host block and exhaustion is a network/host problem —
+            // neither proves the token dead, and re-login + a
+            // second full host walk was the request storm.
+            Err(ScraperError::ApiStatus(401)) => {
                 self.invalidate_session();
                 let fresh_token = self.ensure_session().await?;
                 self.request_hosts(method, path_and_query, body, Some(&fresh_token))
@@ -236,9 +244,16 @@ impl MovieBoxClient {
         auth_token: Option<&str>,
     ) -> Result<Value, ScraperError> {
         let start_idx = self.active_base_idx.load(Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + ROUND_BUDGET;
         let mut backoff_ms: u64 = 50;
+        let mut last_status: Option<u16> = None;
+        let mut last_retry_after: Option<u64> = None;
 
-        for i in 0..HOST_POOL.len() {
+        for i in 0..MAX_HOSTS_PER_ROUND.min(HOST_POOL.len()) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
             if i > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                 backoff_ms = 50;
@@ -262,7 +277,9 @@ impl MovieBoxClient {
                 _ => self.client.get(&url),
             };
 
-            builder = builder.headers(headers);
+            builder = builder
+                .headers(headers)
+                .timeout(ATTEMPT_TIMEOUT.min(remaining));
             if let Some(b) = body {
                 builder = builder.body(b.to_string());
             }
@@ -271,21 +288,30 @@ impl MovieBoxClient {
                 Ok(resp) => {
                     self.absorb_x_user(resp.headers()).await;
                     let status = resp.status().as_u16();
-
+                    // 401 = token dead on every host; stop at once
+                    // so the caller re-logins once instead of
+                    // walking all hosts with a dead token.
+                    if status == 401 {
+                        return Err(ScraperError::ApiStatus(401));
+                    }
                     if RETRY_STATUS_CODES.contains(&status) {
                         log::warn!(
                             "moviebox host {idx} returned retryable status {status}: {}",
                             crate::util::sanitize_url(&url)
                         );
+                        last_status = Some(status);
                         self.active_base_idx
                             .store((idx + 1) % HOST_POOL.len(), Ordering::Relaxed);
                         if status == 429 {
-                            backoff_ms = resp
+                            last_retry_after = resp
                                 .headers()
                                 .get(reqwest::header::RETRY_AFTER)
                                 .and_then(|v| v.to_str().ok())
-                                .and_then(|v| v.parse::<u64>().ok())
-                                .map(|secs| secs.saturating_mul(1000).min(3000))
+                                .and_then(|v| v.parse::<u64>().ok());
+                            // Next host is a different host; do not
+                            // sleep out a long Retry-After here.
+                            backoff_ms = last_retry_after
+                                .map(|secs| secs.saturating_mul(1000).min(400))
                                 .unwrap_or(400);
                         }
                         continue;
@@ -295,6 +321,9 @@ impl MovieBoxClient {
 
                     match self.parse_response(resp).await {
                         Ok(val) => return Ok(val),
+                        Err(ScraperError::ApiStatus(401)) => {
+                            return Err(ScraperError::ApiStatus(401));
+                        }
                         Err(error) => {
                             log::warn!(
                                 "moviebox host {idx} parse failed: {error} [{}]",
@@ -316,8 +345,15 @@ impl MovieBoxClient {
             }
         }
 
-        log::error!("moviebox: all hosts exhausted for [redacted]");
-        Err(ScraperError::HostsExhausted)
+        log::error!("moviebox: host round exhausted for [redacted]");
+        // Surface the real class: all-429 is rate-limited (with
+        // Retry-After), all-403 is blocked — neither is a generic
+        // exhaustion, and neither invalidates the session.
+        match last_status {
+            Some(429) => Err(ScraperError::RateLimited(last_retry_after)),
+            Some(status) => Err(ScraperError::ApiStatus(status)),
+            None => Err(ScraperError::HostsExhausted),
+        }
     }
 
     async fn parse_response(&self, resp: Response) -> Result<Value, ScraperError> {
@@ -384,6 +420,13 @@ mod tests {
         assert!(client.session.read().unwrap().is_some());
         client.invalidate_session();
         assert!(client.session.read().unwrap().is_none());
+    }
+
+    #[test]
+    fn storm_cap_constants_bound_one_round() {
+        assert_eq!(MAX_HOSTS_PER_ROUND, 3);
+        assert!(ROUND_BUDGET <= std::time::Duration::from_secs(10));
+        assert!(ATTEMPT_TIMEOUT * MAX_HOSTS_PER_ROUND as u32 <= ROUND_BUDGET + ATTEMPT_TIMEOUT);
     }
 
     #[tokio::test]
