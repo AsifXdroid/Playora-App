@@ -3,6 +3,64 @@ use crate::providers::models::{
     ProviderMediaId, Release, Season, SourceMirror, SubtitleOption,
 };
 use base64::Engine;
+
+/// Language named by a MovieBox object's own fields (lanName /
+/// language / lang), normalised: named language or
+/// "Original", never multi/dual, never a subtitle phrase.
+fn language_from_fields(obj: &serde_json::Value) -> Option<String> {
+    ["lanName", "language", "lang"]
+        .iter()
+        .filter_map(|k| obj.get(k).and_then(|v| v.as_str()))
+        .find_map(crate::providers::language::normalize_language_field)
+}
+
+fn subject_id_of(obj: &serde_json::Value) -> Option<String> {
+    obj.get("subjectId")
+        .or_else(|| obj.get("id"))
+        .and_then(|v| {
+            v.as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                .or_else(|| v.as_str().map(str::to_string))
+        })
+}
+
+/// Context language for a subject payload: its own lanName, else
+/// the dubs entry for THIS subject_id (a Hindi sibling's label
+/// must never stamp the Original subject, or vice versa), else a
+/// title tag ("Movie - Hindi Dub" — cleaning strips it from the
+/// display title, so it must be captured here or it is lost).
+fn subject_context_language(data: &serde_json::Value) -> Option<String> {
+    let subject = data.get("subject").unwrap_or(data);
+    if let Some(l) = language_from_fields(subject).or_else(|| language_from_fields(data)) {
+        return Some(l);
+    }
+    let own_id = subject_id_of(subject).or_else(|| subject_id_of(data));
+    if let (Some(own), Some(dubs)) = (
+        own_id.as_deref(),
+        subject
+            .get("dubs")
+            .or_else(|| data.get("dubs"))
+            .and_then(|d| d.as_array()),
+    ) {
+        for dub in dubs {
+            if subject_id_of(dub).as_deref() == Some(own) {
+                if let Some(l) = language_from_fields(dub).or_else(|| {
+                    dub.get("title")
+                        .and_then(|t| t.as_str())
+                        .and_then(crate::providers::language::normalize_language_field)
+                }) {
+                    return Some(l);
+                }
+            }
+        }
+    }
+    let title = subject
+        .get("title")
+        .or_else(|| data.get("title"))
+        .and_then(|t| t.as_str())?;
+    crate::providers::language::title_tag_language(title)
+}
 pub fn captions_json_to_options(payload: &serde_json::Value) -> Vec<SubtitleOption> {
     let Some(captions) = payload
         .get("extCaptions")
@@ -240,16 +298,14 @@ fn subject_is_anime(s: &serde_json::Value) -> bool {
                 g.eq_ignore_ascii_case("animation") || g.eq_ignore_ascii_case("anime")
             })
         }),
-        Some(serde_json::Value::String(g)) => g
-            .split(',')
-            .any(|g| g.trim().eq_ignore_ascii_case("animation") || g.trim().eq_ignore_ascii_case("anime")),
+        Some(serde_json::Value::String(g)) => g.split(',').any(|g| {
+            g.trim().eq_ignore_ascii_case("animation") || g.trim().eq_ignore_ascii_case("anime")
+        }),
         _ => false,
     }
 }
 
-pub fn moviebox_homepage_anime_json_to_catalog(
-    payload: &serde_json::Value,
-) -> Vec<CatalogItem> {
+pub fn moviebox_homepage_anime_json_to_catalog(payload: &serde_json::Value) -> Vec<CatalogItem> {
     let (items, _) = moviebox_homepage_json_to_catalog(payload);
     // Re-walk subjects to keep only genre-verified anime, preserving
     // homepage order and dedupe from the catalog conversion.
@@ -296,6 +352,48 @@ pub fn moviebox_homepage_anime_json_to_catalog(
 pub fn moviebox_suggest_json_to_strings(payload: &serde_json::Value) -> Vec<String> {
     let items = moviebox_search_json_to_catalog(payload);
     items.into_iter().map(|item| item.title).collect()
+}
+
+fn parse_dubs(subject: &serde_json::Value) -> Vec<AudioTrackOption> {
+    let mut dubs = Vec::new();
+    if let Some(dubs_arr) = subject.get("dubs").and_then(|d| d.as_array()) {
+        for d in dubs_arr {
+            let subject_id = subject_id_of(d).unwrap_or_default();
+            let language = language_from_fields(d)
+                .or_else(|| {
+                    d.get("title")
+                        .and_then(|t| t.as_str())
+                        .and_then(crate::providers::language::normalize_language_field)
+                })
+                .unwrap_or_else(|| "Unknown".to_string());
+            let label = d
+                .get("title")
+                .or_else(|| d.get("name"))
+                .or_else(|| d.get("lanName"))
+                .and_then(|l| l.as_str())
+                .unwrap_or(&language)
+                .to_string();
+            dubs.push(AudioTrackOption {
+                subject_id,
+                language,
+                label,
+            });
+        }
+    }
+    dubs
+}
+
+/// Dub siblings from a subject details payload, for sibling
+/// fan-out (phase 2): known Hindi/English subject_ids must be
+/// stream-fetched, not only used for captions.
+pub fn moviebox_dubs_from_details_json(payload: &serde_json::Value) -> Vec<AudioTrackOption> {
+    let data = payload.get("data").unwrap_or(payload);
+    let subject = data.get("subject").unwrap_or(data);
+    let mut dubs = parse_dubs(subject);
+    if dubs.is_empty() {
+        dubs = parse_dubs(data);
+    }
+    dubs
 }
 
 pub fn moviebox_details_json_to_media_details(
@@ -457,42 +555,7 @@ pub fn moviebox_details_json_to_media_details(
         }
     }
 
-    let mut dubs = Vec::new();
-    if let Some(dubs_arr) = subject.get("dubs").and_then(|d| d.as_array()) {
-        for d in dubs_arr {
-            let subject_id = d
-                .get("subjectId")
-                .or_else(|| d.get("id"))
-                .and_then(|v| {
-                    if let Some(num) = v.as_i64() {
-                        Some(num.to_string())
-                    } else {
-                        v.as_str().map(|str_val| str_val.to_string())
-                    }
-                })
-                .unwrap_or_default();
-            let language = d
-                .get("lanName")
-                .or_else(|| d.get("language"))
-                .or_else(|| d.get("lang"))
-                .and_then(|l| l.as_str())
-                .unwrap_or("Unknown")
-                .to_string();
-            let label = d
-                .get("title")
-                .or_else(|| d.get("name"))
-                .or_else(|| d.get("lanName"))
-                .and_then(|l| l.as_str())
-                .unwrap_or(&language)
-                .to_string();
-            dubs.push(AudioTrackOption {
-                subject_id,
-                language,
-                label,
-            });
-        }
-    }
-
+    let dubs = parse_dubs(subject);
     Ok(MediaDetails {
         id: ProviderMediaId {
             provider: ProviderKind::MovieBox,
@@ -549,11 +612,10 @@ pub fn moviebox_resource_item_to_release(item: &serde_json::Value) -> Release {
         .and_then(|c| c.as_str())
         .map(|s| s.to_string());
 
-    let language = item
-        .get("language")
-        .or_else(|| item.get("lanName"))
-        .and_then(|l| l.as_str())
-        .map(|s| s.to_string());
+    // Field first (normalised, subtitle phrases dropped), then a
+    // named language in the release filename itself.
+    let language = language_from_fields(item)
+        .or_else(|| crate::providers::language::detect_language_label(&filename, false, ", "));
 
     let size_bytes = item.get("size").and_then(|s| {
         if let Some(n) = s.as_u64() {
@@ -695,7 +757,12 @@ pub fn moviebox_detector_json_to_releases(
     let Some(detectors) = data.get("resourceDetectors").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
-    let title = data.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let title = data
+        .get("title")
+        .or_else(|| data.get("subject").and_then(|s| s.get("title")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let context_language = subject_context_language(data);
 
     let mut items = Vec::new();
     for detector in detectors {
@@ -725,6 +792,9 @@ pub fn moviebox_detector_json_to_releases(
             ("codecName", "codecName"),
             ("resourceId", "resourceId"),
             ("uploadBy", "uploadBy"),
+            ("lanName", "lanName"),
+            ("language", "language"),
+            ("lang", "lang"),
         ] {
             if let Some(value) = detector.get(from) {
                 item[to] = value.clone();
@@ -751,6 +821,9 @@ pub fn moviebox_detector_json_to_releases(
         for mirror in &mut release.mirrors {
             mirror.direct_file = true;
             mirror.headers = vec![("User-Agent".to_string(), user_agent.to_string())];
+        }
+        if release.language.is_none() {
+            release.language = context_language.clone();
         }
         releases.push(release);
     }
@@ -892,6 +965,12 @@ pub fn moviebox_play_info_json_to_releases(
         .and_then(|t| t.as_str())
         .unwrap_or("MovieBox Stream");
     let title_prefix = crate::providers::moviebox::title::clean_moviebox_title(raw_title_prefix);
+    // Play-info used to hardcode language: None, destroying the
+    // Hindi label the subject carried. Capture it from the
+    // payload fields, the dubs entry for this subject, or the
+    // title tag cleaning is about to strip.
+    let context_language = subject_context_language(data)
+        .or_else(|| crate::providers::language::title_tag_language(raw_title_prefix));
     let Some(streams) = data.get("streams").and_then(|s| s.as_array()) else {
         return Vec::new();
     };
@@ -1024,7 +1103,7 @@ pub fn moviebox_play_info_json_to_releases(
                 filename,
                 quality: Some(res_label),
                 codec: codec.clone(),
-                language: None,
+                language: language_from_fields(stream).or_else(|| context_language.clone()),
                 size_bytes: scaled_size,
                 season: if season > 0 { Some(season) } else { None },
                 episode: if episode > 0 { Some(episode) } else { None },
@@ -1429,6 +1508,69 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "Cookie" && v.contains("CloudFront-Policy="))
         );
+    }
+
+    #[test]
+    fn play_info_and_detector_propagate_language() {
+        // lanName on play-info payload stamps every release.
+        let payload = json!({"data": {
+            "title": "Sample Movie",
+            "lanName": "Hindi",
+            "streams": [{"id": "1", "format": "MP4", "resolutions": "720",
+                "url": "https://cdn.example.com/movie.mp4"}]
+        }});
+        let releases = moviebox_play_info_json_to_releases(&payload, 0, 0, "UA");
+        assert_eq!(releases[0].language.as_deref(), Some("Hindi"));
+
+        // Title tag that cleaning strips is captured, not lost.
+        let payload = json!({"data": {
+            "title": "Sample Movie - Hindi Dub",
+            "streams": [{"id": "1", "format": "MP4", "resolutions": "720",
+                "url": "https://cdn.example.com/movie.mp4"}]
+        }});
+        let releases = moviebox_play_info_json_to_releases(&payload, 0, 0, "UA");
+        assert_eq!(releases[0].language.as_deref(), Some("Hindi"));
+        assert!(!releases[0].filename.contains("Hindi Dub"));
+
+        // Title words alone never stamp.
+        let payload = json!({"data": {
+            "title": "Hindi Medium",
+            "streams": [{"id": "1", "format": "MP4", "resolutions": "720",
+                "url": "https://cdn.example.com/movie.mp4"}]
+        }});
+        let releases = moviebox_play_info_json_to_releases(&payload, 0, 0, "UA");
+        assert_eq!(releases[0].language, None);
+
+        // Detector: dubs entry for THIS subject stamps; the Hindi
+        // sibling's label must not leak onto the Original subject.
+        let details = json!({"data": {
+            "subject": {"subjectId": "500", "title": "Money Heist",
+                "dubs": [
+                    {"subjectId": "500", "lanName": "Original"},
+                    {"subjectId": "501", "lanName": "Hindi"}
+                ]},
+            "title": "Money Heist",
+            "resourceDetectors": [
+                {"downloadUrl": "https://cdn.example.com/a.mp4", "resourceId": "r1",
+                 "resourceLink": "https://source.example/x-720P"}
+            ]
+        }});
+        let releases = moviebox_detector_json_to_releases(&details, 0, 0, "UA");
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].language.as_deref(), Some("Original"));
+
+        // Resource item: subtitle field is not audio; filename
+        // named language is.
+        let rel = moviebox_resource_item_to_release(&json!({
+            "fileName": "Movie.2024.1080p.WEB", "language": "ENG SUB",
+            "resourceLink": "https://cdn.example.com/m.mp4", "se": 0, "ep": 0
+        }));
+        assert_eq!(rel.language, None);
+        let rel = moviebox_resource_item_to_release(&json!({
+            "fileName": "Movie.2024.Hindi.1080p.WEB",
+            "resourceLink": "https://cdn.example.com/m.mp4", "se": 0, "ep": 0
+        }));
+        assert_eq!(rel.language.as_deref(), Some("Hindi"));
     }
 
     #[test]
