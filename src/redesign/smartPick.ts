@@ -19,41 +19,226 @@ export function qualityRank(quality: string | null | undefined): number {
   return 0
 }
 
-function languageTokens(release: Release): Set<string> {
-  return new Set(
-    `${release.language ?? ''} ${release.filename}`
-      .toLowerCase()
-      .split(/[^a-z]+/)
-      .filter(Boolean),
+// --- Audio-language signals (phase 1) -------------------------------
+// Backend `language` is authoritative when it names a language (or
+// Original): the filename is never re-parsed over it, so a title
+// word cannot invent Hindi/English and a real backend Hindi cannot
+// be lost. Filename fallback only when backend said nothing/vague
+// (multi/dual name no language): subtitle phrases are scrubbed
+// ("ENG SUB" is not English audio), title words are subtracted
+// (known title sequence + title-region guard + known bigrams:
+// Hindi Medium / Johnny English / English Vinglish), [HI] and
+// Hinglish count as Hindi, JAP as Japanese. Bare flag emoji do
+// NOT count here — addons only, where the backend already stamped
+// the label. Hindi > English > Original, strict; no multi/dual
+// labels ever.
+
+const SUB_WORDS = new Set(['sub', 'subs', 'subtitle', 'subtitles', 'subbed', 'subtitled'])
+const LANG_TOKENS = new Set([
+  'hindi', 'hin', 'hinglish', 'english', 'eng', 'tamil', 'tam', 'telugu', 'tel',
+  'kannada', 'kan', 'malayalam', 'mal', 'bengali', 'bangla', 'marathi',
+  'punjabi', 'pun', 'gujarati', 'guj', 'urdu', 'urd', 'japanese', 'jap', 'jpn',
+  'korean', 'kor', 'chinese', 'mandarin', 'cantonese', 'spanish', 'french',
+  'german', 'italian', 'portuguese', 'russian', 'arabic', 'turkish', 'thai',
+  'indonesian', 'vietnamese', 'polish', 'dutch', 'swedish', 'danish',
+  'norwegian', 'finnish',
+])
+const TITLE_BIGRAMS: [string, string][] = [
+  ['hindi', 'medium'],
+  ['johnny', 'english'],
+  ['english', 'vinglish'],
+]
+
+function rawTokens(text: string): string[] {
+  return text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+}
+
+/** Tokens with subtitle-language phrases and title bigrams removed. */
+function scrubbedTokens(text: string): string[] {
+  const positioned = [...text.toLowerCase().matchAll(/[a-z0-9]+/g)].map((m) => ({
+    tok: m[0],
+    at: m.index ?? 0,
+  }))
+  const toks = positioned.map((p) => p.tok)
+  const drop = new Set<number>()
+  toks.forEach((t, i) => {
+    if (
+      (t.endsWith('sub') && t.length > 3 && LANG_TOKENS.has(t.slice(0, -3))) ||
+      (t.startsWith('sub') && t.length > 3 && LANG_TOKENS.has(t.slice(3)))
+    ) {
+      drop.add(i)
+      return
+    }
+    if (SUB_WORDS.has(t)) {
+      drop.add(i)
+      if (i > 0 && (LANG_TOKENS.has(toks[i - 1]) || toks[i - 1] === 'hi')) drop.add(i - 1)
+      // "Subtitles: English" / leading "[SUB] ENG": the following
+      // language is the subtitle language. "English Sub Hindi Dub"
+      // keeps Hindi — no colon, not leading.
+      const between =
+        i + 1 < toks.length
+          ? text.slice(positioned[i].at + t.length, positioned[i + 1].at)
+          : ''
+      if (
+        i + 1 < toks.length &&
+        (LANG_TOKENS.has(toks[i + 1]) || toks[i + 1] === 'hi') &&
+        (i === 0 || /[:=]/.test(between))
+      ) {
+        drop.add(i + 1)
+      }
+    }
+  })
+  for (const [a, b] of TITLE_BIGRAMS) {
+    for (let i = 0; i + 1 < toks.length; i++) {
+      if (toks[i] === a && toks[i + 1] === b) {
+        drop.add(LANG_TOKENS.has(a) ? i : i + 1)
+      }
+    }
+  }
+  return toks.filter((_, i) => !drop.has(i))
+}
+
+function bracketHi(text: string): boolean {
+  return /\[(hi)\]|\(hi\)|\{hi\}/i.test(text)
+}
+
+function tokensToLangSet(toks: string[], bracketedHi: boolean): Set<string> {
+  const set = new Set(toks)
+  if (bracketedHi && set.has('hi')) set.add('hindi')
+  // "hi DUB" tag shape.
+  for (let i = 0; i + 1 < toks.length; i++) {
+    if (toks[i] === 'hi' && ['dub', 'dubbed', 'audio'].includes(toks[i + 1])) {
+      set.add('hindi')
+    }
+  }
+  if (set.has('hinglish') || set.has('hin')) set.add('hindi')
+  if (set.has('eng')) set.add('english')
+  if (set.has('jap') || set.has('jpn')) set.add('japanese')
+  return set
+}
+
+/** Authoritative backend language set, or null when the backend
+ *  said nothing / only a vague multi/dual claim. */
+function backendLanguageSet(release: Release): Set<string> | null {
+  const raw = (release.language ?? '').trim()
+  if (!raw) return null
+  const set = tokensToLangSet(scrubbedTokens(raw), bracketHi(raw))
+  const named = [...set].some((t) => LANG_TOKENS.has(t))
+  if (named || set.has('original') || set.has('orig')) return set
+  return null
+}
+
+const MARKER_TOKENS = new Set([
+  '480p', '720p', '1080p', '2160p', '4k', 'uhd', 'web', 'webdl', 'bluray',
+  'brrip', 'hdrip', 'hdtc', 'cam', 'hevc', 'x264', 'x265', 'h264', 'h265',
+  'season', 'episode', 'complete', 'nf', 'amzn', 'dsnp', 'hmax',
+])
+
+function isMarker(tok: string): boolean {
+  return (
+    MARKER_TOKENS.has(tok) ||
+    /^s\d{1,2}e\d{1,3}$/.test(tok) ||
+    /^s\d{1,2}$/.test(tok) ||
+    /^(19|20)\d{2}$/.test(tok)
   )
+}
+
+/** Filename language set with title words subtracted. */
+function filenameLanguageSet(release: Release, title?: string | null): Set<string> {
+  let toks = scrubbedTokens(release.filename)
+  // Subtract the known title sequence once: "Hindi Medium 2017
+  // Hindi Dub" keeps only the tag Hindi.
+  if (title) {
+    const titleToks = rawTokens(title)
+    if (titleToks.length > 0 && titleToks.length <= toks.length) {
+      outer: for (let i = 0; i + titleToks.length <= toks.length; i++) {
+        for (let j = 0; j < titleToks.length; j++) {
+          if (toks[i + j] !== titleToks[j]) continue outer
+        }
+        toks = [...toks.slice(0, i), ...toks.slice(i + titleToks.length)]
+        break
+      }
+    }
+  }
+  // Title-region guard: a language word before the first release
+  // marker, followed by another title word, is part of the title
+  // ("The English Patient 1996"), not audio. A language word right
+  // before a marker or a dub/audio tag is a tag ("Movie Hindi
+  // 1080p", "Hindi Dubbed …") and stays.
+  const firstMarker = toks.findIndex(isMarker)
+  const bracketed = new Set(
+    [...release.filename.matchAll(/[[({]([^\])}]*)[\])}]/g)].flatMap((m) =>
+      rawTokens(m[1]),
+    ),
+  )
+  const kept = toks.filter((tok, i) => {
+    if (!LANG_TOKENS.has(tok) || bracketed.has(tok)) return true
+    if (firstMarker !== -1 && i > firstMarker) return true
+    const next = toks[i + 1]
+    if (!next || isMarker(next)) return true
+    if (['dub', 'dubbed', 'audio'].includes(next)) return true
+    if (LANG_TOKENS.has(next)) return true
+    // Followed by a plain title word inside the title region.
+    return firstMarker === -1 ? i === toks.length - 1 : false
+  })
+  return tokensToLangSet(kept, bracketHi(release.filename))
+}
+
+function languageSet(release: Release, title?: string | null): Set<string> {
+  return backendLanguageSet(release) ?? filenameLanguageSet(release, title)
 }
 
 /** Hindi only when actually named — "Multi/Dual Audio" claims name
  *  no language and must never imply Hindi (user, 2026-12-30). */
-export function isHindi(release: Release): boolean {
-  const t = languageTokens(release)
-  return t.has('hindi') || t.has('hin')
+export function isHindi(release: Release, title?: string | null): boolean {
+  return languageSet(release, title).has('hindi')
 }
 
-export function isEnglish(release: Release): boolean {
-  const t = languageTokens(release)
-  return t.has('english') || t.has('eng')
+export function isEnglish(release: Release, title?: string | null): boolean {
+  return languageSet(release, title).has('english')
 }
 
 /** The one language shown for a release (user rule, 2026-12-30):
  *  Hindi if present, else English, else original audio. Multi/dual
  *  labels are never shown. */
-export function preferredLanguageLabel(release: Release): 'Hindi' | 'English' | 'Original' {
-  if (isHindi(release)) return 'Hindi'
-  if (isEnglish(release)) return 'English'
+export function preferredLanguageLabel(
+  release: Release,
+  title?: string | null,
+): 'Hindi' | 'English' | 'Original' {
+  if (isHindi(release, title)) return 'Hindi'
+  if (isEnglish(release, title)) return 'English'
   return 'Original'
+}
+
+/** Conditional Hindi grace for Next/prefetch (phase 6): how long
+ *  to wait for pending alternatives before playing what streams
+ *  already gave. Best non-Hindi + no manual pick = ~2.5 s, so a
+ *  late Hindi provider wins over starting English and switching
+ *  language mid-episode (Hindi > English > Original, strict).
+ *  Hindi Best already in hand, or the manual pick already
+ *  resolved in the pool, = immediate. A manual preference that
+ *  has not resolved yet keeps its longer wait — the manual pick
+ *  may live in alternatives and manual always wins. Nothing
+ *  playable yet = the long wait. Late alternatives still merge
+ *  into the pool either way (phase 3). */
+export function hindiGraceMs(opts: {
+  hasPlayable: boolean
+  manualResolved: boolean
+  hasManualPreference: boolean
+  bestIsHindi: boolean
+}): number {
+  if (!opts.hasPlayable) return 8000
+  if (opts.manualResolved) return 0
+  if (opts.hasManualPreference) return 4000
+  if (opts.bestIsHindi) return 0
+  return 2500
 }
 
 /** Language preference tier: Hindi > English > original. A dead
  *  torrent (0 seeders) sinks below every playable tier — a Hindi
  *  label on a dead torrent must not become Best. */
-export function languageTier(release: Release): number {
-  const tier = isHindi(release) ? 0 : isEnglish(release) ? 1 : 2
+export function languageTier(release: Release, title?: string | null): number {
+  const tier = isHindi(release, title) ? 0 : isEnglish(release, title) ? 1 : 2
   const deadTorrent = isTorrentRelease(release) && (release.seeders ?? 0) <= 0
   return deadTorrent ? tier + 3 : tier
 }
@@ -110,6 +295,9 @@ export interface ScoreOptions {
   runtimeMinutes?: number | null
   /** Episode (vs movie) — runtime default when metadata has none. */
   isEpisode?: boolean
+  /** Clean title, subtracted from filenames before language
+   *  matching so title words are never read as audio. */
+  title?: string | null
 }
 
 /** Parse metadata duration strings ("1h 32m", "23m", "92 min", "1:32:00"). */
@@ -143,8 +331,8 @@ export function scoreRelease(release: Release, opts: ScoreOptions = {}): number 
   // Language order Hindi > English > original (user, 2026-12-30)
   // is enforced as a tier in rankReleases; bonuses keep the same
   // order inside fallback scoring.
-  if (isHindi(release)) score += 40
-  else if (isEnglish(release)) score += 15
+  if (isHindi(release, opts.title)) score += 40
+  else if (isEnglish(release, opts.title)) score += 15
   else if (
     opts.preferredLanguage &&
     (release.language ?? '').toLowerCase().includes(opts.preferredLanguage.toLowerCase())
@@ -259,14 +447,14 @@ export function rankReleases(releases: Release[], opts: ScoreOptions = {}): Rank
   const bestDirectQ = new Map<number, number>()
   for (const r of pool) {
     if (isTorrentRelease(r)) continue
-    const t = languageTier(r)
+    const t = languageTier(r, opts.title)
     bestDirectQ.set(t, Math.max(bestDirectQ.get(t) ?? 0, qualityRank(r.quality)))
   }
   const playClass = (r: Release): number => {
     if (!isTorrentRelease(r)) return 0
     const seeders = r.seeders ?? 0
     if (seeders <= 0) return 3
-    const directQ = bestDirectQ.get(languageTier(r))
+    const directQ = bestDirectQ.get(languageTier(r, opts.title))
     const clearlyBetter =
       directQ !== undefined &&
       qualityRank(r.quality) >= directQ + 2 &&
@@ -285,7 +473,7 @@ export function rankReleases(releases: Release[], opts: ScoreOptions = {}): Rank
     }))
     .sort(
       (a, b) =>
-        languageTier(a.release) - languageTier(b.release) ||
+        languageTier(a.release, opts.title) - languageTier(b.release, opts.title) ||
         a.playClass - b.playClass ||
         b.score - a.score,
     )
@@ -315,7 +503,7 @@ export function fallbackCandidates(
 ): RankedRelease[] {
   const sorted = rankReleases(releases, opts).sort(
     (a, b) =>
-      languageTier(a.release) - languageTier(b.release) ||
+      languageTier(a.release, opts.title) - languageTier(b.release, opts.title) ||
       a.playClass - b.playClass ||
       Number(b.release.provider === failed.provider) -
         Number(a.release.provider === failed.provider) ||
@@ -328,14 +516,14 @@ export function fallbackCandidates(
   const others = sorted.filter((r) => r.release.provider !== failed.provider)
   if (same.length <= 2 || others.length === 0) return sorted
   const head = sorted.filter(
-    (r) => languageTier(r.release) === languageTier(sorted[0].release),
+    (r) => languageTier(r.release, opts.title) === languageTier(sorted[0].release, opts.title),
   )
   const headSame = head.filter((r) => r.release.provider === failed.provider)
   if (headSame.length <= 2) return sorted
   const deferred = headSame.slice(2)
   const kept = sorted.filter((r) => !deferred.includes(r))
   const insertAt = kept.findIndex(
-    (r) => languageTier(r.release) > languageTier(sorted[0].release),
+    (r) => languageTier(r.release, opts.title) > languageTier(sorted[0].release, opts.title),
   )
   if (insertAt === -1) return [...kept, ...deferred]
   return [...kept.slice(0, insertAt), ...deferred, ...kept.slice(insertAt)]
