@@ -705,7 +705,23 @@ impl DramachiClient {
                         }
                         Err(err) => {
                             log::warn!("failed to resolve Dramachi stream for fid {ep_fid}: {err}");
-                            None
+                            // Marker release = getFile failed;
+                            // all-fail must be CouldntCheck below,
+                            // never Ok(empty) proven-none (§1).
+                            Some(Release {
+                                provider: ProviderKind::Dramachi,
+                                filename: String::new(),
+                                quality: None,
+                                codec: None,
+                                language: None,
+                                size_bytes: None,
+                                season: None,
+                                episode: None,
+                                mirrors: vec![],
+                                resource_id: None,
+                                file_idx: None,
+                                seeders: None,
+                            })
                         }
                     }
                 }
@@ -718,6 +734,13 @@ impl DramachiClient {
             .flatten()
             .collect();
 
+        let had_file_failure = releases.iter().any(|r| r.mirrors.is_empty());
+        releases.retain(|r| !r.mirrors.is_empty());
+        if releases.is_empty() && had_file_failure {
+            return Err(DramachiError::Parsing(
+                "all Dramachi getFile resolutions failed".to_string(),
+            ));
+        }
         releases.sort_by_key(|r| std::cmp::Reverse(r.resolution_i64()));
 
         Ok(releases)
