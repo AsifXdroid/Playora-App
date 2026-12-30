@@ -23,6 +23,42 @@ use std::sync::{Arc, LazyLock, Mutex};
 const DOMAINS_JSON: &str =
     "https://raw.githubusercontent.com/phisher98/TVVVV/refs/heads/main/domains.json";
 
+/// domains.json cached 4 h, shared by all WP providers. It was
+/// fetched on EVERY bases() call (every search variant/details/
+/// streams), eating the race budget on mobile data (2026-12-30).
+static DOMAINS_CACHE: LazyLock<Mutex<Option<(std::time::Instant, serde_json::Value)>>> =
+    LazyLock::new(|| Mutex::new(None));
+/// Single-flight guard + last failed fetch (negative cache 10 min):
+/// every concurrent caller used to re-fetch on expiry (§5).
+static DOMAINS_FETCH_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+static DOMAINS_LAST_FAIL: LazyLock<Mutex<Option<std::time::Instant>>> =
+    LazyLock::new(|| Mutex::new(None));
+/// Per-domain cooldown after 403/429: a blocked domain was re-hit
+/// on every call forever (§5). 5 min, then it may race again.
+static DOMAIN_COOLDOWN: LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn domain_on_cooldown(base: &Url) -> bool {
+    let Some(host) = base.host_str() else { return false };
+    DOMAIN_COOLDOWN
+        .lock()
+        .ok()
+        .and_then(|lock| lock.get(host).copied())
+        .is_some_and(|until| std::time::Instant::now() < until)
+}
+
+fn cool_down_domain(base: &Url) {
+    if let Some(host) = base.host_str()
+        && let Ok(mut lock) = DOMAIN_COOLDOWN.lock()
+    {
+        lock.insert(
+            host.to_string(),
+            std::time::Instant::now() + std::time::Duration::from_secs(300),
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct WpSpec {
     pub kind: ProviderKind,
@@ -52,7 +88,12 @@ pub const HDHUB4U: WpSpec = WpSpec {
     domains_key: "HDHUB4u",
     env_var: "MOVIEBOX_HDHUB4U_URL",
     brand: "hdhub4u",
-    bases: &["https://new19.hdhub4u.cl/", "https://hdhub4u.tv/"],
+    bases: &[
+        "https://hdhub4u.md/",
+        "https://hdhub4u.fans/",
+        "https://hdhub4u.eco/",
+        "https://new19.hdhub4u.cl/",
+    ],
 };
 
 pub const UHDMOVIES: WpSpec = WpSpec {
@@ -62,9 +103,12 @@ pub const UHDMOVIES: WpSpec = WpSpec {
     env_var: "MOVIEBOX_UHDMOVIES_URL",
     brand: "uhdmovies",
     bases: &[
-        "https://uhdmovies.forum/",
-        "https://uhdmovies.my/",
         "https://uhdmovies.ceo/",
+        "https://uhdmovies.my/",
+        "https://uhdmovies.email/",
+        "https://uhdmovies.beauty/",
+        "https://uhdmovies.autos/",
+        "https://uhdmovies.forum/",
     ],
 };
 
@@ -78,6 +122,41 @@ pub enum WpError {
     Parse(String),
     #[error("no playable mirrors: {0}")]
     NoPlayableMirror(String),
+    /// HTTP 403/401 — domain blocked/challenged, rotate domain.
+    #[error("blocked: {0}")]
+    Blocked(String),
+    /// HTTP 429 — back off, retry later.
+    #[error("rate limited")]
+    RateLimited(Option<u64>),
+    /// HTTP 5xx — gateway/origin down, transient.
+    #[error("gateway error: {0}")]
+    Gateway(String),
+}
+
+impl WpError {
+    /// Worth one retry round after a short backoff: timeouts,
+    /// connect failures, gateway 5xx. Blocked/rate-limited/parse
+    /// are not — retrying them instantly only hammers the domain.
+    fn is_transient(&self) -> bool {
+        match self {
+            WpError::Gateway(_) => true,
+            WpError::Network(e) => e.is_timeout() || e.is_connect() || e.is_request(),
+            _ => false,
+        }
+    }
+}
+
+/// Classify an HTTP status into a provider error, so 403 (rotate
+/// domain), 429 (back off) and 5xx (transient gateway) are never
+/// collapsed into one opaque "network" (reliability, 2026-12-30).
+fn classify_status(status: reqwest::StatusCode, retry_after: Option<u64>) -> Option<WpError> {
+    match status.as_u16() {
+        200..=299 => None,
+        401 | 403 => Some(WpError::Blocked(format!("HTTP {status}"))),
+        429 => Some(WpError::RateLimited(retry_after)),
+        500..=599 => Some(WpError::Gateway(format!("HTTP {status}"))),
+        _ => Some(WpError::Parse(format!("HTTP {status}"))),
+    }
 }
 
 impl From<WpError> for ProviderError {
@@ -87,6 +166,9 @@ impl From<WpError> for ProviderError {
             WpError::InvalidUrl(u) => ProviderError::Parsing(format!("Invalid URL: {u}")),
             WpError::Parse(p) => ProviderError::Parsing(p),
             WpError::NoPlayableMirror(m) => ProviderError::Unavailable(m),
+            WpError::Blocked(m) => ProviderError::Unavailable(format!("Blocked ({m})")),
+            WpError::RateLimited(secs) => ProviderError::RateLimited(secs),
+            WpError::Gateway(m) => ProviderError::Unavailable(format!("Gateway ({m})")),
         }
     }
 }
@@ -163,14 +245,79 @@ impl WpClient {
         {
             push(base.as_str(), &mut out);
         }
-        if let Ok(resp) = self
-            .client
-            .get(DOMAINS_JSON)
-            .timeout(std::time::Duration::from_secs(4))
-            .send()
-            .await
-            && let Ok(text) = resp.text().await
-            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+        let cached_json = {
+            let fresh = DOMAINS_CACHE.lock().ok().and_then(|lock| {
+                lock.as_ref()
+                    .filter(|(ts, _)| ts.elapsed() < std::time::Duration::from_secs(4 * 3600))
+                    .map(|(_, v)| v.clone())
+            });
+            match fresh {
+                Some(v) => Some(v),
+                None => {
+                    // Single-flight: one caller fetches, the rest
+                    // wait and reuse. Stale-if-error: an expired
+                    // cached copy beats no domain at all. Failed
+                    // fetch is negative-cached 10 min.
+                    let _guard = DOMAINS_FETCH_LOCK.lock().await;
+                    let fresh = DOMAINS_CACHE.lock().ok().and_then(|lock| {
+                        lock.as_ref()
+                            .filter(|(ts, _)| {
+                                ts.elapsed() < std::time::Duration::from_secs(4 * 3600)
+                            })
+                            .map(|(_, v)| v.clone())
+                    });
+                    if let Some(v) = fresh {
+                        Some(v)
+                    } else {
+                        let recently_failed = DOMAINS_LAST_FAIL
+                            .lock()
+                            .ok()
+                            .and_then(|lock| *lock)
+                            .is_some_and(|ts| {
+                                ts.elapsed() < std::time::Duration::from_secs(600)
+                            });
+                        let fetched = if recently_failed {
+                            None
+                        } else {
+                            async {
+                                let resp = self
+                                    .client
+                                    .get(DOMAINS_JSON)
+                                    .timeout(std::time::Duration::from_secs(3))
+                                    .send()
+                                    .await
+                                    .ok()?;
+                                let text = resp.text().await.ok()?;
+                                serde_json::from_str::<serde_json::Value>(&text).ok()
+                            }
+                            .await
+                        };
+                        match fetched {
+                            Some(v) => {
+                                if let Ok(mut lock) = DOMAINS_CACHE.lock() {
+                                    *lock =
+                                        Some((std::time::Instant::now(), v.clone()));
+                                }
+                                Some(v)
+                            }
+                            None => {
+                                if !recently_failed
+                                    && let Ok(mut lock) = DOMAINS_LAST_FAIL.lock()
+                                {
+                                    *lock = Some(std::time::Instant::now());
+                                }
+                                // Stale-if-error.
+                                DOMAINS_CACHE
+                                    .lock()
+                                    .ok()
+                                    .and_then(|lock| lock.as_ref().map(|(_, v)| v.clone()))
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(json) = &cached_json
             && let Some(raw) = json.get(self.spec.domains_key).and_then(|v| v.as_str())
             && Url::parse(raw)
                 .ok()
@@ -186,7 +333,20 @@ impl WpClient {
     }
 
     async fn fetch_text(&self, url: Url) -> Result<String, WpError> {
-        let response = self.client.get(url).send().await?.error_for_status()?;
+        let response = self
+            .client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(7))
+            .send()
+            .await?;
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        if let Some(err) = classify_status(response.status(), retry_after) {
+            return Err(err);
+        }
         read_limited_text(response, 4 * 1024 * 1024).await
     }
 
@@ -197,65 +357,158 @@ impl WpClient {
     where
         F: Fn(&Url) -> Option<Url>,
     {
-        let mut last_err: Option<WpError> = None;
-        for base in self.bases().await {
-            let Some(url) = make_url(&base) else { continue };
-            match self.fetch_text(url).await {
-                Ok(text) => {
-                    if let Ok(mut lock) = self.working_base.lock() {
-                        *lock = Some(base.clone());
-                    }
-                    return Ok((base, text));
-                }
-                Err(e) => last_err = Some(e),
+        self.fetch_via_bases_validated(make_url, |_| true).await
+    }
+
+    /// Bases race in parallel (was sequential: one dead/blocked
+    /// domain ate the whole provider budget — UHDMovies
+    /// "couldn't check" on every title, 2026-12-30). First
+    /// *validated* success wins; a gateway/parked page returning
+    /// 200 must not count as the catalog (HDHub4U "no sources"
+    /// on every title was a gateway page parsed as empty).
+    async fn fetch_via_bases_validated<F, V>(
+        &self,
+        make_url: F,
+        validate: V,
+    ) -> Result<(Url, String), WpError>
+    where
+        F: Fn(&Url) -> Option<Url>,
+        V: Fn(&str) -> bool,
+    {
+        use futures::stream::{FuturesUnordered, StreamExt};
+        // One retry round with backoff when every base failed
+        // transiently (timeout/connect/gateway): a bad network
+        // moment must not read as "couldn't check" forever.
+        // Blocked/rate-limited/parse failures never retry here.
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
             }
+            let mut futs = FuturesUnordered::new();
+            let all_bases = self.bases().await;
+            let live_bases: Vec<Url> = all_bases
+                .iter()
+                .filter(|b| !domain_on_cooldown(b))
+                .cloned()
+                .collect();
+            // All on cooldown: race them anyway rather than
+            // reporting unreachable without trying.
+            let race_bases = if live_bases.is_empty() { all_bases } else { live_bases };
+            for base in race_bases {
+                let Some(url) = make_url(&base) else { continue };
+                let client = self.clone();
+                futs.push(async move {
+                    let res = client.fetch_text(url).await;
+                    (base, res)
+                });
+            }
+            let mut last_err: Option<WpError> = None;
+            let mut any_transient = false;
+            while let Some((base, res)) = futs.next().await {
+                match res {
+                    Ok(text) if validate(&text) => {
+                        if let Ok(mut lock) = self.working_base.lock() {
+                            *lock = Some(base.clone());
+                        }
+                        return Ok((base, text));
+                    }
+                    Ok(_) => {
+                        last_err = Some(WpError::Parse(format!(
+                            "{} returned a non-catalog page",
+                            self.spec.kind.label()
+                        )));
+                    }
+                    Err(e) => {
+                        if matches!(e, WpError::Blocked(_) | WpError::RateLimited(_)) {
+                            cool_down_domain(&base);
+                        }
+                        any_transient |= e.is_transient();
+                        last_err = Some(e);
+                    }
+                }
+            }
+            let err = last_err.unwrap_or_else(|| {
+                WpError::NoPlayableMirror(format!("{} unreachable", self.spec.kind.label()))
+            });
+            if attempt == 0 && any_transient {
+                continue;
+            }
+            return Err(err);
         }
-        Err(last_err.unwrap_or_else(|| {
-            WpError::NoPlayableMirror(format!("{} unreachable", self.spec.kind.label()))
-        }))
+        unreachable!("retry loop always returns")
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<CatalogItem>, WpError> {
         // WP REST first (fast, structured); HTML search fallback.
+        // A valid-but-empty REST list is proven-none only if the
+        // HTML catalog also answers empty; a gateway/parked page
+        // is couldn't-check, never "no sources" (2026-12-30).
         let q = query.to_string();
         let rest = self
-            .fetch_via_bases(|base| {
-                let mut url = base.join("wp-json/wp/v2/search").ok()?;
-                url.query_pairs_mut()
-                    .append_pair("search", &q)
-                    .append_pair("per_page", "20")
-                    .append_pair("_fields", "title,url,id");
-                Some(url)
-            })
+            .fetch_via_bases_validated(
+                |base| {
+                    let mut url = base.join("wp-json/wp/v2/search").ok()?;
+                    url.query_pairs_mut()
+                        .append_pair("search", &q)
+                        .append_pair("per_page", "20")
+                        .append_pair("_fields", "title,url,id");
+                    Some(url)
+                },
+                |text| {
+                    serde_json::from_str::<serde_json::Value>(text)
+                        .is_ok_and(|v| v.is_array())
+                },
+            )
             .await;
+        let mut rest_proven_empty = false;
         if let Ok((base, text)) = rest
             && let Ok(items) = parse_wp_search(self.spec.kind, &base, &text)
-            && !items.is_empty()
         {
-            return Ok(items);
+            if !items.is_empty() {
+                return Ok(items);
+            }
+            rest_proven_empty = true;
         }
-        let (base, html) = self
-            .fetch_via_bases(|base| {
-                let mut url = base.clone();
-                url.query_pairs_mut().append_pair("s", &q);
-                Some(url)
-            })
-            .await?;
-        Ok(parse_html_search(self.spec.kind, &base, &html))
+        let html_res = self
+            .fetch_via_bases_validated(
+                |base| {
+                    let mut url = base.clone();
+                    url.query_pairs_mut().append_pair("s", &q);
+                    Some(url)
+                },
+                |html| html.contains("wp-content") || html.contains("wp-json"),
+            )
+            .await;
+        match html_res {
+            Ok((base, html)) => Ok(parse_html_search(self.spec.kind, &base, &html)),
+            // REST-empty + HTML-error is CouldntCheck, not
+            // proven-empty (reliability §1): only both answering
+            // empty may feed negative cache / dead-marking.
+            Err(e) => {
+                let _ = rest_proven_empty;
+                Err(e)
+            }
+        }
     }
 
     /// Latest posts (browse feed) via WP REST posts endpoint.
     pub async fn latest(&self, page: usize) -> Result<Vec<CatalogItem>, WpError> {
         let page = page.max(1).to_string();
         let (base, text) = self
-            .fetch_via_bases(|base| {
-                let mut url = base.join("wp-json/wp/v2/posts").ok()?;
-                url.query_pairs_mut()
-                    .append_pair("per_page", "20")
-                    .append_pair("page", &page)
-                    .append_pair("_fields", "title,link");
-                Some(url)
-            })
+            .fetch_via_bases_validated(
+                |base| {
+                    let mut url = base.join("wp-json/wp/v2/posts").ok()?;
+                    url.query_pairs_mut()
+                        .append_pair("per_page", "20")
+                        .append_pair("page", &page)
+                        .append_pair("_fields", "title,link");
+                    Some(url)
+                },
+                |text| {
+                    serde_json::from_str::<serde_json::Value>(text)
+                        .is_ok_and(|v| v.is_array())
+                },
+            )
             .await?;
         parse_wp_posts(self.spec.kind, &base, &text)
     }
@@ -272,7 +525,14 @@ impl WpClient {
         {
             return Ok(html.clone());
         }
-        let (_, html) = self.fetch_via_bases(|base| base.join(&path).ok()).await?;
+        // Validated race: a fast gateway 200 must not beat the
+        // real base and parse as empty releases (§1).
+        let (_, html) = self
+            .fetch_via_bases_validated(
+                |base| base.join(&path).ok(),
+                |html| html.contains("wp-content") || html.contains("wp-json"),
+            )
+            .await?;
         if let Ok(mut lock) = self.page_cache.lock() {
             *lock = Some((path, std::time::Instant::now(), html.clone()));
         }
@@ -304,8 +564,19 @@ impl WpClient {
         }
         let mut candidates: Vec<(String, String)> = Vec::new();
         let mut last_err: Option<WpError> = None;
-        for mirror in &release.mirrors {
-            match self.resolve_mirror(mirror, release, intent).await {
+        // Mirrors resolve in parallel (§4/§6): one dead host must
+        // not eat the whole play budget sequentially.
+        let mirror_results = futures::future::join_all(
+            release.mirrors.iter().map(|mirror| {
+                let client = self.clone();
+                let mirror = mirror.clone();
+                let release = release.clone();
+                async move { client.resolve_mirror(&mirror, &release, intent).await }
+            }),
+        )
+        .await;
+        for res in mirror_results {
+            match res {
                 Ok(list) => {
                     for (url, label) in list {
                         if !candidates.iter().any(|(u, _)| u == &url) {
@@ -317,17 +588,27 @@ impl WpClient {
             }
         }
         candidates.sort_by_key(|(url, label)| hubcloud::score(url, label, intent));
-        // Preflight: first seekable/playable wins; probe failures
-        // never prove the file dead, so keep fallbacks.
+        // Preflight in parallel, cap 6 (§6): sequential 10x8s
+        // probes could hang Play for over a minute. Highest-ranked
+        // seekable wins; probe failures never prove the file dead.
+        let probes = candidates.iter().take(6).cloned().collect::<Vec<_>>();
+        let results = futures::future::join_all(probes.iter().map(|(url, label)| {
+            let client = self.clone();
+            let url = url.clone();
+            let label = label.clone();
+            async move { (label, client.preflight(&url).await) }
+        }))
+        .await;
         let mut fallback: Option<(String, String)> = None;
-        for (url, label) in candidates.iter().take(10) {
-            match self.preflight(url).await {
+        for (label, res) in results {
+            match res {
                 Ok((final_url, seekable)) => {
-                    if seekable || fallback.is_none() {
-                        fallback = Some((final_url, label.clone()));
-                    }
                     if seekable {
+                        fallback = Some((final_url, label));
                         break;
+                    }
+                    if fallback.is_none() {
+                        fallback = Some((final_url, label));
                     }
                 }
                 Err(e) => last_err = Some(e),
@@ -1395,6 +1676,29 @@ fn parse_size_in(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_classification_distinguishes_blocked_ratelimit_gateway() {
+        use reqwest::StatusCode;
+        assert!(classify_status(StatusCode::OK, None).is_none());
+        assert!(matches!(
+            classify_status(StatusCode::FORBIDDEN, None),
+            Some(WpError::Blocked(_))
+        ));
+        assert!(matches!(
+            classify_status(StatusCode::TOO_MANY_REQUESTS, Some(30)),
+            Some(WpError::RateLimited(Some(30)))
+        ));
+        let gw = classify_status(StatusCode::BAD_GATEWAY, None).unwrap();
+        assert!(matches!(gw, WpError::Gateway(_)) && gw.is_transient());
+        assert!(!WpError::Blocked("x".into()).is_transient());
+        assert!(!WpError::RateLimited(None).is_transient());
+        // Mapping keeps the classes distinct for the router/UI.
+        assert!(matches!(
+            ProviderError::from(WpError::RateLimited(Some(5))),
+            ProviderError::RateLimited(Some(5))
+        ));
+    }
 
     // Preview #139: Html (non-Send) held across await broke Tauri /
     // tokio::spawn. These futures must stay Send.
