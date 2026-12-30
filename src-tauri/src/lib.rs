@@ -945,11 +945,20 @@ async fn find_alternatives(
     media_type: Option<String>,
     season: usize,
     episode: usize,
+    only_providers: Option<Vec<String>>,
 ) -> Result<playora_core::providers::models::AlternativesResult, String> {
     let cfg = config::load();
     let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
     let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
-    let enabled = enabled_providers(&cfg);
+    // Retry-only-unchecked (§2): intersect with enabled so a
+    // retry never re-runs the whole walk or a disabled provider.
+    let enabled: Vec<ProviderKind> = enabled_providers(&cfg)
+        .into_iter()
+        .filter(|p| match &only_providers {
+            None => true,
+            Some(only) => only.iter().any(|o| ProviderKind::parse(o) == Some(*p)),
+        })
+        .collect();
     Ok(state
         .service
         .find_alternatives(
@@ -960,6 +969,7 @@ async fn find_alternatives(
             season,
             episode,
             &enabled,
+            only_providers.is_none(),
         )
         .await)
 }
