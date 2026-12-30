@@ -48,21 +48,31 @@ impl Provider for AddonClient {
         }
 
         let mut combined = Vec::new();
+        let mut any_answered = false;
+        let mut last_err: Option<String> = None;
         for addon in catalog_addons {
             let base_url = Self::base_addon_url(&addon.manifest_url);
             let (movies_res, series_res) = tokio::join!(
                 self.fetch_catalog_search(&base_url, "movie", "top", query),
                 self.fetch_catalog_search(&base_url, "series", "top", query),
             );
-            if let Ok(movies) = movies_res {
-                combined.extend(movies);
+            match movies_res {
+                Ok(movies) => { any_answered = true; combined.extend(movies); }
+                Err(e) => last_err = Some(e),
             }
-            if let Ok(series) = series_res {
-                combined.extend(series);
+            match series_res {
+                Ok(series) => { any_answered = true; combined.extend(series); }
+                Err(e) => last_err = Some(e),
             }
             if !combined.is_empty() {
                 break;
             }
+        }
+        if combined.is_empty() && !any_answered {
+            // Every addon errored: CouldntCheck, not proven-none.
+            return Err(ProviderError::Unavailable(
+                last_err.unwrap_or_else(|| "addon search failed".to_string()),
+            ));
         }
 
         let mut seen = std::collections::HashSet::new();
@@ -115,11 +125,16 @@ impl Provider for AddonClient {
         };
 
         let mut best_detail: Option<models::MetaDetail> = None;
+        let mut any_answered = false;
+        let mut last_err: Option<String> = None;
 
         for addon in &target_addons {
             let base_url = Self::base_addon_url(&addon.manifest_url);
             for t in &types_to_try {
-                if let Ok(d) = self.fetch_meta(&base_url, t, clean_id).await {
+                let meta_res = self.fetch_meta(&base_url, t, clean_id).await;
+                if meta_res.is_ok() { any_answered = true; }
+                if let Err(e) = &meta_res { last_err = Some(e.clone()); }
+                if let Ok(d) = meta_res {
                     let has_valid_id = d.id == clean_id;
                     let has_title = !d.name.trim().is_empty()
                         || d.title.as_deref().is_some_and(|t| !t.trim().is_empty());
@@ -157,6 +172,13 @@ impl Provider for AddonClient {
             return Ok(details);
         }
 
-        Err(ProviderError::NotFound)
+        if any_answered {
+            Err(ProviderError::NotFound)
+        } else {
+            // All addons errored: CouldntCheck, never NotFound.
+            Err(ProviderError::Unavailable(
+                last_err.unwrap_or_else(|| "addon details failed".to_string()),
+            ))
+        }
     }
 }

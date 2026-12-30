@@ -135,13 +135,17 @@ pub async fn aggregate_streams_for_ids_mapped(
                         (releases, None)
                     }
                 }
+                // Typed verdict: an addon error/timeout is
+                // CouldntCheck, never proven-none (reliability
+                // §1, 2026-12-30). Returning empty here fed the
+                // negative cache and dead-marking.
                 Ok(Err(err)) => {
                     log::warn!("addon {addon_name} failed to fetch streams: {err}");
-                    (Vec::new(), None)
+                    (Vec::new(), Some(format!("{addon_name}: {err}")))
                 }
                 Err(_) => {
                     log::warn!("addon {addon_name} timed out fetching streams");
-                    (Vec::new(), None)
+                    (Vec::new(), Some(format!("{addon_name}: timed out")))
                 }
             }
         });

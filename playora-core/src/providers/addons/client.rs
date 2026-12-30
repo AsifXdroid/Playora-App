@@ -219,7 +219,9 @@ impl AddonClient {
         } else if raw.is_array() {
             parse_stream_items(raw)
         } else {
-            Ok(Vec::new())
+            // Missing streams key = gateway/error envelope,
+            // CouldntCheck — never proven-empty (§1).
+            Err("streams response missing streams key".to_string())
         }
     }
 }
@@ -253,7 +255,7 @@ fn parse_catalog_metas(mut raw: serde_json::Value) -> Result<Vec<MetaItem>, Stri
     } else if raw.is_array() {
         raw
     } else {
-        return Ok(Vec::new());
+        return Err("catalog response missing metas key".to_string());
     };
     let serde_json::Value::Array(items) = arr else {
         return Err("Failed to parse metas: expected an array".to_string());
