@@ -8,6 +8,7 @@
 // falls back through the pool — the cache only avoids re-SEARCHING.
 
 import type { StreamsResponse, SwitchCandidate } from '../api/moviebox'
+import { dedupeReleaseList } from './releaseIdentity'
 
 export interface SourcePoolEntry {
   /** Epoch ms when this pool was fetched. */
@@ -108,17 +109,34 @@ export function putSourcePool(key: string, entry: SourcePoolEntry) {
   persist()
 }
 
+export interface SourcePoolPatch extends Partial<SourcePoolEntry> {
+  /** Providers that actually answered this round. A checked
+   *  provider absent from `alternatives` (and not unreachable)
+   *  answered none — its cached slice is removed, not resurrected
+   *  on the next paint. Unchecked/unreachable providers keep
+   *  their cached slice (phase 3: a grace-timed-out Next/prefetch
+   *  must not delete a previously cached slow Hindi provider). */
+  checked?: string[]
+  /** False/omitted-with-unreachable = this round did not reach
+   *  everyone (grace timeout, error, providers unreachable): the
+   *  merged pool is stored stale, never fresh-for-10-min, so the
+   *  next open retries the missing providers instead of trusting
+   *  a partial pool. Only a complete round earns freshness. */
+  complete?: boolean
+}
+
 /** Merge a partial refresh into the cached pool (per provider), so a
  * background revalidate that only reached some providers never
  * wipes the rest. Providers that answered with releases replace
  * their slice; unreachable ones keep their cached slice. */
 export function mergeSourcePool(
   key: string,
-  patch: Partial<SourcePoolEntry>,
+  patch: SourcePoolPatch,
 ): SourcePoolEntry | null {
   hydrate()
   const prev = memory.get(key)
-  const alternatives = [...(prev?.alternatives ?? [])]
+  const now = Date.now()
+  let alternatives = [...(prev?.alternatives ?? [])]
   for (const alt of patch.alternatives ?? []) {
     const i = alternatives.findIndex((a) => a.provider === alt.provider)
     if (alt.releases.length === 0) {
@@ -127,11 +145,28 @@ export function mergeSourcePool(
       if (i >= 0 && !(patch.unreachable ?? []).includes(alt.provider)) alternatives.splice(i, 1)
       continue
     }
-    if (i >= 0) alternatives[i] = alt
-    else alternatives.push(alt)
+    // Mirror-preserving dedupe inside the fresh slice.
+    const clean = { ...alt, releases: dedupeReleaseList(alt.releases) }
+    if (i >= 0) alternatives[i] = clean
+    else alternatives.push(clean)
   }
+  if (patch.checked) {
+    const present = new Set((patch.alternatives ?? []).map((a) => a.provider))
+    const unreachable = new Set(patch.unreachable ?? [])
+    alternatives = alternatives.filter(
+      (a) =>
+        !patch.checked!.includes(a.provider) ||
+        present.has(a.provider) ||
+        unreachable.has(a.provider),
+    )
+  }
+  const incomplete =
+    patch.complete === false ||
+    (patch.complete === undefined && (patch.unreachable?.length ?? 0) > 0)
   const entry: SourcePoolEntry = {
-    at: patch.at ?? Date.now(),
+    at: incomplete
+      ? Math.min(patch.at ?? now, now - POOL_FRESH_MS)
+      : (patch.at ?? now),
     streams: patch.streams !== undefined && patch.streams !== null ? patch.streams : prev?.streams ?? null,
     alternatives,
     unreachable: patch.unreachable ?? prev?.unreachable ?? [],
