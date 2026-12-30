@@ -221,59 +221,15 @@ pub fn parse_codec(text: &str) -> Option<String> {
 }
 
 pub fn parse_audio_tracks(text: &str) -> Option<String> {
-    // Token-boundary matching only: substring matching invented
-    // languages ("HIN" inside "SHINING", "BEN" inside "BENGAL" is
-    // fine but "ENG" inside "ENGLISH" double-counts, "MULTI" inside
-    // other words). A language is labelled only when the release name
-    // actually names it as a token — never invented (settled rule).
-    let tokens: Vec<String> = text
-        .to_ascii_uppercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
-        .collect();
-    let has = |needle: &str| tokens.iter().any(|t| t == needle);
-    let candidates = [
-        ("HINDI", "Hindi"),
-        ("HIN", "Hindi"),
-        ("ENGLISH", "English"),
-        ("ENG", "English"),
-        ("TAMIL", "Tamil"),
-        ("TELUGU", "Telugu"),
-        ("BENGALI", "Bengali"),
-        ("MALAYALAM", "Malayalam"),
-        ("KANNADA", "Kannada"),
-        ("MARATHI", "Marathi"),
-        ("PUNJABI", "Punjabi"),
-        ("GUJARATI", "Gujarati"),
-        ("URDU", "Urdu"),
-        ("SPANISH", "Spanish"),
-        ("FRENCH", "French"),
-        ("GERMAN", "German"),
-        ("ITALIAN", "Italian"),
-        ("JAPANESE", "Japanese"),
-        ("JPN", "Japanese"),
-        ("KOREAN", "Korean"),
-        ("KOR", "Korean"),
-        ("RUSSIAN", "Russian"),
-        ("CHINESE", "Chinese"),
-    ];
-    let mut langs: Vec<&str> = Vec::new();
-    for (needle, label) in candidates {
-        if has(needle) && !langs.contains(&label) {
-            langs.push(label);
-        }
-    }
-    if !langs.is_empty() {
-        return Some(langs.join(" + "));
-    }
-    // Vague claims only ("Dual Audio" / "Multi Audio" / scene
-    // "MULTi") name no language and the file may carry a single
-    // track (user, 2026-12-30: labelled multi/dual, player had
-    // Japanese only). Show no multi/dual label at all (user rule):
-    // only a named language is shown, Hindi > English > original.
-    let _ = has;
-    None
+    // Shared signal precision (phase 1): subtitle phrases scrubbed
+    // ("ENG SUB" is not English audio), [HI]/Hinglish/JAP named,
+    // title bigrams guarded. Addons are the ONLY place bare flag
+    // emoji count as audio language (Torrentio convention:
+    // 🇮🇳 Hindi, 🇬🇧/🇺🇸 English, 🇯🇵 Japanese) — the emoji is
+    // stripped from display, so rejecting it would bury exactly
+    // the Hindi copies ranked first. Vague multi/dual claims name
+    // no language and stay unlabelled (user rule).
+    crate::providers::language::detect_language_label(text, true, " + ")
 }
 
 fn extract_domain_label(url: &str) -> Option<String> {
@@ -566,9 +522,8 @@ pub fn stream_item_to_release_mapped(
             // S02E05 when the mapping says so — but only from a
             // season-compatible listing (Phase 4: S03E56 is not
             // S02E05 just because 56 is the absolute number).
-            let absolute_match = absolute.is_some_and(|abs| {
-                stream_e == abs && (stream_s == 1 || stream_s == season)
-            });
+            let absolute_match = absolute
+                .is_some_and(|abs| stream_e == abs && (stream_s == 1 || stream_s == season));
             if !exact && !absolute_match {
                 return None;
             }
@@ -639,9 +594,9 @@ pub fn stream_item_to_release_mapped(
                     percent_encoding::NON_ALPHANUMERIC,
                 )
                 .to_string();
-                StreamTarget::Magnet(crate::providers::models::append_public_trackers(
-                    &format!("magnet:?xt=urn:btih:{hash}&dn={dn}"),
-                ))
+                StreamTarget::Magnet(crate::providers::models::append_public_trackers(&format!(
+                    "magnet:?xt=urn:btih:{hash}&dn={dn}"
+                )))
             }
             None => return None,
         },
@@ -1028,6 +983,44 @@ mod tests {
             parse_audio_tracks("Show S01E01 [HIN] 1080p"),
             Some("Hindi".to_string())
         );
+        // Phase 1: flags (addons only), subtitle scrub, [HI]/
+        // Hinglish/JAP, title words are not audio.
+        assert_eq!(
+            parse_audio_tracks("Show S01E01 🇮🇳 1080p").as_deref(),
+            Some("Hindi")
+        );
+        assert_eq!(
+            parse_audio_tracks("Show S01E01 🇬🇧 1080p").as_deref(),
+            Some("English")
+        );
+        assert_eq!(
+            parse_audio_tracks("Show S01E01 🇺🇸 1080p").as_deref(),
+            Some("English")
+        );
+        assert_eq!(
+            parse_audio_tracks("Show S01E01 🇯🇵 1080p").as_deref(),
+            Some("Japanese")
+        );
+        assert_eq!(parse_audio_tracks("Show S01E01 ENG SUB 1080p"), None);
+        assert_eq!(parse_audio_tracks("Show S01E01 Hindi Sub 1080p"), None);
+        assert_eq!(
+            parse_audio_tracks("Show S01E01 Hindi Audio ENG SUB").as_deref(),
+            Some("Hindi")
+        );
+        assert_eq!(
+            parse_audio_tracks("Show [HI] 1080p").as_deref(),
+            Some("Hindi")
+        );
+        assert_eq!(
+            parse_audio_tracks("Show Hinglish 1080p").as_deref(),
+            Some("Hindi")
+        );
+        assert_eq!(
+            parse_audio_tracks("Show JAP 1080p").as_deref(),
+            Some("Japanese")
+        );
+        assert_eq!(parse_audio_tracks("Hindi Medium 2017 1080p"), None);
+        assert_eq!(parse_audio_tracks("Johnny English 2003 1080p"), None);
     }
     #[test]
     fn absolute_stream_match_is_season_compatible() {
