@@ -3251,7 +3251,7 @@ pub extern "system" fn Java_com_moviebox_gui_DownloadActionBridge_requestDownloa
 /// staging delete was an invisible GB leak with no retry path.
 fn download_artifacts(dest: &std::path::Path, entry_path: Option<&str>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    let mut push = |path: PathBuf, out: &mut Vec<PathBuf>| {
+    let push = |path: PathBuf, out: &mut Vec<PathBuf>| {
         if !out.contains(&path) {
             out.push(path);
         }
@@ -3260,7 +3260,7 @@ fn download_artifacts(dest: &std::path::Path, entry_path: Option<&str>) -> Vec<P
     if let Some(entry) = entry_path {
         push(PathBuf::from(entry), &mut out);
     }
-    let mut scan = |anchor: &std::path::Path, out: &mut Vec<PathBuf>| {
+    let scan = |anchor: &std::path::Path, out: &mut Vec<PathBuf>| {
         let (Some(parent), Some(stem)) = (
             anchor.parent(),
             anchor.file_stem().map(|s| s.to_string_lossy().into_owned()),
@@ -3279,7 +3279,7 @@ fn download_artifacts(dest: &std::path::Path, entry_path: Option<&str>) -> Vec<P
                 // <stem>.mkv, <stem>.mp4.part, <stem>.srt, ...
                 if name == stem
                     || name
-                        .strip_prefix(&stem)
+                        .strip_prefix(stem.as_str())
                         .is_some_and(|rest| rest.starts_with('.'))
                 {
                     push(entry.path(), out);
@@ -3370,7 +3370,8 @@ async fn delete_download(
             };
             match res {
                 Ok(()) => {
-                    if entry_path.as_deref() == Some(artifact.to_string_lossy().as_ref()) {
+                    let artifact_str = artifact.to_string_lossy();
+                    if entry_path.as_deref() == Some::<&str>(artifact_str.as_ref()) {
                         public_deleted = Some(artifact);
                     }
                 }
