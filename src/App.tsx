@@ -479,6 +479,9 @@ function releaseKeyOf(rel: Release): string {
 function preparingLabel(rel: Release | null | undefined): string {
   if (!rel) return 'Finding best source…'
   if (rel.provider === 'fourkhdhub') return 'Checking 4KHDHub mirrors…'
+  if (rel.provider === 'moviesdrive') return 'Checking MoviesDrive mirrors…'
+  if (rel.provider === 'hdhub4u') return 'Checking HDHub4U mirrors…'
+  if (rel.provider === 'uhdmovies') return 'Checking UHDMovies mirrors…'
   if (isMagnetUrl(releaseBestUrl(rel))) return 'Finding peers…'
   return 'Preparing…'
 }
@@ -2860,11 +2863,22 @@ export default function App() {
             activePerfTier={activePerfTier}
             onPerfPrefChange={handlePerfChange}
             settings={settings}
-            onSaveSettings={(activeProvider, autoSwitch) => {
+            onSaveSettings={(activeProvider, autoSwitch, providerToggles) => {
               if (!settings) return
-              const updated = { ...settings, active_provider: activeProvider, auto_switch: autoSwitch }
+              const updated = {
+                ...settings,
+                active_provider: activeProvider,
+                auto_switch: autoSwitch,
+                provider_toggles: providerToggles ?? settings.provider_toggles,
+              }
               setSettings(updated)
-              void saveSettings(settings.default_player, activeProvider, settings.download_dir, autoSwitch)
+              void saveSettings(
+                settings.default_player,
+                activeProvider,
+                settings.download_dir,
+                autoSwitch,
+                providerToggles,
+              )
                 .then(() => showToast('Saved'))
                 .catch((e) => showToast(String(e)))
             }}
@@ -3139,12 +3153,15 @@ function dedupeCatalog(items: CatalogItem[]): CatalogItem[] {
   return out
 }
 
-type SearchSource = 'all' | 'moviebox' | 'fourkhdhub' | 'dramachi' | 'addons'
+type SearchSource = 'all' | 'moviebox' | 'fourkhdhub' | 'moviesdrive' | 'hdhub4u' | 'uhdmovies' | 'dramachi' | 'addons'
 
 const SEARCH_SOURCES: { id: SearchSource; label: string }[] = [
   { id: 'all', label: 'All sources' },
   { id: 'moviebox', label: 'MovieBox' },
   { id: 'fourkhdhub', label: '4KHDHub' },
+  { id: 'moviesdrive', label: 'MoviesDrive' },
+  { id: 'hdhub4u', label: 'HDHub4U' },
+  { id: 'uhdmovies', label: 'UHDMovies' },
   { id: 'dramachi', label: 'Dramachi' },
   { id: 'addons', label: 'Torrentio / Addons' },
 ]
