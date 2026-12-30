@@ -19,9 +19,43 @@ export function qualityRank(quality: string | null | undefined): number {
   return 0
 }
 
+function languageTokens(release: Release): Set<string> {
+  return new Set(
+    `${release.language ?? ''} ${release.filename}`
+      .toLowerCase()
+      .split(/[^a-z]+/)
+      .filter(Boolean),
+  )
+}
+
+/** Hindi only when actually named — "Multi/Dual Audio" claims name
+ *  no language and must never imply Hindi (user, 2026-12-30). */
 export function isHindi(release: Release): boolean {
-  const hay = `${release.language ?? ''} ${release.filename}`.toLowerCase()
-  return hay.includes('hindi') || hay.includes('hin ') || hay.includes('[hin]')
+  const t = languageTokens(release)
+  return t.has('hindi') || t.has('hin')
+}
+
+export function isEnglish(release: Release): boolean {
+  const t = languageTokens(release)
+  return t.has('english') || t.has('eng')
+}
+
+/** The one language shown for a release (user rule, 2026-12-30):
+ *  Hindi if present, else English, else original audio. Multi/dual
+ *  labels are never shown. */
+export function preferredLanguageLabel(release: Release): 'Hindi' | 'English' | 'Original' {
+  if (isHindi(release)) return 'Hindi'
+  if (isEnglish(release)) return 'English'
+  return 'Original'
+}
+
+/** Language preference tier: Hindi > English > original. A dead
+ *  torrent (0 seeders) sinks below every playable tier — a Hindi
+ *  label on a dead torrent must not become Best. */
+export function languageTier(release: Release): number {
+  const tier = isHindi(release) ? 0 : isEnglish(release) ? 1 : 2
+  const deadTorrent = isTorrentRelease(release) && (release.seeders ?? 0) <= 0
+  return deadTorrent ? tier + 3 : tier
 }
 
 /** MovieBox 15-min preview: tagged [Preview] in filename/label, or /preview/ URL.
@@ -106,8 +140,11 @@ export function scoreRelease(release: Release, opts: ScoreOptions = {}): number 
   let score = 0
   const torrent = isTorrentRelease(release)
 
-  // Language: Hindi auto-preferred (settled), then user's chosen language.
+  // Language order Hindi > English > original (user, 2026-12-30)
+  // is enforced as a tier in rankReleases; bonuses keep the same
+  // order inside fallback scoring.
   if (isHindi(release)) score += 40
+  else if (isEnglish(release)) score += 15
   else if (
     opts.preferredLanguage &&
     (release.language ?? '').toLowerCase().includes(opts.preferredLanguage.toLowerCase())
@@ -185,13 +222,35 @@ export function rankReleases(releases: Release[], opts: ScoreOptions = {}): Rank
       isBest: false,
       torrent: isTorrentRelease(release),
     }))
-    .sort((a, b) => b.score - a.score)
+    .sort((a, b) => languageTier(a.release) - languageTier(b.release) || b.score - a.score)
   if (ranked.length > 0) ranked[0].isBest = true
   return ranked
 }
 
 export function bestRelease(releases: Release[], opts: ScoreOptions = {}): Release | null {
   return rankReleases(releases, opts)[0]?.release ?? null
+}
+
+/**
+ * Fallback order after a source fails (user, 2026-12-30): same
+ * provider first inside each language tier (fresh mirror / another
+ * copy from the provider he picked), then Hindi > English >
+ * original — never silently drop from Hindi to a Japanese torrent
+ * while a Hindi copy exists. Backend already re-probes every
+ * mirror of the failed release before this chain runs.
+ */
+export function fallbackCandidates(
+  releases: Release[],
+  failed: Release,
+  opts: ScoreOptions = {},
+): RankedRelease[] {
+  return rankReleases(releases, opts).sort(
+    (a, b) =>
+      languageTier(a.release) - languageTier(b.release) ||
+      Number(b.release.provider === failed.provider) -
+        Number(a.release.provider === failed.provider) ||
+      b.score - a.score,
+  )
 }
 
 /** Plain-language reason a download failed, from the backend status. */
