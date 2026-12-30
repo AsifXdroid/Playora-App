@@ -150,17 +150,21 @@ impl SourceRouter {
             match media_type {
                 MediaType::Series | MediaType::Anime => match p {
                     ProviderKind::Addons => 0,
-                    ProviderKind::Dramachi => 1,
-                    ProviderKind::FourKHdHub => 2,
-                    ProviderKind::MovieBox => 3,
-                    _ => 4,
+                    ProviderKind::MoviesDrive => 1,
+                    ProviderKind::HdHub4u => 2,
+                    ProviderKind::Dramachi => 3,
+                    ProviderKind::FourKHdHub => 3,
+                    ProviderKind::MovieBox => 4,
+                    _ => 5,
                 },
                 MediaType::Movie => match p {
                     ProviderKind::FourKHdHub => 0,
-                    ProviderKind::Addons => 1,
-                    ProviderKind::MovieBox => 2,
-                    ProviderKind::Dramachi => 3,
-                    _ => 4,
+                    ProviderKind::HdHub4u => 1,
+                    ProviderKind::MoviesDrive => 2,
+                    ProviderKind::Addons => 3,
+                    ProviderKind::MovieBox => 3,
+                    ProviderKind::Dramachi => 4,
+                    _ => 5,
                 },
             }
         };
@@ -171,6 +175,9 @@ impl SourceRouter {
             ProviderKind::Addons,
             ProviderKind::Dramachi,
             ProviderKind::FourKHdHub,
+            ProviderKind::MoviesDrive,
+            ProviderKind::HdHub4u,
+            ProviderKind::UhdMovies,
             ProviderKind::MovieBox,
         ]
         .into_iter()
@@ -210,6 +217,9 @@ impl SourceRouter {
             ProviderKind::Addons,
             ProviderKind::BdixCircleFtp,
             ProviderKind::BdixDhakaFlix,
+            ProviderKind::MoviesDrive,
+            ProviderKind::HdHub4u,
+            ProviderKind::UhdMovies,
         ];
         all.into_iter()
             .map(|p| {

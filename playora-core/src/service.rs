@@ -20,6 +20,7 @@ use crate::providers::models::{
     ProviderKind, Release, SubtitleOption, SwitchCandidate, SwitchOutcome, SwitchReason,
 };
 use crate::providers::moviebox::client::MovieBoxClient;
+use crate::providers::wordpress::{HDHUB4U, MOVIESDRIVE, UHDMOVIES, WpClient};
 use crate::router::{SourceHealthSnapshot, SourceRouter};
 
 pub type MovieBoxService = PlayoraService;
@@ -32,6 +33,9 @@ pub struct PlayoraService {
     pub dhakaflix_client: DhakaFlixClient,
     pub addon_client: crate::providers::addons::AddonClient,
     pub dramachi_client: crate::providers::dramachi::DramachiClient,
+    pub moviesdrive_client: WpClient,
+    pub hdhub4u_client: WpClient,
+    pub uhdmovies_client: WpClient,
     pub http_client: reqwest::Client,
     pub crosswalk: CrosswalkIndex,
     pub router: SourceRouter,
@@ -527,6 +531,9 @@ fn search_provider_priority(provider: ProviderKind) -> usize {
         ProviderKind::Addons => 1,
         ProviderKind::Dramachi => 2,
         ProviderKind::FourKHdHub => 3,
+        ProviderKind::MoviesDrive => 4,
+        ProviderKind::HdHub4u => 5,
+        ProviderKind::UhdMovies => 6,
         ProviderKind::BdixCircleFtp | ProviderKind::BdixDhakaFlix => 4,
     }
 }
@@ -1066,6 +1073,9 @@ impl PlayoraService {
             dhakaflix_client: DhakaFlixClient::new(),
             addon_client: crate::providers::addons::AddonClient::new(),
             dramachi_client: crate::providers::dramachi::DramachiClient::new(),
+            moviesdrive_client: WpClient::new(MOVIESDRIVE),
+            hdhub4u_client: WpClient::new(HDHUB4U),
+            uhdmovies_client: WpClient::new(UHDMOVIES),
             http_client,
             crosswalk,
             router: SourceRouter::new(),
@@ -1075,6 +1085,15 @@ impl PlayoraService {
             learned: Arc::new(Mutex::new(load_learned())),
             alias_cache: Arc::new(Mutex::new(HashMap::new())),
             alias_inflight: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn wp_client(&self, kind: ProviderKind) -> Option<&WpClient> {
+        match kind {
+            ProviderKind::MoviesDrive => Some(&self.moviesdrive_client),
+            ProviderKind::HdHub4u => Some(&self.hdhub4u_client),
+            ProviderKind::UhdMovies => Some(&self.uhdmovies_client),
+            _ => None,
         }
     }
 
@@ -1133,6 +1152,9 @@ impl PlayoraService {
             ProviderKind::BdixDhakaFlix => Provider::capabilities(&self.dhakaflix_client),
             ProviderKind::Addons => Provider::capabilities(&self.addon_client),
             ProviderKind::Dramachi => Provider::capabilities(&self.dramachi_client),
+            ProviderKind::MoviesDrive => Provider::capabilities(&self.moviesdrive_client),
+            ProviderKind::HdHub4u => Provider::capabilities(&self.hdhub4u_client),
+            ProviderKind::UhdMovies => Provider::capabilities(&self.uhdmovies_client),
         }
     }
 
@@ -1167,6 +1189,13 @@ impl PlayoraService {
             }
             ProviderKind::Addons => Provider::search(&self.addon_client, query, page).await,
             ProviderKind::Dramachi => Provider::search(&self.dramachi_client, query, page).await,
+            ProviderKind::MoviesDrive => {
+                Provider::search(&self.moviesdrive_client, query, page).await
+            }
+            ProviderKind::HdHub4u => Provider::search(&self.hdhub4u_client, query, page).await,
+            ProviderKind::UhdMovies => {
+                Provider::search(&self.uhdmovies_client, query, page).await
+            }
         }
     }
 
@@ -1680,6 +1709,19 @@ impl PlayoraService {
                 }
                 Ok(combined)
             }
+            ProviderKind::MoviesDrive | ProviderKind::HdHub4u | ProviderKind::UhdMovies => {
+                let client = self.wp_client(provider).ok_or_else(|| {
+                    ProviderError::Unavailable("Source unavailable".to_string())
+                })?;
+                if anime {
+                    client
+                        .search("anime hindi")
+                        .await
+                        .map_err(ProviderError::from)
+                } else {
+                    client.latest(page).await.map_err(ProviderError::from)
+                }
+            }
             ProviderKind::BdixCircleFtp | ProviderKind::BdixDhakaFlix => Err(
                 ProviderError::Unavailable("BDIX has no browse catalog".to_string()),
             ),
@@ -1809,6 +1851,15 @@ impl PlayoraService {
             }
             ProviderKind::Addons => Provider::details(&self.addon_client, subject_id).await,
             ProviderKind::Dramachi => Provider::details(&self.dramachi_client, subject_id).await,
+            ProviderKind::MoviesDrive => {
+                Provider::details(&self.moviesdrive_client, subject_id).await
+            }
+            ProviderKind::HdHub4u => {
+                Provider::details(&self.hdhub4u_client, subject_id).await
+            }
+            ProviderKind::UhdMovies => {
+                Provider::details(&self.uhdmovies_client, subject_id).await
+            }
         }?;
         self.crosswalk.enrich(&mut details.ids);
         let key = match_cache_key(
@@ -1893,6 +1944,17 @@ impl PlayoraService {
                     Ok(rels)
                 }
             }
+            ProviderKind::MoviesDrive => {
+                ReleaseProvider::episode_streams(&self.moviesdrive_client, id, season, episode)
+                    .await
+            }
+            ProviderKind::HdHub4u => {
+                ReleaseProvider::episode_streams(&self.hdhub4u_client, id, season, episode).await
+            }
+            ProviderKind::UhdMovies => {
+                ReleaseProvider::episode_streams(&self.uhdmovies_client, id, season, episode)
+                    .await
+            }
             ProviderKind::BdixCircleFtp => {
                 self.circleftp_client
                     .episode_streams(id, season, episode)
@@ -1925,17 +1987,26 @@ impl PlayoraService {
             MediaType::Anime => &[
                 ProviderKind::Addons,
                 ProviderKind::Dramachi,
+                ProviderKind::MoviesDrive,
+                ProviderKind::HdHub4u,
                 ProviderKind::FourKHdHub,
+                ProviderKind::UhdMovies,
             ],
             MediaType::Series => &[
+                ProviderKind::MoviesDrive,
+                ProviderKind::HdHub4u,
                 ProviderKind::Dramachi,
                 ProviderKind::FourKHdHub,
                 ProviderKind::Addons,
+                ProviderKind::UhdMovies,
             ],
             MediaType::Movie => &[
                 ProviderKind::FourKHdHub,
+                ProviderKind::HdHub4u,
+                ProviderKind::MoviesDrive,
                 ProviderKind::Dramachi,
                 ProviderKind::Addons,
+                ProviderKind::UhdMovies,
             ],
         };
         let has_stream_addon = base.contains(&ProviderKind::Addons)
