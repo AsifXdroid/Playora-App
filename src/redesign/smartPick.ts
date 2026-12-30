@@ -175,9 +175,9 @@ export function scoreRelease(release: Release, opts: ScoreOptions = {}): number 
     const gbPerHour = size / GB / (minutes / 60)
     if (gbPerHour >= 0.8 && gbPerHour <= 2.6) score += 22
     else if (gbPerHour >= 0.5 && gbPerHour < 0.8) score += 14
-    else if (gbPerHour > 2.6 && gbPerHour <= 4) score += 10
-    else if (gbPerHour > 4 && gbPerHour <= 6) score += 0
-    else if (gbPerHour > 6) score -= Math.min(40, (gbPerHour - 6) * 8)
+    else if (gbPerHour > 2.6 && gbPerHour <= 3.2) score += 4
+    else if (gbPerHour > 3.2 && gbPerHour <= 5) score -= 12
+    else if (gbPerHour > 5) score -= Math.min(48, 12 + (gbPerHour - 5) * 8)
     else if (gbPerHour < 0.35) score -= 6 // likely a preview / bad encode
     else score += 4
   }
@@ -190,8 +190,8 @@ export function scoreRelease(release: Release, opts: ScoreOptions = {}): number 
     if (seeders >= 100) score += 18
     else if (seeders >= 30) score += 14
     else if (seeders >= 10) score += 10
-    else if (seeders >= 5) score += 7
-    else if (seeders > 0) score += 4
+    else if (seeders >= 5) score += 4
+    else if (seeders > 0) score -= 18 // weak torrent: stalls, never Best over direct
     else score -= 14 // dead torrent — never the smart pick
     if (opts.forDownload) score -= 45 // direct files win downloads
   } else {
@@ -207,22 +207,88 @@ export interface RankedRelease {
   score: number
   isBest: boolean
   torrent: boolean
+  /** 0 = direct (or clearly-better torrent), 1 = healthy torrent,
+   *  2 = weak torrent, 3 = dead torrent. Torrentio is a later
+   *  option (user, 2026-12-30): near-equal quality/size, the
+   *  other source wins — torrent delay/problems. */
+  playClass: number
+}
+
+/** Junk that pollutes ranges/Best (phone screenshots 2026-12-30:
+ *  1.98 MB samples, 175 GB packs): tiny files, samples/trailers,
+ *  season/complete packs. Excluded from ranking unless nothing
+ *  else exists. */
+export function isJunkRelease(release: Release, opts: ScoreOptions = {}): boolean {
+  const name = release.filename.toLowerCase()
+  if (/\b(sample|trailer|teaser)\b/.test(name)) return true
+  if (/\b(complete|season)\s*pack\b|\bpack\b.*\bs\d{1,2}\b/.test(name)) return true
+  const size = release.size_bytes ?? 0
+  if (size > 0) {
+    const floor = (opts.isEpisode ? 50 : 100) * 1024 * 1024
+    if (size < floor) return true
+    if (size > 30 * GB) return true // pack/REMUX bundle, never Best on phone
+  }
+  return false
+}
+
+function gbPerHour(release: Release, opts: ScoreOptions): number {
+  const size = release.size_bytes ?? 0
+  if (!size) return 0
+  const minutes =
+    opts.runtimeMinutes && opts.runtimeMinutes > 0 ? opts.runtimeMinutes : opts.isEpisode ? 25 : 120
+  return size / GB / (minutes / 60)
 }
 
 export function rankReleases(releases: Release[], opts: ScoreOptions = {}): RankedRelease[] {
-  // Downloads: HLS/DASH manifests are excluded entirely — never Best,
-  // never listed — on every platform. Play ranking keeps them.
-  const pool = opts.forDownload
+  const base = opts.forDownload
     ? withoutPreviews(releases).filter(isDownloadableRelease)
     : withoutPreviews(releases)
+  const clean = base.filter((r) => !isJunkRelease(r, opts))
+  // A release with no playable URL/mirror can never be Best —
+  // ranking is metadata-only and Play would discover it by failing.
+  const playable = clean.filter((r) => Boolean(releaseBestUrl(r)?.trim()))
+  const pool = playable.length > 0 ? playable : clean.length > 0 ? clean : base
+  // Direct playable copy beats torrent (2026-12-30 screenshots:
+  // 4-seeder 2160p torrent and 4.3 GB torrent were Best over direct
+  // Hindi 1080p). Torrentio is a later option (user, 2026-12-30
+  // 12:59): near-equal quality (same or one rank) and near size,
+  // the other source always wins. A torrent only joins the direct
+  // class when it is clearly better: >=2 quality ranks above the
+  // best direct copy in its language tier, healthy seeders, sane
+  // size-per-hour — or when it is the only option in the tier.
+  const bestDirectQ = new Map<number, number>()
+  for (const r of pool) {
+    if (isTorrentRelease(r)) continue
+    const t = languageTier(r)
+    bestDirectQ.set(t, Math.max(bestDirectQ.get(t) ?? 0, qualityRank(r.quality)))
+  }
+  const playClass = (r: Release): number => {
+    if (!isTorrentRelease(r)) return 0
+    const seeders = r.seeders ?? 0
+    if (seeders <= 0) return 3
+    const directQ = bestDirectQ.get(languageTier(r))
+    const clearlyBetter =
+      directQ !== undefined &&
+      qualityRank(r.quality) >= directQ + 2 &&
+      seeders >= 30 &&
+      gbPerHour(r, opts) <= 3
+    if (clearlyBetter) return 0
+    return seeders >= 10 ? 1 : 2
+  }
   const ranked = pool
     .map((release) => ({
       release,
       score: scoreRelease(release, opts),
       isBest: false,
       torrent: isTorrentRelease(release),
+      playClass: playClass(release),
     }))
-    .sort((a, b) => languageTier(a.release) - languageTier(b.release) || b.score - a.score)
+    .sort(
+      (a, b) =>
+        languageTier(a.release) - languageTier(b.release) ||
+        a.playClass - b.playClass ||
+        b.score - a.score,
+    )
   if (ranked.length > 0) ranked[0].isBest = true
   return ranked
 }
@@ -232,25 +298,47 @@ export function bestRelease(releases: Release[], opts: ScoreOptions = {}): Relea
 }
 
 /**
- * Fallback order after a source fails (user, 2026-12-30): same
- * provider first inside each language tier (fresh mirror / another
- * copy from the provider he picked), then Hindi > English >
- * original — never silently drop from Hindi to a Japanese torrent
- * while a Hindi copy exists. Backend already re-probes every
- * mirror of the failed release before this chain runs.
+ * Fallback order after a source fails (user, 2026-12-30): Hindi >
+ * English > original, and inside each language tier direct copies
+ * before Torrentio (later option — delay/problems), same provider
+ * first among equals (fresh mirror / another copy from the
+ * provider he picked). Never silently drop from Hindi to a
+ * Japanese torrent while a Hindi copy exists, and a failed
+ * torrent never falls back to another torrent while a near-equal
+ * direct copy exists. Backend already re-probes every mirror of
+ * the failed release before this chain runs.
  */
 export function fallbackCandidates(
   releases: Release[],
   failed: Release,
   opts: ScoreOptions = {},
 ): RankedRelease[] {
-  return rankReleases(releases, opts).sort(
+  const sorted = rankReleases(releases, opts).sort(
     (a, b) =>
       languageTier(a.release) - languageTier(b.release) ||
+      a.playClass - b.playClass ||
       Number(b.release.provider === failed.provider) -
         Number(a.release.provider === failed.provider) ||
       b.score - a.score,
   )
+  // At most two same-provider attempts before other providers get
+  // a turn — five mirrors of one dead host must not burn the whole
+  // fallback chain (reliability audit, 2026-12-30).
+  const same = sorted.filter((r) => r.release.provider === failed.provider)
+  const others = sorted.filter((r) => r.release.provider !== failed.provider)
+  if (same.length <= 2 || others.length === 0) return sorted
+  const head = sorted.filter(
+    (r) => languageTier(r.release) === languageTier(sorted[0].release),
+  )
+  const headSame = head.filter((r) => r.release.provider === failed.provider)
+  if (headSame.length <= 2) return sorted
+  const deferred = headSame.slice(2)
+  const kept = sorted.filter((r) => !deferred.includes(r))
+  const insertAt = kept.findIndex(
+    (r) => languageTier(r.release) > languageTier(sorted[0].release),
+  )
+  if (insertAt === -1) return [...kept, ...deferred]
+  return [...kept.slice(0, insertAt), ...deferred, ...kept.slice(insertAt)]
 }
 
 /** Plain-language reason a download failed, from the backend status. */
