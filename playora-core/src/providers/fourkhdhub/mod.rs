@@ -1,5 +1,5 @@
 mod client;
-mod hubcloud;
+pub(crate) mod hubcloud;
 mod parser;
 
 pub use client::{FourKHdHubClient, FourKHdHubError};
