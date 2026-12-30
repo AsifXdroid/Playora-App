@@ -221,17 +221,26 @@ pub fn parse_codec(text: &str) -> Option<String> {
 }
 
 pub fn parse_audio_tracks(text: &str) -> Option<String> {
-    let upper = text.to_ascii_uppercase();
-    let mut langs = Vec::new();
+    // Token-boundary matching only: substring matching invented
+    // languages ("HIN" inside "SHINING", "BEN" inside "BENGAL" is
+    // fine but "ENG" inside "ENGLISH" double-counts, "MULTI" inside
+    // other words). A language is labelled only when the release name
+    // actually names it as a token — never invented (settled rule).
+    let tokens: Vec<String> = text
+        .to_ascii_uppercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    let has = |needle: &str| tokens.iter().any(|t| t == needle);
     let candidates = [
         ("HINDI", "Hindi"),
+        ("HIN", "Hindi"),
         ("ENGLISH", "English"),
         ("ENG", "English"),
-        ("HIN", "Hindi"),
         ("TAMIL", "Tamil"),
         ("TELUGU", "Telugu"),
         ("BENGALI", "Bengali"),
-        ("BEN", "Bengali"),
         ("MALAYALAM", "Malayalam"),
         ("KANNADA", "Kannada"),
         ("MARATHI", "Marathi"),
@@ -243,26 +252,28 @@ pub fn parse_audio_tracks(text: &str) -> Option<String> {
         ("GERMAN", "German"),
         ("ITALIAN", "Italian"),
         ("JAPANESE", "Japanese"),
-        ("JAP", "Japanese"),
+        ("JPN", "Japanese"),
         ("KOREAN", "Korean"),
         ("KOR", "Korean"),
         ("RUSSIAN", "Russian"),
         ("CHINESE", "Chinese"),
-        ("DUAL", "Dual Audio"),
-        ("MULTI", "Multi Audio"),
     ];
-
+    let mut langs: Vec<&str> = Vec::new();
     for (needle, label) in candidates {
-        if upper.contains(needle) && !langs.contains(&label) {
+        if has(needle) && !langs.contains(&label) {
             langs.push(label);
         }
     }
-
-    if langs.is_empty() {
-        None
-    } else {
-        Some(langs.join(" + "))
+    if !langs.is_empty() {
+        return Some(langs.join(" + "));
     }
+    // Vague claims only ("Dual Audio" / "Multi Audio" / scene
+    // "MULTi") name no language and the file may carry a single
+    // track (user, 2026-12-30: labelled multi/dual, player had
+    // Japanese only). Show no multi/dual label at all (user rule):
+    // only a named language is shown, Hindi > English > original.
+    let _ = has;
+    None
 }
 
 fn extract_domain_label(url: &str) -> Option<String> {
@@ -495,6 +506,37 @@ fn parse_seeders(text: &str) -> Option<u32> {
     None
 }
 
+/// Episode-only marker: standalone `E56` / `EP05` (not part of
+/// SxxEyy, which `parse_season_episode` handles, and not a codec
+/// or resolution token).
+fn parse_episode_only(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if (bytes[i] == b'E' || bytes[i] == b'e')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i + 1;
+            if j < bytes.len() && (bytes[j] == b'P' || bytes[j] == b'p') {
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start && j - start <= 4 {
+                if let Ok(n) = text[start..j].parse::<usize>() {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn stream_item_to_release(
     addon_name: &str,
     stream: &StreamItem,
@@ -520,10 +562,23 @@ pub fn stream_item_to_release_mapped(
     if season > 0 && episode > 0 {
         if let Some((stream_s, stream_e)) = parse_season_episode(&combined_text) {
             let exact = stream_s == season && stream_e == episode;
-            // Absolute numbering equivalence: "E56" / S01E56 pack file
-            // is S02E05 when the mapping says so.
-            let absolute_match = absolute.is_some_and(|abs| stream_e == abs);
+            // Absolute numbering equivalence: S01E56 pack file is
+            // S02E05 when the mapping says so — but only from a
+            // season-compatible listing (Phase 4: S03E56 is not
+            // S02E05 just because 56 is the absolute number).
+            let absolute_match = absolute.is_some_and(|abs| {
+                stream_e == abs && (stream_s == 1 || stream_s == season)
+            });
             if !exact && !absolute_match {
+                return None;
+            }
+        } else if let Some(stream_e) = parse_episode_only(&combined_text) {
+            // No S/E marker, but an episode-only marker ("E56",
+            // "EP05") that matches neither the episode nor its
+            // absolute number is a different episode — the old
+            // filter passed it blind. Truly unmarked streams
+            // still pass: the addon was queried by exact ID.
+            if stream_e != episode && absolute != Some(stream_e) {
                 return None;
             }
         }
@@ -950,5 +1005,47 @@ mod tests {
             "https://example.com/stream.mp4"
         );
         assert!(release.mirrors[0].direct_file);
+    }
+
+    #[test]
+    fn audio_tracks_named_languages_only() {
+        assert_eq!(
+            parse_audio_tracks("Anime S01E01 1080p Hindi + Japanese Dual Audio"),
+            Some("Hindi + Japanese".to_string())
+        );
+        assert_eq!(
+            parse_audio_tracks("Anime.S01E01.MULTi.1080p.WEB"),
+            None
+        );
+        assert_eq!(
+            parse_audio_tracks("Anime S01E01 Dual Audio 720p"),
+            None
+        );
+        // Substrings must not invent languages.
+        assert_eq!(parse_audio_tracks("The Shining 1980 1080p"), None);
+        assert_eq!(parse_audio_tracks("Ben 10 S01E01 720p"), None);
+        assert_eq!(
+            parse_audio_tracks("Show S01E01 [HIN] 1080p"),
+            Some("Hindi".to_string())
+        );
+    }
+    #[test]
+    fn absolute_stream_match_is_season_compatible() {
+        let item = |title: &str| -> StreamItem {
+            serde_json::from_str(&format!(
+                r#"{{"name":"Torrentio","title":"{title}","url":"https://example.com/s.mp4"}}"#
+            ))
+            .expect("parse")
+        };
+        // S2E5, absolute 56: S01E56 pack file matches, S03E56 does not.
+        assert!(stream_item_to_release_mapped("T", &item("Show S01E56 1080p"), 2, 5, Some(56)).is_some());
+        assert!(stream_item_to_release_mapped("T", &item("Show S03E56 1080p"), 2, 5, Some(56)).is_none());
+        assert!(stream_item_to_release_mapped("T", &item("Show S02E05 1080p"), 2, 5, Some(56)).is_some());
+        // Episode-only markers: matching absolute passes, wrong ep fails.
+        assert!(stream_item_to_release_mapped("T", &item("Show - E56 1080p"), 2, 5, Some(56)).is_some());
+        assert!(stream_item_to_release_mapped("T", &item("Show - E57 1080p"), 2, 5, Some(56)).is_none());
+        assert!(stream_item_to_release_mapped("T", &item("Show EP05 1080p"), 2, 5, Some(56)).is_some());
+        // Truly unmarked still passes (queried by exact ID).
+        assert!(stream_item_to_release_mapped("T", &item("Show 1080p WEB"), 2, 5, Some(56)).is_some());
     }
 }
