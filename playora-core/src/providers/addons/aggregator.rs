@@ -55,6 +55,28 @@ pub async fn aggregate_streams_for_ids(
     .await
 }
 
+/// IDs one addon is asked for: every namespace it declares,
+/// bounded. The bound is 4, not 3 (phase 4): candidate IDs are
+/// [imdb, kitsu:episode, tmdb, kitsu:absolute] and take(3) cut
+/// the absolute-episode kitsu ID — the one numbering many anime
+/// addons actually answer for later seasons.
+fn pick_addon_ids(candidate_ids: &[String], id_prefixes: &[String]) -> Vec<String> {
+    if id_prefixes.is_empty() {
+        return vec![candidate_ids[0].clone()];
+    }
+    let matching: Vec<String> = candidate_ids
+        .iter()
+        .filter(|cid| id_prefixes.iter().any(|p| cid.starts_with(p.as_str())))
+        .take(4)
+        .cloned()
+        .collect();
+    if matching.is_empty() {
+        vec![candidate_ids[0].clone()]
+    } else {
+        matching
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn aggregate_streams_for_ids_mapped(
     client: &AddonClient,
@@ -85,22 +107,8 @@ pub async fn aggregate_streams_for_ids_mapped(
         // answering both tt and kitsu was only asked one, and
         // the other namespace's streams never appeared). IDs are
         // identity-verified upstream and releases dedupe by
-        // hash/URL below, so asking both is safe. Bounded at 3.
-        let picked_ids: Vec<String> = if addon.id_prefixes.is_empty() {
-            vec![candidate_ids[0].clone()]
-        } else {
-            let matching: Vec<String> = candidate_ids
-                .iter()
-                .filter(|cid| addon.id_prefixes.iter().any(|p| cid.starts_with(p.as_str())))
-                .take(3)
-                .cloned()
-                .collect();
-            if matching.is_empty() {
-                vec![candidate_ids[0].clone()]
-            } else {
-                matching
-            }
-        };
+        // hash/URL below, so asking both is safe. Bounded (see pick_addon_ids).
+        let picked_ids = pick_addon_ids(candidate_ids, &addon.id_prefixes);
       for picked_id in picked_ids {
         let base_url = AddonClient::base_addon_url(&addon.manifest_url);
         let addon_name = addon.name.clone();
@@ -202,6 +210,16 @@ pub async fn aggregate_streams_for_ids_mapped(
                     existing.mirrors.push(m);
                 }
             }
+            // Mirror-preserving dedupe (phase 3): the duplicate's
+            // seeders and Hindi label survive into the kept row.
+            existing.seeders = match (existing.seeders, rel.seeders) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            crate::providers::language::merge_language_label(
+                &mut existing.language,
+                rel.language,
+            );
         } else {
             deduplicated.push(rel);
         }
@@ -244,6 +262,32 @@ fn quality_score(quality: Option<&str>) -> u32 {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn pick_addon_ids_preserves_absolute_kitsu() {
+        let ids: Vec<String> = [
+            "tt1234567:2:5",
+            "kitsu:46474:5",
+            "tmdb:999:2:5",
+            "kitsu:46474:56",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let prefixes: Vec<String> = ["tt", "kitsu:", "tmdb:"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let picked = pick_addon_ids(&ids, &prefixes);
+        assert_eq!(picked.len(), 4);
+        assert!(picked.iter().any(|i| i == "kitsu:46474:56"));
+        // Narrow prefixes still filter; empty prefixes ask the first.
+        assert_eq!(
+            pick_addon_ids(&ids, &["kitsu:".to_string()]),
+            vec!["kitsu:46474:5".to_string(), "kitsu:46474:56".to_string()]
+        );
+        assert_eq!(pick_addon_ids(&ids, &[]), vec!["tt1234567:2:5".to_string()]);
+    }
 
     // Chunk 3: a torrent-only addon is no longer "blocked" — its infoHash
     // streams are kept as magnet Releases. Only an addon whose streams
