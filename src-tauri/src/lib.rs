@@ -592,10 +592,12 @@ async fn search_media(
             .await
             .map_err(|e| e.user_message(ProviderKind::MovieBox));
     }
+    // Source chip: same query cleaning/expansion, merging and
+    // dead-title filter as All, isolated to this one provider.
     let kind = parse_provider(provider.as_deref());
     state
         .service
-        .search_typed(kind, &q, 1)
+        .search_provider_query(kind, &q)
         .await
         .map_err(|e| e.user_message(kind))
 }
