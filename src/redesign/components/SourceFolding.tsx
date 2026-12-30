@@ -348,6 +348,21 @@ export function SourceFolding({
     <div className="space-y-2.5">
       {bestRanked && row(bestRanked, true)}
       {orderedGroups.map((g) => {
+        // Settled empty providers collapse to one line at the bottom
+        // (2026-12-30): accounted for, not decorative full cards.
+        if (g.ranked.length === 0 && g.state !== 'checking') {
+          return (
+            <div
+              key={g.provider}
+              className="rounded-xl border border-white/[0.05] px-3.5 py-2 flex items-center gap-2 text-[12px]"
+            >
+              <span className="font-medium text-zinc-400">{providerLabel(g.provider)}</span>
+              <span className="text-zinc-500">
+                {g.state === 'unreachable' ? "Couldn't check — will retry" : 'No sources found'}
+              </span>
+            </div>
+          )
+        }
         const open = openProvider === g.provider
         const huge = g.ranked.filter((r) => (r.release.size_bytes ?? 0) > HUGE_BYTES)
         const normal = g.ranked.filter((r) => (r.release.size_bytes ?? 0) <= HUGE_BYTES)
@@ -369,7 +384,9 @@ export function SourceFolding({
                   {providerLabel(g.provider)}
                 </span>
                 {g.state === 'checking' && g.ranked.length === 0 ? (
-                  <span className="block text-[11px] text-zinc-400 mt-1">Checking…</span>
+                  <span className="flex items-center gap-1.5 text-[11px] text-zinc-400 mt-1">
+                    <Loader2 className="w-3 h-3 animate-spin" /> Checking…
+                  </span>
                 ) : g.state === 'unreachable' && g.ranked.length === 0 ? (
                   <span className="block text-[11px] text-zinc-400 mt-1">
                     Couldn't check — try again
