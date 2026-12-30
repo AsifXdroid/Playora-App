@@ -79,31 +79,80 @@ pub struct ParsedTitle {
     pub year: Option<i32>,
 }
 
+/// Combining accent marks that only decorate a Latin/Greek base
+/// letter (decomposed "café" = e + U+0301). Dropped so decomposed
+/// and precomposed spellings normalise alike. Indic vowel signs /
+/// virama live in their script blocks, not here, and are kept.
+fn is_droppable_combining_mark(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF
+        | 0x20D0..=0x20FF | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F)
+}
+
+/// Characters that separate title tokens: whitespace, punctuation
+/// and symbols. Everything else — letters, digits, combining
+/// marks (Devanagari virama U+094D is not `is_alphanumeric`, and
+/// splitting on it fragmented "दिल्ली" into "दिल" + "ली"), ZWJ/ZWNJ
+/// conjunct joiners — stays inside the token. Native-script names
+/// still match exactly only; this just stops shredding them.
+fn is_title_separator(c: char) -> bool {
+    if c.is_whitespace() || c.is_control() {
+        return true;
+    }
+    if c.is_ascii() {
+        return !c.is_ascii_alphanumeric();
+    }
+    // ZWJ / ZWNJ join Indic conjuncts; never separators.
+    if matches!(c, '\u{200c}' | '\u{200d}') {
+        return false;
+    }
+    matches!(c as u32,
+        0x00A0..=0x00BF          // nbsp, ¡¢£¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿
+        | 0x0964..=0x0965        // Devanagari danda
+        | 0x104A..=0x104B        // Myanmar punctuation
+        | 0x17D4..=0x17D6        // Khmer punctuation
+        | 0x2000..=0x206F        // general punctuation (ZWJ/ZWNJ handled above)
+        | 0x2190..=0x2BFF        // arrows, math, dingbats (★ etc.)
+        | 0x2E00..=0x2E7F        // supplemental punctuation
+        | 0x3000..=0x303F        // CJK punctuation
+        | 0xFE10..=0xFE1F | 0xFE30..=0xFE6F
+        | 0xFF01..=0xFF0F | 0xFF1A..=0xFF20 | 0xFF3B..=0xFF40 | 0xFF5B..=0xFF65
+        | 0x1F000..=0x1FAFF) // emoji / pictographs
+}
+
 fn tokenize_title(raw: &str) -> Vec<String> {
     let mut folded = String::with_capacity(raw.len());
     for c in raw.chars() {
         if c.is_ascii() {
-            folded.push(c.to_ascii_lowercase());
+            if c.is_ascii_alphanumeric() {
+                folded.push(c.to_ascii_lowercase());
+            } else {
+                folded.push(' ');
+            }
         } else {
             match c {
                 'æ' | 'Æ' => folded.push_str("ae"),
                 'œ' | 'Œ' => folded.push_str("oe"),
                 'ß' => folded.push_str("ss"),
+                _ if is_droppable_combining_mark(c) => {}
+                _ if is_title_separator(c) => folded.push(' '),
                 _ => {
-                    let lower = c.to_lowercase().next().unwrap_or(c);
-                    if let Some(base) = strip_diacritic(lower) {
-                        folded.push(base);
-                    } else if lower.is_alphanumeric() {
-                        folded.push(lower);
-                    } else {
-                        folded.push(' ');
+                    for lower in c.to_lowercase() {
+                        if is_droppable_combining_mark(lower) {
+                            continue;
+                        }
+                        if let Some(base) = strip_diacritic(lower) {
+                            folded.push(base);
+                        } else {
+                            folded.push(lower);
+                        }
                     }
                 }
             }
         }
     }
     folded
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| c == ' ')
         .filter(|t| !t.is_empty())
         .map(|t| t.to_string())
         .collect()
@@ -154,6 +203,28 @@ fn parse_roman(token: &str) -> Option<u32> {
     })
 }
 
+/// Word numerals ("Part Two", "Season Three") and ordinal words
+/// ("Second Season", "First Part"). Only consulted next to a
+/// season/part/cour marker, so a title word like "Two" in
+/// "Two and a Half Men" is never eaten on its own.
+fn parse_word_number(token: &str) -> Option<u32> {
+    Some(match token {
+        "one" | "first" => 1,
+        "two" | "second" => 2,
+        "three" | "third" => 3,
+        "four" | "fourth" => 4,
+        "five" | "fifth" => 5,
+        "six" | "sixth" => 6,
+        "seven" | "seventh" => 7,
+        "eight" | "eighth" => 8,
+        "nine" | "ninth" => 9,
+        "ten" | "tenth" => 10,
+        "eleven" | "eleventh" => 11,
+        "twelve" | "twelfth" => 12,
+        _ => return None,
+    })
+}
+
 fn parse_ordinal(token: &str) -> Option<u32> {
     for suffix in ["st", "nd", "rd", "th"] {
         if let Some(num) = token.strip_suffix(suffix) {
@@ -174,7 +245,9 @@ fn parse_small_number(token: &str) -> Option<u32> {
         }
         return None;
     }
-    parse_ordinal(token).or_else(|| parse_roman(token))
+    parse_ordinal(token)
+        .or_else(|| parse_roman(token))
+        .or_else(|| parse_word_number(token))
 }
 
 /// `s02`, `s2`, `s02e05` season markers.
@@ -226,13 +299,59 @@ pub fn parse_title(raw: &str, episodic: bool) -> ParsedTitle {
             tokens.remove(0);
         } else if matches!(
             first.as_str(),
-            "cam" | "hdcam" | "hdts" | "telesync" | "telecine" | "hdrip"
-                | "webrip" | "webdl" | "bluray" | "2160p" | "1080p" | "720p"
-                | "480p" | "4k" | "uhd"
+            "cam"
+                | "hdcam"
+                | "hdts"
+                | "telesync"
+                | "telecine"
+                | "hdrip"
+                | "webrip"
+                | "webdl"
+                | "bluray"
+                | "2160p"
+                | "1080p"
+                | "720p"
+                | "480p"
+                | "4k"
+                | "uhd"
         ) {
             tokens.remove(0);
         } else {
             break;
+        }
+    }
+
+    // Season-at-front forms: "Season 2 Black Clover", "S02 Black
+    // Clover", "2nd Season Black Clover", "Final Season Show".
+    // Only when a real base remains after the marker.
+    if tokens.len() >= 3 {
+        if tokens[0] == "season" {
+            if tokens[1] == "final" {
+                final_season = true;
+                tokens.drain(..2);
+            } else if let Some(n) = parse_small_number(&tokens[1].clone()) {
+                if season.is_none() {
+                    season = Some(n);
+                }
+                tokens.drain(..2);
+            }
+        } else if tokens[0] == "final" && tokens[1] == "season" {
+            final_season = true;
+            tokens.drain(..2);
+        } else if tokens[1] == "season" {
+            if let Some(n) =
+                parse_ordinal(&tokens[0].clone()).or_else(|| parse_word_number(&tokens[0].clone()))
+            {
+                if season.is_none() {
+                    season = Some(n);
+                }
+                tokens.drain(..2);
+            }
+        } else if let Some(n) = parse_s_token(&tokens[0].clone()) {
+            if season.is_none() {
+                season = Some(n);
+            }
+            tokens.remove(0);
         }
     }
 
@@ -269,7 +388,7 @@ pub fn parse_title(raw: &str, episodic: bool) -> ParsedTitle {
                     tokens.truncate(tokens.len() - 2);
                     continue;
                 }
-                if let Some(n) = parse_ordinal(&prev) {
+                if let Some(n) = parse_ordinal(&prev).or_else(|| parse_word_number(&prev)) {
                     if season.is_none() {
                         season = Some(n);
                     }
@@ -295,7 +414,7 @@ pub fn parse_title(raw: &str, episodic: bool) -> ParsedTitle {
                 }
             }
             if episodic && matches!(last.as_str(), "part" | "cour") {
-                if let Some(n) = parse_ordinal(&prev) {
+                if let Some(n) = parse_ordinal(&prev).or_else(|| parse_word_number(&prev)) {
                     if part.is_none() {
                         part = Some(n);
                     }
@@ -337,6 +456,11 @@ pub fn parse_title(raw: &str, episodic: bool) -> ParsedTitle {
                 tokens.truncate(tokens.len() - 2);
                 continue;
             }
+            // "Show The Final Season" leaves a dangling article.
+            if matches!(last.as_str(), "the" | "a" | "an") {
+                tokens.pop();
+                continue;
+            }
             if is_release_tag_token(&last) || is_edition_token(&last) {
                 tokens.pop();
                 continue;
@@ -365,14 +489,55 @@ pub fn normalize_title(raw: &str) -> String {
 fn is_release_tag_token(token: &str) -> bool {
     matches!(
         token,
-        "cam" | "hdcam" | "hdrip" | "webrip" | "webdl" | "bluray" | "brrip"
-            | "dvdrip" | "hdts" | "telesync" | "telecine" | "predvd" | "dvdscr"
-            | "hdtv" | "hd" | "sd" | "4k" | "uhd" | "2160p" | "1440p" | "1080p"
-            | "720p" | "576p" | "480p" | "360p" | "240p"
-            | "hindi" | "english" | "tamil" | "telugu" | "kannada" | "malayalam"
-            | "bengali" | "marathi" | "punjabi" | "gujarati" | "urdu" | "dubbed"
-            | "dub" | "subbed" | "subs" | "sub" | "esub" | "esubs" | "audio"
-            | "multi" | "dual" | "org" | "original"
+        "cam"
+            | "hdcam"
+            | "hdrip"
+            | "webrip"
+            | "webdl"
+            | "bluray"
+            | "brrip"
+            | "dvdrip"
+            | "hdts"
+            | "telesync"
+            | "telecine"
+            | "predvd"
+            | "dvdscr"
+            | "hdtv"
+            | "hd"
+            | "sd"
+            | "4k"
+            | "uhd"
+            | "2160p"
+            | "1440p"
+            | "1080p"
+            | "720p"
+            | "576p"
+            | "480p"
+            | "360p"
+            | "240p"
+            | "hindi"
+            | "english"
+            | "tamil"
+            | "telugu"
+            | "kannada"
+            | "malayalam"
+            | "bengali"
+            | "marathi"
+            | "punjabi"
+            | "gujarati"
+            | "urdu"
+            | "dubbed"
+            | "dub"
+            | "subbed"
+            | "subs"
+            | "sub"
+            | "esub"
+            | "esubs"
+            | "audio"
+            | "multi"
+            | "dual"
+            | "org"
+            | "original"
     )
 }
 
@@ -433,16 +598,6 @@ fn edit_similarity(a: &str, b: &str) -> f32 {
     1.0 - (prev[b.len()] as f32 / max_len)
 }
 
-/// Title-only similarity used to pick the best of a candidate's
-/// main/alt titles before the full scoring gates run.
-fn title_similarity(a: &str, b: &str) -> f32 {
-    if a == b {
-        1.0
-    } else {
-        token_overlap(a, b).max(edit_similarity(a, b))
-    }
-}
-
 /// Score a search candidate against the title the user is watching.
 pub fn score_candidate(
     title: &str,
@@ -498,7 +653,33 @@ pub fn score_candidate_for_season(
         if query.final_season && cand.season == Some(1) {
             continue;
         }
-        let score = base_similarity(&query.base, &cand.base, episodic);
+        // Part/cour is identity (Phase 4): Part 1 never serves
+        // Part 2. A part-specific candidate for a base query (or
+        // the reverse) is ask-band only — it may be the right
+        // cour, but auto-playing it can start the wrong half.
+        if let (Some(q), Some(c)) = (query.part, cand.part) {
+            if q != c {
+                continue;
+            }
+        }
+        let mut cap = 1.0f32;
+        if query.part != cand.part
+            && (query.part.is_some_and(|n| n >= 2) || cand.part.is_some_and(|n| n >= 2))
+        {
+            cap = cap.min(AUTO_SWITCH_THRESHOLD - 0.01);
+        }
+        // "Final Season" is unresolved identity: without knowing
+        // which season is final, a numbered/base candidate for a
+        // final-season query (or a final-season candidate for a
+        // numbered query) is ask-band, never auto. Both-final is
+        // exact. S1 for a final query already failed above.
+        if query.final_season != cand.final_season
+            && (query.final_season || cand.final_season)
+            && (query.season.is_some() || cand.season.is_some() || query.final_season)
+        {
+            cap = cap.min(AUTO_SWITCH_THRESHOLD - 0.01);
+        }
+        let score = base_similarity(&query.base, &cand.base, episodic).min(cap);
         if score > best_title_score {
             best_title_score = score;
         }
@@ -507,20 +688,95 @@ pub fn score_candidate_for_season(
         return 0.0;
     }
     let want_year = year.or(query.year);
-    let year_adjust = match (want_year, cand_year) {
+    let (year_adjust, year_known) = match (want_year, cand_year) {
         (Some(want), Some(got)) => {
             let diff = (want - got).abs();
             if diff == 0 {
-                0.0
+                (0.0, true)
             } else if diff == 1 {
-                -0.07
+                (-0.07, true)
             } else {
                 return 0.0;
             }
         }
-        _ => -0.03,
+        _ => (-0.03, false),
     };
-    (best_title_score + year_adjust).clamp(0.0, 1.0)
+    let score = (best_title_score + year_adjust).clamp(0.0, 1.0);
+    if year_known {
+        score
+    } else {
+        // Remake guard (Phase 1 safety): an exact title with a missing
+        // year on either side cannot tell a remake from the original,
+        // so it caps in the ask band — never auto-play / auto-learn.
+        score.min(AUTO_SWITCH_THRESHOLD - 0.01)
+    }
+}
+
+/// Strict identity check before trusting a hit's IDs or a learned /
+/// cached subject: parsed-base alias intersection (exact, no fuzzy),
+/// episodic type must agree, known years must be within one year, and
+/// the candidate's primary title must not be a different (or more
+/// specific) season/part than the query. `query_season` overrides the
+/// season parsed from the query names (in-player Next knows the
+/// season even when the title does not say it). Missing year is not
+/// a conflict here — callers that auto-play must additionally apply
+/// the remake guard (score cap / ambiguity check).
+#[allow(clippy::too_many_arguments)]
+pub fn verified_identity(
+    query_names: &[String],
+    query_year: Option<i32>,
+    query_type: MediaType,
+    query_season: Option<u32>,
+    cand_title: &str,
+    cand_alt_titles: &[String],
+    cand_year: Option<i32>,
+    cand_type: MediaType,
+) -> bool {
+    if cand_type.is_episodic() != query_type.is_episodic() {
+        return false;
+    }
+    if let (Some(want), Some(got)) = (query_year, cand_year)
+        && (want - got).abs() > 1
+    {
+        return false;
+    }
+    let episodic = query_type.is_episodic();
+    let cand_primary = parse_title(cand_title, episodic);
+    if cand_primary.base.is_empty() {
+        return false;
+    }
+    let want_season = query_season.or_else(|| {
+        query_names
+            .first()
+            .and_then(|t| parse_title(t, episodic).season)
+    });
+    // A season/part-specific candidate (S2, Part 2) never proves the
+    // base show or a different season, even when one of its aliases
+    // is the plain franchise name. A base-show candidate may serve
+    // a later-season query (show-level IDs, absolute episodes).
+    let season_ok = match (want_season, cand_primary.season) {
+        (Some(want), Some(got)) => want == got,
+        (None, Some(got)) => got <= 1,
+        _ => true,
+    };
+    if !season_ok {
+        return false;
+    }
+    let want_part = query_names
+        .first()
+        .and_then(|t| parse_title(t, episodic).part);
+    let part_ok = match (want_part, cand_primary.part) {
+        (Some(want), Some(got)) => want == got,
+        (None, Some(got)) => got <= 1,
+        _ => true,
+    };
+    if !part_ok {
+        return false;
+    }
+    let cand_names: Vec<String> = std::iter::once(cand_title.to_string())
+        .chain(cand_alt_titles.iter().cloned())
+        .collect();
+    alias_sets_intersect(query_names, &cand_names, episodic)
 }
 
 /// Base-name similarity with containment + trigram (Phase 2 scoring
@@ -542,8 +798,20 @@ fn base_similarity(a: &str, b: &str, episodic: bool) -> f32 {
         let sequel_marker = extra.iter().any(|t| {
             matches!(
                 **t,
-                "part" | "chapter" | "volume" | "vol" | "two" | "three"
-                    | "four" | "five" | "ii" | "iii" | "iv" | "2" | "3" | "4"
+                "part"
+                    | "chapter"
+                    | "volume"
+                    | "vol"
+                    | "two"
+                    | "three"
+                    | "four"
+                    | "five"
+                    | "ii"
+                    | "iii"
+                    | "iv"
+                    | "2"
+                    | "3"
+                    | "4"
             )
         });
         let harmless_extra = extra.iter().all(|t| {
@@ -599,51 +867,190 @@ fn trigram_dice(a: &str, b: &str) -> f32 {
 /// Alias-set intersection: any parsed base of A equals any of B.
 /// Native-script aliases match exactly only (no cross-script fuzzy).
 pub fn alias_sets_intersect(a: &[String], b: &[String], episodic: bool) -> bool {
-    let a_bases: Vec<String> = a
+    let a_parsed: Vec<ParsedTitle> = a
         .iter()
-        .map(|t| parse_title(t, episodic).base)
-        .filter(|t| !t.is_empty())
+        .map(|t| parse_title(t, episodic))
+        .filter(|t| !t.base.is_empty())
         .collect();
     b.iter().any(|t| {
-        let base = parse_title(t, episodic).base;
-        !base.is_empty() && a_bases.contains(&base)
+        let cand = parse_title(t, episodic);
+        !cand.base.is_empty()
+            && a_parsed.iter().any(|q| {
+                q.base == cand.base
+                    // Known-vs-known part/season conflicts are
+                    // different identity (Part 1 vs Part 2, S1 vs
+                    // S2 names); base-vs-specific still intersects
+                    // so season packs keep matching the show.
+                    && !matches!((q.part, cand.part), (Some(x), Some(y)) if x != y)
+                    && !matches!((q.season, cand.season), (Some(x), Some(y)) if x != y)
+            })
     })
 }
 
-/// Absolute <-> (season, episode) mapping from season episode counts.
+/// True when a name is written mostly in Latin script (providers
+/// search those best); native-script names are still kept via the
+/// diversity slot in `rank_alias_names`.
+fn is_mostly_latin(name: &str) -> bool {
+    let (mut latin, mut other) = (0usize, 0usize);
+    for c in name.chars().filter(|c| c.is_alphabetic()) {
+        if (c as u32) < 0x0250 {
+            latin += 1;
+        } else {
+            other += 1;
+        }
+    }
+    latin >= other
+}
+
+/// Rank alias names before any cap is applied (Phase 3 coverage:
+/// was first-come-first-kept, so AniList synonyms crowded out
+/// romaji/native and the cap dropped the useful names). The first
+/// name (the title/query itself) always stays first. The rest are
+/// scored: Latin script first, sane length (abbreviations and
+/// sentence-long synonyms sink), source order as tiebreak — source
+/// order is meaningful now that AniList/Kitsu put romaji/native
+/// before synonyms. One native-script name is guaranteed a slot
+/// when one exists, so donghua/Korean titles keep their home name.
+pub fn rank_alias_names(names: &[String], cap: usize) -> Vec<String> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut unique: Vec<&String> = Vec::new();
+    for name in names {
+        let key = name.trim().to_lowercase();
+        if key.is_empty() || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        unique.push(name);
+    }
+    if unique.len() <= 1 {
+        return unique.into_iter().cloned().collect();
+    }
+    let score = |name: &str| -> i32 {
+        let chars = name.chars().count() as i32;
+        let mut s = 0;
+        if is_mostly_latin(name) {
+            s += 40;
+        }
+        // Ideal searchable length; penalise abbreviations ("BC")
+        // and over-long synonym phrases.
+        s -= match chars {
+            0..=2 => 30,
+            3 => 12,
+            4..=40 => 0,
+            41..=60 => 8,
+            _ => 20 + (chars - 60) / 4,
+        };
+        let tokens = name.split_whitespace().count() as i32;
+        if tokens > 6 {
+            s -= (tokens - 6) * 3;
+        }
+        s
+    };
+    let mut rest: Vec<(usize, &String)> = unique[1..].iter().copied().enumerate().collect();
+    rest.sort_by(|a, b| score(b.1).cmp(&score(a.1)).then_with(|| a.0.cmp(&b.0)));
+    let mut picked: Vec<&String> = vec![unique[0]];
+    for (_, name) in rest.iter().take(cap - 1) {
+        picked.push(name);
+    }
+    // Diversity slot: swap the last pick for the best native-script
+    // name when none made the cut.
+    if cap >= 2
+        && !picked[1..].iter().any(|n| !is_mostly_latin(n))
+        && let Some((_, native)) = rest.iter().find(|(_, n)| !is_mostly_latin(n))
+        && !picked.contains(native)
+    {
+        let last = picked.len() - 1;
+        picked[last] = native;
+    }
+    picked.into_iter().cloned().collect()
+}
+
+/// Absolute <-> (season, episode) mapping from season episode
+/// counts **keyed by season number** (Phase 4). Positional counts
+/// broke on specials (season 0) and gaps: a missing season's
+/// count silently shifted every later offset. Here season 0
+/// never offsets regular numbering, and a gap in 1..season makes
+/// the mapping unknown (`None`) instead of wrong.
 /// Black Clover: one 170-ep AniList entry, multi-season packs.
-pub fn absolute_episode(season_counts: &[usize], season: usize, episode: usize) -> Option<usize> {
+pub fn absolute_episode_by_season(
+    season_counts: &[(usize, usize)],
+    season: usize,
+    episode: usize,
+) -> Option<usize> {
     if season == 0 || episode == 0 {
         return None;
     }
     let mut offset = 0usize;
-    for (idx, count) in season_counts.iter().enumerate() {
-        if idx + 1 == season {
-            if episode <= *count {
-                return Some(offset + episode);
-            }
+    for prior in 1..season {
+        let count = season_counts
+            .iter()
+            .find(|(n, _)| *n == prior)
+            .map(|(_, c)| *c)?;
+        if count == 0 {
             return None;
         }
         offset += count;
     }
+    if let Some((_, count)) = season_counts.iter().find(|(n, _)| *n == season)
+        && episode > *count
+    {
+        return None;
+    }
+    Some(offset + episode)
+}
+
+pub fn season_episode_from_absolute_by_season(
+    season_counts: &[(usize, usize)],
+    absolute: usize,
+) -> Option<(usize, usize)> {
+    if absolute == 0 {
+        return None;
+    }
+    let mut seasons: Vec<(usize, usize)> = season_counts
+        .iter()
+        .copied()
+        .filter(|(n, c)| *n >= 1 && *c > 0)
+        .collect();
+    seasons.sort_by_key(|(n, _)| *n);
+    seasons.dedup_by_key(|(n, _)| *n);
+    let mut offset = 0usize;
+    for (idx, (number, count)) in seasons.iter().enumerate() {
+        // Seasons must be contiguous from 1; a gap means the
+        // absolute position of later seasons is unknown.
+        if *number != idx + 1 {
+            return None;
+        }
+        if absolute <= offset + count {
+            return Some((*number, absolute - offset));
+        }
+        offset += count;
+    }
     None
+}
+
+/// Positional-counts wrapper (counts[i] = season i+1).
+pub fn absolute_episode(season_counts: &[usize], season: usize, episode: usize) -> Option<usize> {
+    let by_season: Vec<(usize, usize)> = season_counts
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (i + 1, *c))
+        .collect();
+    absolute_episode_by_season(&by_season, season, episode)
 }
 
 pub fn season_episode_from_absolute(
     season_counts: &[usize],
     absolute: usize,
 ) -> Option<(usize, usize)> {
-    if absolute == 0 {
-        return None;
-    }
-    let mut offset = 0usize;
-    for (idx, count) in season_counts.iter().enumerate() {
-        if absolute <= offset + count {
-            return Some((idx + 1, absolute - offset));
-        }
-        offset += count;
-    }
-    None
+    let by_season: Vec<(usize, usize)> = season_counts
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (i + 1, *c))
+        .collect();
+    season_episode_from_absolute_by_season(&by_season, absolute)
 }
 
 /// Config key for a per-title provider pin: normalised title + year + type.
@@ -656,7 +1063,7 @@ pub fn pin_key(title: &str, year: Option<i32>, media_type: MediaType) -> String 
         MediaType::Anime => "anime",
     };
     let parsed = parse_title(title, media_type.is_episodic());
-    format!(
+    let mut key = format!(
         "{}|{}|{type_str}|s{}|p{}",
         parsed.base,
         year.or(parsed.year)
@@ -664,7 +1071,11 @@ pub fn pin_key(title: &str, year: Option<i32>, media_type: MediaType) -> String 
             .unwrap_or_default(),
         parsed.season.map(|n| n.to_string()).unwrap_or_default(),
         parsed.part.map(|n| n.to_string()).unwrap_or_default()
-    )
+    );
+    if parsed.final_season {
+        key.push_str("|f1");
+    }
+    key
 }
 
 /// Match-cache key: normalised title + year + type.
@@ -679,7 +1090,11 @@ pub fn negative_cache_key(
     media_type: MediaType,
     provider: crate::providers::models::ProviderKind,
 ) -> String {
-    format!("{}|{}", match_cache_key(title, year, media_type), provider.cache_key())
+    format!(
+        "{}|{}",
+        match_cache_key(title, year, media_type),
+        provider.cache_key()
+    )
 }
 
 #[cfg(test)]
@@ -698,8 +1113,8 @@ mod tests {
             year: year.map(|y| y.to_string()),
             poster_url: None,
             season_count: None,
-        alt_titles: Vec::new(),
-        ids: Default::default(),
+            alt_titles: Vec::new(),
+            ids: Default::default(),
         }
     }
 
@@ -779,23 +1194,11 @@ mod tests {
         );
         // Requested-season guard: S2 pack never serves S1.
         assert_eq!(
-            score_candidate_for_season(
-                "Black Clover",
-                Some(2017),
-                MediaType::Anime,
-                &s2,
-                Some(1)
-            ),
+            score_candidate_for_season("Black Clover", Some(2017), MediaType::Anime, &s2, Some(1)),
             0.0
         );
         assert_eq!(
-            score_candidate_for_season(
-                "Black Clover",
-                Some(2017),
-                MediaType::Anime,
-                &s2,
-                Some(2)
-            ),
+            score_candidate_for_season("Black Clover", Some(2017), MediaType::Anime, &s2, Some(2)),
             1.0
         );
     }
@@ -804,14 +1207,20 @@ mod tests {
     fn normalize_strips_diacritics() {
         assert_eq!(normalize_title("Amélie"), "amelie");
         assert_eq!(normalize_title("Café Society"), "cafe society");
-        assert_eq!(normalize_title("Léon: The Professional"), "leon the professional");
+        assert_eq!(
+            normalize_title("Léon: The Professional"),
+            "leon the professional"
+        );
     }
 
     #[test]
     fn dune_remake_trap_year_gate() {
         // Dune (2021) must not match Dune (1984) or Dune: Part Two (2024).
         let old = candidate("Dune 1984", Some("1984"), MediaType::Movie);
-        assert_eq!(score_candidate("Dune", Some(2021), MediaType::Movie, &old), 0.0);
+        assert_eq!(
+            score_candidate("Dune", Some(2021), MediaType::Movie, &old),
+            0.0
+        );
         let part_two = candidate("Dune Part Two 2024", Some("2024"), MediaType::Movie);
         assert_eq!(
             score_candidate("Dune", Some(2021), MediaType::Movie, &part_two),
@@ -842,7 +1251,10 @@ mod tests {
     fn type_mismatch_fails_even_on_exact_title() {
         // Same-name movie vs series is the classic false positive.
         let series = candidate("Dune", Some("2021"), MediaType::Series);
-        assert_eq!(score_candidate("Dune", Some(2021), MediaType::Movie, &series), 0.0);
+        assert_eq!(
+            score_candidate("Dune", Some(2021), MediaType::Movie, &series),
+            0.0
+        );
         let movie = candidate("Dune", Some("2021"), MediaType::Movie);
         assert_eq!(
             score_candidate("Dune", Some(2021), MediaType::Series, &movie),
@@ -855,7 +1267,13 @@ mod tests {
         let s2 = candidate("Solo Leveling Season 2", Some("2024"), MediaType::Series);
         // Same show (identity), wrong season for an S1 request.
         assert_eq!(
-            score_candidate_for_season("Solo Leveling", Some(2024), MediaType::Series, &s2, Some(1)),
+            score_candidate_for_season(
+                "Solo Leveling",
+                Some(2024),
+                MediaType::Series,
+                &s2,
+                Some(1)
+            ),
             0.0
         );
         let s1 = candidate("Solo Leveling", Some("2024"), MediaType::Series);
@@ -871,13 +1289,93 @@ mod tests {
     }
 
     #[test]
-    fn missing_year_is_neutral_not_failure() {
+    fn missing_year_caps_below_auto_remake_guard() {
+        // Exact title, missing year on either side: ask band, never
+        // auto — a same-name remake is indistinguishable without year.
         let no_year = candidate("Tenet", None, MediaType::Movie);
         let score = score_candidate("Tenet", Some(2020), MediaType::Movie, &no_year);
-        assert!(score >= AUTO_SWITCH_THRESHOLD, "score was {score}");
-        let no_year_query = candidate("Tenet 2020", Some("2020"), MediaType::Movie);
-        let score = score_candidate("Tenet", None, MediaType::Movie, &no_year_query);
-        assert!(score >= AUTO_SWITCH_THRESHOLD, "score was {score}");
+        assert!(score >= ASK_THRESHOLD, "score was {score}");
+        assert!(score < AUTO_SWITCH_THRESHOLD, "score was {score}");
+        let no_year_query = candidate("Dune", Some("1984"), MediaType::Movie);
+        let score = score_candidate("Dune", None, MediaType::Movie, &no_year_query);
+        assert!(score < AUTO_SWITCH_THRESHOLD, "score was {score}");
+        // With the year known and matching, exact title still autos.
+        let dated = candidate("Dune", Some("2021"), MediaType::Movie);
+        assert_eq!(
+            score_candidate("Dune", Some(2021), MediaType::Movie, &dated),
+            1.0
+        );
+    }
+
+    #[test]
+    fn verified_identity_checks_alias_year_type_season() {
+        let q = vec!["Demon Slayer".to_string()];
+        // Romaji alias + matching year/type verifies.
+        assert!(verified_identity(
+            &q,
+            Some(2019),
+            MediaType::Anime,
+            None,
+            "Kimetsu no Yaiba",
+            &["Demon Slayer".to_string()],
+            Some(2019),
+            MediaType::Anime,
+        ));
+        // Different title never verifies (first-hit trap).
+        assert!(!verified_identity(
+            &q,
+            Some(2019),
+            MediaType::Anime,
+            None,
+            "Jujutsu Kaisen",
+            &[],
+            Some(2020),
+            MediaType::Anime,
+        ));
+        // Remake year conflict.
+        assert!(!verified_identity(
+            &vec!["Dune".to_string()],
+            Some(2021),
+            MediaType::Movie,
+            None,
+            "Dune",
+            &[],
+            Some(1984),
+            MediaType::Movie,
+        ));
+        // Type conflict: movie hit for episodic query.
+        assert!(!verified_identity(
+            &q,
+            Some(2019),
+            MediaType::Anime,
+            None,
+            "Demon Slayer",
+            &[],
+            Some(2019),
+            MediaType::Movie,
+        ));
+        // Season-specific candidate does not prove the base show,
+        // even via a plain franchise alias; it does prove S2.
+        assert!(!verified_identity(
+            &vec!["Black Clover".to_string()],
+            Some(2017),
+            MediaType::Anime,
+            None,
+            "Black Clover Season 2",
+            &["Black Clover".to_string()],
+            Some(2018),
+            MediaType::Anime,
+        ));
+        assert!(verified_identity(
+            &vec!["Black Clover".to_string()],
+            Some(2018),
+            MediaType::Anime,
+            Some(2),
+            "Black Clover Season 2",
+            &[],
+            Some(2018),
+            MediaType::Anime,
+        ));
     }
 
     #[test]
@@ -1007,5 +1505,125 @@ mod tests {
             pin_key("Tenet", Some(2020), MediaType::Series),
             "type is part of the key"
         );
+    }
+    #[test]
+    fn tokenisation_keeps_combining_mark_scripts_whole() {
+        // Virama (U+094D) is not alphanumeric; splitting on it used
+        // to fragment Devanagari words.
+        assert_eq!(normalize_title("दिल्ली"), "दिल्ली");
+        assert_eq!(normalize_title("क्षत्रिय"), "क्षत्रिय");
+        assert_eq!(normalize_title("मुंबई"), "मुंबई");
+        assert_eq!(
+            parse_title("दिल्ली Season 2", true).base,
+            "दिल्ली",
+            "season extraction still works after a native base"
+        );
+        // ZWJ conjuncts stay one token.
+        assert_eq!(normalize_title("क्\u{200d}ष"), "क्\u{200d}ष");
+        // Decomposed and precomposed Latin accents agree.
+        assert_eq!(normalize_title("Cafe\u{301}"), normalize_title("Café"));
+        assert_eq!(normalize_title("Café"), "cafe");
+        // Symbols/punctuation still separate.
+        assert_eq!(normalize_title("★ Black Clover ★"), "black clover");
+        assert_eq!(normalize_title("鬼滅の刃"), "鬼滅の刃");
+        // Native exact match still works through alias intersection.
+        assert!(alias_sets_intersect(
+            &["दिल्ली".to_string()],
+            &["दिल्ली Season 1".to_string()],
+            true
+        ));
+    }
+
+    #[test]
+    fn rank_alias_names_keeps_romaji_and_native_over_synonyms() {
+        let names: Vec<String> = [
+            "Demon Slayer",
+            "DS",
+            "A Very Long Synonym Phrase Nobody Searches For At All",
+            "Kimetsu no Yaiba",
+            "鬼滅の刃",
+            "Blade of Demon Destruction",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let ranked = rank_alias_names(&names, 4);
+        assert_eq!(ranked[0], "Demon Slayer", "title stays first");
+        assert!(ranked.iter().any(|n| n == "Kimetsu no Yaiba"));
+        assert!(
+            ranked.iter().any(|n| n == "鬼滅の刃"),
+            "native keeps a slot: {ranked:?}"
+        );
+        assert!(!ranked.iter().any(|n| n == "DS"));
+    }
+    #[test]
+    fn part_cour_word_numerals_and_front_season() {
+        assert_eq!(parse_title("Show Part Two", true).part, Some(2));
+        assert_eq!(parse_title("Show Cour 2", true).part, Some(2));
+        assert_eq!(parse_title("Show Second Part", true).part, Some(2));
+        assert_eq!(parse_title("Show Season Three", true).season, Some(3));
+        assert_eq!(parse_title("Show Third Season", true).season, Some(3));
+        let front = parse_title("Season 2 Black Clover", true);
+        assert_eq!((front.base.as_str(), front.season), ("black clover", Some(2)));
+        let front = parse_title("S02 Black Clover", true);
+        assert_eq!((front.base.as_str(), front.season), ("black clover", Some(2)));
+        let front = parse_title("2nd Season Black Clover", true);
+        assert_eq!((front.base.as_str(), front.season), ("black clover", Some(2)));
+        assert!(parse_title("Final Season Attack Show", true).final_season);
+        // Title words that look like numerals survive unmarked.
+        assert_eq!(parse_title("Two and a Half Men", true).base, "two and a half men");
+        // Movie part still stays in the base, word numeral included.
+        assert_eq!(parse_title("Dune Part Two", false).base, "dune part two");
+    }
+
+    #[test]
+    fn part_one_never_scores_as_part_two() {
+        let p2 = candidate("Show Part 2", Some("2024"), MediaType::Anime);
+        assert_eq!(score_candidate("Show Part 1", Some(2024), MediaType::Anime, &p2), 0.0);
+        assert_eq!(score_candidate("Show Part Two", Some(2024), MediaType::Anime, &p2), 1.0);
+        // Base query vs Part 2 candidate: ask band, never auto.
+        let score = score_candidate("Show", Some(2024), MediaType::Anime, &p2);
+        assert!((ASK_THRESHOLD..AUTO_SWITCH_THRESHOLD).contains(&score), "{score}");
+        assert!(!alias_sets_intersect(
+            &["Show Part 1".to_string()],
+            &["Show Part 2".to_string()],
+            true
+        ));
+        assert!(alias_sets_intersect(
+            &["Show".to_string()],
+            &["Show Part 2".to_string()],
+            true
+        ));
+    }
+
+    #[test]
+    fn final_season_unresolved_is_ask_band_not_auto() {
+        let s4 = candidate("Show Season 4", Some("2023"), MediaType::Anime);
+        let score = score_candidate("Show The Final Season", Some(2023), MediaType::Anime, &s4);
+        assert!((ASK_THRESHOLD..AUTO_SWITCH_THRESHOLD).contains(&score), "{score}");
+        let fin = candidate("Show Final Season", Some("2023"), MediaType::Anime);
+        assert_eq!(
+            score_candidate("Show The Final Season", Some(2023), MediaType::Anime, &fin),
+            1.0
+        );
+        // Base query still identity-matches a final-season listing.
+        assert_eq!(score_candidate("Show", Some(2023), MediaType::Anime, &fin), 1.0);
+        assert_ne!(
+            pin_key("Show Final Season", Some(2023), MediaType::Anime),
+            pin_key("Show", Some(2023), MediaType::Anime)
+        );
+    }
+
+    #[test]
+    fn absolute_mapping_by_season_number_specials_and_gaps() {
+        // Specials (season 0) never offset regular numbering.
+        let counts = vec![(0usize, 5usize), (1, 12), (2, 12)];
+        assert_eq!(absolute_episode_by_season(&counts, 2, 3), Some(15));
+        assert_eq!(season_episode_from_absolute_by_season(&counts, 15), Some((2, 3)));
+        // Gap: S2 count unknown -> S3 mapping unknown, not shifted.
+        let gapped = vec![(1usize, 12usize), (3, 12)];
+        assert_eq!(absolute_episode_by_season(&gapped, 3, 1), None);
+        assert_eq!(season_episode_from_absolute_by_season(&gapped, 13), None);
+        assert_eq!(absolute_episode_by_season(&gapped, 1, 13), None);
     }
 }
