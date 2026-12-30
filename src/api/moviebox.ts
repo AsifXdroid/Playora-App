@@ -4,6 +4,9 @@ export type ProviderKind =
   | 'moviebox'
   | 'fourkhdhub'
   | 'dramachi'
+  | 'moviesdrive'
+  | 'hdhub4u'
+  | 'uhdmovies'
   | 'addons'
   | 'bdix_circleftp'
   | 'bdix_dhakaflix'
@@ -207,6 +210,7 @@ export interface UiSettings {
   last_update_check: number
   /** Automatic provider switching (design Part 3 §5). Defaults to true. */
   auto_switch: boolean
+  provider_toggles?: Record<string, boolean>
 }
 
 // --- In-app updates (Android first) -------------------------------------
@@ -605,12 +609,14 @@ export async function saveSettings(
   activeProvider: string,
   downloadDir?: string,
   autoSwitch?: boolean,
+  providerToggles?: Record<string, boolean>,
 ): Promise<void> {
   return invoke<void>('save_settings', {
     defaultPlayer,
     activeProvider,
     downloadDir,
     autoSwitch: autoSwitch ?? null,
+    providerToggles: providerToggles ?? null,
   })
 }
 
