@@ -4,9 +4,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const FAILURE_TRIP_THRESHOLD: u32 = 2;
-const BASE_COOLDOWN_SECS: u64 = 60;
-const MAX_COOLDOWN_SECS: u64 = 600;
+/// Breaker tuning (phase 5): threshold 2 tripped on one bad
+/// network moment (two variant failures in a walk); 3 with a
+/// shorter jittered cooldown (30 s base, 5 min cap) recovers
+/// faster without hammering. Retry-After is honoured directly.
+const FAILURE_TRIP_THRESHOLD: u32 = 3;
+const BASE_COOLDOWN_SECS: u64 = 30;
+const MAX_COOLDOWN_SECS: u64 = 300;
+/// Half-open admits ONE probe; a claim older than this is stale
+/// (probe caller dropped/timed out without recording).
+const PROBE_CLAIM_SECS: u64 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +44,7 @@ struct ProviderStats {
     consecutive_failures: u32,
     open_until: Option<Instant>,
     open_until_epoch_ms: u64,
+    probe_claimed_until: Option<Instant>,
     last_error: Option<String>,
 }
 
@@ -49,6 +57,7 @@ impl Default for ProviderStats {
             consecutive_failures: 0,
             open_until: None,
             open_until_epoch_ms: 0,
+            probe_claimed_until: None,
             last_error: None,
         }
     }
@@ -86,6 +95,35 @@ impl SourceRouter {
         st.circuit_state(Instant::now()) != CircuitState::Open
     }
 
+    /// Breaker admission for a walk that is about to call the
+    /// provider (phase 5): open = refused; half-open = exactly
+    /// one probe admitted, concurrent callers refused until the
+    /// probe records success/failure or its claim goes stale.
+    /// `is_callable` remains the non-claiming peek for ranking.
+    pub fn try_admit(&self, provider: ProviderKind) -> bool {
+        let Ok(mut guard) = self.stats.lock() else {
+            return true;
+        };
+        let now = Instant::now();
+        let st = guard.entry(provider).or_default();
+        match st.circuit_state(now) {
+            CircuitState::Closed => true,
+            CircuitState::Open => false,
+            CircuitState::HalfOpen => {
+                if st
+                    .probe_claimed_until
+                    .is_some_and(|until| now < until)
+                {
+                    false
+                } else {
+                    st.probe_claimed_until =
+                        Some(now + Duration::from_secs(PROBE_CLAIM_SECS));
+                    true
+                }
+            }
+        }
+    }
+
     pub fn record_success(&self, provider: ProviderKind, elapsed: Duration) {
         let ms = (elapsed.as_millis() as f64).clamp(25.0, 20_000.0);
         if let Ok(mut guard) = self.stats.lock() {
@@ -99,6 +137,7 @@ impl SourceRouter {
             st.consecutive_failures = 0;
             st.open_until = None;
             st.open_until_epoch_ms = 0;
+            st.probe_claimed_until = None;
             st.last_error = None;
         }
     }
@@ -107,6 +146,31 @@ impl SourceRouter {
     /// isn't indexed on that source and NEVER trips the circuit breaker.
     pub fn record_failure(&self, provider: ProviderKind, err: &ProviderError) {
         if matches!(err, ProviderError::NotFound) {
+            return;
+        }
+        // Retry-After honoured (phase 5): a rate-limited provider
+        // cools down for the server's own duration immediately,
+        // whatever the failure count — re-hitting it inside the
+        // window only extends the limit.
+        if let ProviderError::RateLimited(secs) = err {
+            let cooldown = secs.unwrap_or(60).clamp(5, 900);
+            if let Ok(mut guard) = self.stats.lock() {
+                let st = guard.entry(provider).or_default();
+                st.failure_count += 1;
+                st.consecutive_failures += 1;
+                st.probe_claimed_until = None;
+                st.last_error = Some(err.user_message(provider));
+                let now_inst = Instant::now();
+                let until = now_inst + Duration::from_secs(cooldown);
+                if st.open_until.is_none_or(|existing| existing < until) {
+                    st.open_until = Some(until);
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    st.open_until_epoch_ms = now_ms + cooldown * 1000;
+                }
+            }
             return;
         }
         self.record_infra_failure(provider, err.user_message(provider));
@@ -121,11 +185,20 @@ impl SourceRouter {
             let st = guard.entry(provider).or_default();
             st.failure_count += 1;
             st.consecutive_failures += 1;
+            st.probe_claimed_until = None;
             st.ewma_latency_ms = (st.ewma_latency_ms * 1.35 + 1500.0).min(20_000.0);
             st.last_error = Some(reason);
             if st.consecutive_failures >= FAILURE_TRIP_THRESHOLD {
                 let shift = (st.consecutive_failures - FAILURE_TRIP_THRESHOLD).min(4);
-                let secs = (BASE_COOLDOWN_SECS << shift).min(MAX_COOLDOWN_SECS);
+                let base = (BASE_COOLDOWN_SECS << shift).min(MAX_COOLDOWN_SECS);
+                // Jitter up to +25% so providers that tripped
+                // together do not all half-open in the same second.
+                let jitter = (SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos() as u64)
+                    % (base / 4 + 1);
+                let secs = base + jitter;
                 let now_inst = Instant::now();
                 st.open_until = Some(now_inst + Duration::from_secs(secs));
                 let now_ms = SystemTime::now()
@@ -320,15 +393,51 @@ mod tests {
         router.record_failure(ProviderKind::Dramachi, &ProviderError::NotFound);
         assert!(router.is_callable(ProviderKind::Dramachi));
 
-        router.record_failure(
-            ProviderKind::FourKHdHub,
-            &ProviderError::Network("timeout".into()),
-        );
-        assert!(router.is_callable(ProviderKind::FourKHdHub));
+        // Threshold 3 (phase 5): two failures do not trip.
+        for _ in 0..2 {
+            router.record_failure(
+                ProviderKind::FourKHdHub,
+                &ProviderError::Network("timeout".into()),
+            );
+            assert!(router.is_callable(ProviderKind::FourKHdHub));
+        }
         router.record_failure(
             ProviderKind::FourKHdHub,
             &ProviderError::Network("timeout".into()),
         );
         assert!(!router.is_callable(ProviderKind::FourKHdHub));
+        assert!(!router.try_admit(ProviderKind::FourKHdHub));
+        // Cooldown is the shorter tuned base (+jitter), not 60 s+.
+        let snap = router
+            .snapshots()
+            .into_iter()
+            .find(|s| s.provider == ProviderKind::FourKHdHub.cache_key())
+            .unwrap();
+        assert!(snap.cooldown_remaining_secs <= BASE_COOLDOWN_SECS + BASE_COOLDOWN_SECS / 4);
+    }
+
+    #[test]
+    fn retry_after_opens_immediately_and_half_open_admits_one_probe() {
+        let router = SourceRouter::new();
+        router.record_failure(ProviderKind::MoviesDrive, &ProviderError::RateLimited(Some(120)));
+        assert!(!router.is_callable(ProviderKind::MoviesDrive));
+        let snap = router
+            .snapshots()
+            .into_iter()
+            .find(|s| s.provider == ProviderKind::MoviesDrive.cache_key())
+            .unwrap();
+        assert!(snap.cooldown_remaining_secs > 60 && snap.cooldown_remaining_secs <= 120);
+
+        // Half-open: expire the cooldown, first probe admitted,
+        // second refused until the probe records an outcome.
+        {
+            let mut guard = router.stats.lock().unwrap();
+            let st = guard.get_mut(&ProviderKind::MoviesDrive).unwrap();
+            st.open_until = Some(Instant::now() - Duration::from_secs(1));
+        }
+        assert!(router.try_admit(ProviderKind::MoviesDrive));
+        assert!(!router.try_admit(ProviderKind::MoviesDrive));
+        router.record_success(ProviderKind::MoviesDrive, Duration::from_millis(200));
+        assert!(router.try_admit(ProviderKind::MoviesDrive));
     }
 }
