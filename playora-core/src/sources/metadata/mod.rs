@@ -174,14 +174,80 @@ fn alias_query_names(title: &str, alt_titles: &[String]) -> Vec<String> {
     rank_alias_names(&deduped, 3)
 }
 
-/// AniList/Kitsu alias lookup runs for every episodic title,
-/// whatever label the provider gave it: donghua arrives labelled
-/// Series (Pyramid/Peerless Great Lord) and was skipped entirely.
-/// Movies are guarded out — an anime-film record must not alias a
-/// live-action movie; Phase 1 verification (alias intersection /
-/// year / episodic type / season) still decides every hit.
+/// AniList/Kitsu alias lookup runs for every episodic title in
+/// the FIRST wave, whatever label the provider gave it: donghua
+/// arrives labelled Series (Pyramid/Peerless Great Lord) and was
+/// skipped entirely. Movies are guarded out of the first wave —
+/// every live-action movie firing AniList/Kitsu queries is data
+/// cost with no yield; anime films get a bounded second wave
+/// only when the first wave is weak (phase 6, below).
 fn anime_alias_lookup(media_type: MediaType) -> bool {
     media_type.is_episodic()
+}
+
+/// Second-wave anime-movie alias lookup (phase 6): an anime film
+/// labelled Movie lost its romaji/native names and AniList/Kitsu
+/// IDs because the first wave guards movies out. Fire AniList +
+/// Kitsu only when the first wave is weak — no IMDb ID, or names
+/// are still bare (title + at most one alt, so no romaji/native
+/// name was found) — and only when we do not already hold an
+/// AniList/Kitsu ID. Verified identity still decides every hit:
+/// AniList `format=MOVIE` / Kitsu `subtype=movie` hits are typed
+/// Movie and can verify; episodic hits are rejected for a movie
+/// query, so a TV record can never alias a film.
+fn anime_movie_second_wave(media_type: MediaType, ids: &CanonicalIds, name_count: usize) -> bool {
+    media_type == MediaType::Movie
+        && ids.anilist.is_none()
+        && ids.kitsu.is_none()
+        && (ids.imdb.is_none() || name_count <= 2)
+}
+
+/// Bounded second wave: main title + best alt only (2 queries
+/// per source, parallel), unlike the episodic first wave's 3.
+async fn fetch_anime_movie_sources(
+    client: &reqwest::Client,
+    title: &str,
+    alt_titles: &[String],
+) -> SourceResults {
+    let query_names: Vec<String> = alias_query_names(title, alt_titles)
+        .into_iter()
+        .take(2)
+        .collect();
+    let anilist_queries = query_names.clone();
+    let anilist_fut = async move {
+        let searches = anilist_queries.iter().map(|q| async move {
+            tokio::time::timeout(SOURCE_TIMEOUT, anilist::search_anime(client, q, 1, 5))
+                .await
+                .unwrap_or_default()
+        });
+        dedup_hits(
+            futures::future::join_all(searches)
+                .await
+                .into_iter()
+                .flatten()
+                .collect(),
+        )
+    };
+    let kitsu_fut = async move {
+        let searches = query_names.iter().map(|q| async move {
+            tokio::time::timeout(SOURCE_TIMEOUT, kitsu::search_anime(client, q, 5))
+                .await
+                .unwrap_or_default()
+        });
+        dedup_hits(
+            futures::future::join_all(searches)
+                .await
+                .into_iter()
+                .flatten()
+                .collect(),
+        )
+    };
+    let (anilist, kitsu) = tokio::join!(anilist_fut, kitsu_fut);
+    SourceResults {
+        anilist,
+        kitsu,
+        ..Default::default()
+    }
 }
 
 fn dedup_hits(hits: Vec<MetadataHit>) -> Vec<MetadataHit> {
@@ -476,6 +542,25 @@ async fn resolve_core(
     }
     crosswalk.enrich(&mut ids);
     sanitize_tmdb_kind(&mut ids, media_type);
+
+    // Anime-movie second wave (phase 6): only when weak/no IMDb.
+    if anime_movie_second_wave(media_type, &ids, names.len()) {
+        let second = fetch_anime_movie_sources(client, title, alt_titles).await;
+        if merge_source_results(
+            &mut ids,
+            &mut register_ids,
+            &mut names,
+            second,
+            title,
+            alt_titles,
+            year,
+            media_type,
+        ) {
+            register_trusted = true;
+        }
+        crosswalk.enrich(&mut ids);
+        sanitize_tmdb_kind(&mut ids, media_type);
+    }
 
     for alt in &pre_alt_names {
         push_name(&mut names, alt);
@@ -773,6 +858,86 @@ mod tests {
                 "Peerless Great Lord",
                 &[],
                 Some(2021),
+                MediaType::Movie,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn anime_movie_second_wave_only_when_weak_or_no_imdb() {
+        let bare = CanonicalIds::default();
+        // No IMDb: second wave fires for a movie.
+        assert!(anime_movie_second_wave(MediaType::Movie, &bare, 5));
+        // IMDb + rich names: no cost for live-action movies.
+        let with_imdb = CanonicalIds {
+            imdb: Some("tt123".into()),
+            ..Default::default()
+        };
+        assert!(!anime_movie_second_wave(MediaType::Movie, &with_imdb, 5));
+        // IMDb but bare names (no romaji/native found): weak, fires.
+        assert!(anime_movie_second_wave(MediaType::Movie, &with_imdb, 1));
+        assert!(anime_movie_second_wave(MediaType::Movie, &with_imdb, 2));
+        // Already holding anime IDs: never re-fire.
+        let with_kitsu = CanonicalIds {
+            kitsu: Some("42".into()),
+            ..Default::default()
+        };
+        assert!(!anime_movie_second_wave(MediaType::Movie, &with_kitsu, 1));
+        // Episodic titles use the first wave, not this one.
+        assert!(!anime_movie_second_wave(MediaType::Series, &bare, 1));
+        assert!(!anime_movie_second_wave(MediaType::Anime, &bare, 1));
+    }
+
+    #[test]
+    fn anime_movie_hit_verifies_episodic_hit_rejected() {
+        // AniList MOVIE / Kitsu movie hits are typed Movie and
+        // contribute romaji/native names to a movie query.
+        let mut film = hit(
+            "Demon Slayer: Mugen Train",
+            Some("2020"),
+            MediaType::Movie,
+            "tt11032374",
+        );
+        film.alt_titles = vec![
+            "Kimetsu no Yaiba: Mugen Ressha-hen".to_string(),
+            "劇場版「鬼滅の刃」無限列車編".to_string(),
+        ];
+        film.ids.kitsu = Some("44335".to_string());
+        let results = SourceResults {
+            kitsu: vec![film],
+            ..Default::default()
+        };
+        let mut ids = CanonicalIds::default();
+        let mut register_ids = CanonicalIds::default();
+        let mut names = vec!["Demon Slayer: Mugen Train".to_string()];
+        let trusted = merge_source_results(
+            &mut ids,
+            &mut register_ids,
+            &mut names,
+            results,
+            "Demon Slayer: Mugen Train",
+            &[],
+            Some(2020),
+            MediaType::Movie,
+        );
+        assert!(trusted);
+        assert_eq!(ids.kitsu.as_deref(), Some("44335"));
+        assert!(names.iter().any(|n| n.contains("Mugen Ressha")));
+        // An episodic record for the same franchise must not
+        // alias the film.
+        let series = hit(
+            "Demon Slayer: Mugen Train",
+            Some("2020"),
+            MediaType::Anime,
+            "tt999",
+        );
+        assert!(
+            pick_verified_hit(
+                vec![series],
+                "Demon Slayer: Mugen Train",
+                &[],
+                Some(2020),
                 MediaType::Movie,
             )
             .is_none()
