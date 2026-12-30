@@ -88,7 +88,7 @@ import { HomeScreen } from './redesign/screens/HomeScreen'
 import { LibraryScreen } from './redesign/screens/LibraryScreen'
 import { SavedScreen } from './redesign/screens/SavedScreen'
 import { SettingsScreen } from './redesign/screens/SettingsScreen'
-import { bestRelease, fallbackCandidates, isHindi, parseRuntimeMinutes, preferredLanguageLabel, qualityRank, rankReleases, runtimeScoreOpts, withoutPreviews } from './redesign/smartPick'
+import { bestRelease, fallbackCandidates, hindiGraceMs, isHindi, parseRuntimeMinutes, preferredLanguageLabel, qualityRank, rankReleases, runtimeScoreOpts, withoutPreviews } from './redesign/smartPick'
 import {
   loadSourcePrefs,
   prefOfRelease,
@@ -103,8 +103,8 @@ import {
   isPoolFresh,
   mergeSourcePool,
   poolHasReleases,
-  putSourcePool,
 } from './redesign/sourcePoolCache'
+import { dedupeReleaseList, mergeReleaseCopy, releaseIdentityKey } from './redesign/releaseIdentity'
 import { providerLabel } from './redesign/types'
 import {
   ANIME_SNAPSHOT_KEY,
@@ -407,40 +407,42 @@ function dedupeHistory(items: UiHistoryItem[]): UiHistoryItem[] {
   return out
 }
 
-/** Release identity across providers: magnet infohash (+file
- *  index), else normalised filename + size. */
-function releaseIdentityKey(rel: Release): string {
-  for (const mirror of rel.mirrors ?? []) {
-    const m = mirror.resolver_url.match(/btih:([a-z0-9]+)/i)
-    if (m) return `hash:${m[1].toLowerCase()}:${rel.file_idx ?? ''}`
-  }
-  const name = rel.filename.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
-  return `file:${name}:${rel.size_bytes ?? 0}`
-}
-
+/** Release dedupe (phase 3): same file from two providers is one
+ *  row, but the duplicate's mirrors/seeders/Hindi label merge into
+ *  the kept copy — fallback must be able to try that mirror. */
 function dedupeReleases(releases: Release[]): Release[] {
-  const seen = new Set<string>()
-  return releases.filter((rel) => {
-    const key = releaseIdentityKey(rel)
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
+  return dedupeReleaseList(releases)
 }
 
-/** Alternatives dedupe (Phase 4): the same release offered by
- *  two providers appears once, under the first provider. */
+/** Alternatives dedupe: the same release offered by two providers
+ *  appears once, under the first provider, with the later copy's
+ *  mirrors/seeders/language merged in (phase 3). */
 function dedupeAlternatives(cands: SwitchCandidate[]): SwitchCandidate[] {
-  const seen = new Set<string>()
   const out: SwitchCandidate[] = []
+  const seen = new Map<string, { cand: number; rel: number }>()
+  const mirrorOwner = new Map<string, { cand: number; rel: number }>()
   for (const cand of cands) {
-    const releases = cand.releases.filter((rel) => {
+    const kept: Release[] = []
+    for (const rel of cand.releases) {
       const key = releaseIdentityKey(rel)
-      if (seen.has(key)) return false
-      seen.add(key)
-      return true
-    })
-    if (releases.length > 0) out.push({ ...cand, releases })
+      const owner =
+        seen.get(key) ??
+        rel.mirrors
+          .map((m) => mirrorOwner.get(m.resolver_url))
+          .find((o) => o !== undefined)
+      if (owner) {
+        const target = out[owner.cand].releases[owner.rel]
+        out[owner.cand].releases[owner.rel] = mergeReleaseCopy(target, rel)
+        seen.set(key, owner)
+        for (const m of rel.mirrors) mirrorOwner.set(m.resolver_url, owner)
+        continue
+      }
+      const at = { cand: out.length, rel: kept.length }
+      seen.set(key, at)
+      for (const m of rel.mirrors) mirrorOwner.set(m.resolver_url, at)
+      kept.push(rel)
+    }
+    if (kept.length > 0) out.push({ ...cand, releases: kept })
   }
   return out
 }
@@ -1304,11 +1306,13 @@ export default function App() {
       let altsSettled = !withAlternatives
       const savePool = () => {
         if (!streamsSettled || !altsSettled) return
-        putSourcePool(poolKey, {
-          at: Date.now(),
+        // Merge, never put (phase 3): a partial round must not
+        // wipe cached slices for providers it didn't reach.
+        mergeSourcePool(poolKey, {
           streams: streamsRef.current,
           alternatives: alternativesRef.current,
           unreachable: unreachableRef.current,
+          complete: unreachableRef.current.length === 0,
         })
       }
       // Dead only when BOTH walks answered everywhere and found
@@ -1377,6 +1381,8 @@ export default function App() {
               mergeSourcePool(poolKey, {
                 alternatives: alternativesRef.current,
                 unreachable: unreachableRef.current,
+                checked: result.checked as string[],
+                complete: result.unreachable.length === 0,
               })
             }
           })
@@ -1427,6 +1433,8 @@ export default function App() {
                 mergeSourcePool(poolKey, {
                   alternatives: alternativesRef.current,
                   unreachable: unreachableRef.current,
+                  checked: result.checked as string[],
+                  complete: result.unreachable.length === 0,
                 })
               }
               if (result.unreachable.length === 0) {
@@ -1490,6 +1498,7 @@ export default function App() {
         mergeSourcePool(poolKey, {
           streams: cleanRes,
           alternatives: alternativesRef.current,
+          complete: false,
         })
         streamsSettled = true
         savePool()
@@ -2081,83 +2090,150 @@ export default function App() {
     showToast,
   ])
 
-  // Streams + alternatives for one episode. Alternatives get only a
-  // short grace once streams already offer something playable —
-  // waiting the full 8s race before playing anything was the main
-  // in-player Next delay (detail Play never waits: it uses whatever
-  // loaded while browsing). No playable streams = wait longer, a
-  // manual preference may live in alternatives = medium grace.
+  // Streams + alternatives for one episode. Alternatives get a
+  // conditional grace once streams offer something playable
+  // (phase 6, hindiGraceMs): ~2.5s only when Best is non-Hindi
+  // and there is no manual pick, immediate when Hindi/manual is
+  // already in hand, longer when nothing is playable or a manual
+  // preference may live in alternatives. Detail Play never waits.
   // Late alternatives still merge into the sheet state.
   const fetchEpisodePool = useCallback(
     async (se: number, ep: number, silent: boolean) => {
+      const item = selectedItem
+      const poolKey = item ? sourcePoolKey(item, se, ep) : null
       const cleanAlts = (alts: SwitchCandidate[]) =>
         alts
           .map((a) => ({ ...a, releases: withoutPreviews(a.releases) }))
-          .filter((a) => a.releases.length > 0)
-      const altPromise = findAlternatives(
-        details?.title ?? selectedItem?.title ?? '',
-        details?.year ?? selectedItem?.year ?? null,
-        details?.media_type ?? selectedItem?.media_type ?? 'series',
+
+      // Pool integrity (phase 3): alternatives keep their
+      // unreachable/checked verdicts. A grace timeout or an error
+      // is "couldn't check" (null), never an empty answered pool —
+      // the old code discarded unreachable, raced slow providers
+      // to [], then putSourcePool overwrote the cache fresh for
+      // 10 min, deleting a cached slow Hindi provider and
+      // suppressing its refresh. Late alternatives (silent
+      // prefetch included) always merge into the cache, and into
+      // the sheet when this episode is the one on screen.
+      type AltResult = {
+        candidates: SwitchCandidate[]
+        checked: string[]
+        unreachable: string[]
+      }
+      const altPromise: Promise<AltResult | null> = findAlternatives(
+        details?.title ?? item?.title ?? '',
+        details?.year ?? item?.year ?? null,
+        details?.media_type ?? item?.media_type ?? 'series',
         se,
         ep,
-        details?.alt_titles ?? selectedItem?.alt_titles ?? [],
+        details?.alt_titles ?? item?.alt_titles ?? [],
       )
-        .then((r) => r.candidates)
-        .catch(() => [] as SwitchCandidate[])
-      if (!silent) {
-        void altPromise.then((alts) => {
-          const s = sessionRef.current
-          const matches =
-            s &&
-            ((s.season === se && s.episode === ep) ||
-              (s.pendingTarget?.season === se && s.pendingTarget?.episode === ep))
-          if (!matches) return
-          {
-            const merged = [...alternativesRef.current]
-            for (const a of cleanAlts(alts)) {
-              const i = merged.findIndex((x) => x.provider === a.provider)
-              if (i >= 0) merged[i] = a
-              else merged.push(a)
-            }
-            applyAlternatives(dedupeAlternatives(merged))
-          }
+        .then((r) => ({
+          candidates: r.candidates,
+          checked: r.checked as string[],
+          unreachable: r.unreachable as string[],
+        }))
+        .catch(() => null)
+      void altPromise.then((result) => {
+        if (!result || !poolKey) return
+        const cleaned = cleanAlts(result.candidates)
+        const entry = mergeSourcePool(poolKey, {
+          alternatives: dedupeAlternatives(cleaned.filter((a) => a.releases.length > 0)),
+          unreachable: result.unreachable,
+          checked: result.checked,
+          complete: result.unreachable.length === 0,
         })
-      }
+        // Keep the in-memory Next/prefetch promise in step so a
+        // late Hindi provider is in the pool Next actually picks
+        // from, not only in the persisted cache.
+        if (entry && item) {
+          const memKey = `${item.id.provider}:${item.id.value}:${se}:${ep}`
+          const hit = episodePoolCacheRef.current.get(memKey)
+          if (hit) {
+            episodePoolCacheRef.current.set(memKey, {
+              at: hit.at,
+              promise: Promise.resolve({
+                res: entry.streams,
+                alts: entry.alternatives,
+                pool: dedupeReleases([
+                  ...(entry.streams?.releases ?? []),
+                  ...entry.alternatives.flatMap((a) => a.releases),
+                ]),
+              }),
+            })
+          }
+        }
+        const s = sessionRef.current
+        const matches =
+          s &&
+          ((s.season === se && s.episode === ep) ||
+            (s.pendingTarget?.season === se && s.pendingTarget?.episode === ep))
+        if (!matches) return
+        const merged = [...alternativesRef.current]
+        for (const a of cleaned) {
+          const i = merged.findIndex((x) => x.provider === a.provider)
+          if (a.releases.length === 0) {
+            // Answered-none removes the slice; couldn't-check keeps it.
+            if (i >= 0 && !result.unreachable.includes(a.provider)) merged.splice(i, 1)
+            continue
+          }
+          if (i >= 0) merged[i] = a
+          else merged.push(a)
+        }
+        applyAlternatives(dedupeAlternatives(merged))
+        applyUnreachable(result.unreachable)
+      })
       const streamsPromise: Promise<StreamsResponse | null> = silent
-        ? selectedItem
+        ? item
           ? getEpisodeStreams(
-              details?.id.provider ?? selectedItem.id.provider,
-              details?.id.value ?? selectedItem.id.value,
+              details?.id.provider ?? item.id.provider,
+              details?.id.value ?? item.id.value,
               se,
               ep,
               details?.dubs?.map((x) => x.subject_id) ?? [],
               {
-                title: details?.title ?? selectedItem.title,
-                year: details?.year ?? selectedItem.year,
-                mediaType: details?.media_type ?? selectedItem.media_type,
+                title: details?.title ?? item.title,
+                year: details?.year ?? item.year,
+                mediaType: details?.media_type ?? item.media_type,
                 autoSwitch: settings?.auto_switch ?? true,
-                altTitles: details?.alt_titles ?? selectedItem.alt_titles ?? [],
+                altTitles: details?.alt_titles ?? item.alt_titles ?? [],
               },
             )
               .then((r) => ({ ...r, releases: withoutPreviews(r.releases) }))
               .catch(() => null)
           : Promise.resolve(null)
-        : loadStreams(selectedItem ?? undefined, details, se, ep, false)
+        : loadStreams(item ?? undefined, details, se, ep, false)
       const res = await streamsPromise
       const hasManual =
         Boolean(
-          selectedItem &&
-            sourcePrefs.exact[sourcePrefKey(selectedItem.id.value, se, Math.max(1, ep))],
+          item &&
+            sourcePrefs.exact[sourcePrefKey(item.id.value, se, Math.max(1, ep))],
         ) || Boolean(sourcePrefs.general)
-      const graceMs =
-        (res?.releases.length ?? 0) > 0 ? (hasManual ? 4000 : 1500) : 8000
-      const altsRaw = await Promise.race([
+      // Conditional Hindi grace (phase 6): Best non-Hindi + no
+      // manual pick waits ~2.5s for a late Hindi alternative;
+      // Hindi Best or a resolved manual pick starts immediately;
+      // an unresolved manual preference keeps its longer wait.
+      const poolSoFar = dedupeReleases([
+        ...(res?.releases ?? []),
+        ...(res?.alternatives ?? []).flatMap((a) => withoutPreviews(a.releases)),
+      ])
+      const bestSoFar = bestRelease(poolSoFar)
+      const graceMs = hindiGraceMs({
+        hasPlayable: poolSoFar.length > 0,
+        manualResolved: Boolean(preferredFor(poolSoFar, se, ep)),
+        hasManualPreference: hasManual,
+        bestIsHindi: Boolean(bestSoFar && isHindi(bestSoFar, details?.title ?? item?.title)),
+      })
+      // null = grace expired / alternatives errored: unknown, not
+      // empty. The late merge above still lands when they arrive.
+      const altResult = await Promise.race([
         altPromise,
-        new Promise<SwitchCandidate[]>((resolve) => {
-          window.setTimeout(() => resolve([]), graceMs)
+        new Promise<null>((resolve) => {
+          window.setTimeout(() => resolve(null), graceMs)
         }),
       ])
-      const alts = cleanAlts(altsRaw)
+      const alts = cleanAlts(altResult?.candidates ?? []).filter(
+        (a) => a.releases.length > 0,
+      )
       for (const a of res?.alternatives ?? []) {
         if (a.provider === res?.served_by) continue
         const clean = { ...a, releases: withoutPreviews(a.releases) }
@@ -2165,21 +2241,35 @@ export default function App() {
         if (!alts.some((x) => x.provider === clean.provider)) alts.push(clean)
       }
       const dedupedAlts = dedupeAlternatives(alts)
+      // Merge into the cached pool, never put over it: providers
+      // this round didn't reach keep their cached slice, and an
+      // incomplete round is stored stale so it refreshes again.
+      const mergedEntry = poolKey
+        ? mergeSourcePool(poolKey, {
+            streams: res,
+            alternatives: dedupedAlts,
+            unreachable: altResult?.unreachable,
+            checked: altResult?.checked,
+            complete: altResult !== null && altResult.unreachable.length === 0,
+          })
+        : null
+      if (mergedEntry && poolHasReleases(mergedEntry)) {
+        return {
+          res: mergedEntry.streams ?? res,
+          alts: mergedEntry.alternatives,
+          pool: dedupeReleases([
+            ...(mergedEntry.streams?.releases ?? res?.releases ?? []),
+            ...mergedEntry.alternatives.flatMap((a) => a.releases),
+          ]),
+        }
+      }
       const pool = dedupeReleases([
         ...(res?.releases ?? []),
         ...dedupedAlts.flatMap((a) => a.releases),
       ])
-      if (selectedItem && pool.length > 0) {
-        putSourcePool(sourcePoolKey(selectedItem, se, ep), {
-          at: Date.now(),
-          streams: res,
-          alternatives: dedupedAlts,
-          unreachable: [],
-        })
-      }
       return { res, alts: dedupedAlts, pool }
     },
-    [selectedItem, details, loadStreams, settings?.auto_switch, sourcePrefs, sourcePoolKey, applyAlternatives],
+    [selectedItem, details, loadStreams, settings?.auto_switch, sourcePrefs, sourcePoolKey, applyAlternatives, applyUnreachable, preferredFor],
   )
 
   const poolCacheKey = useCallback(
@@ -3076,10 +3166,17 @@ export default function App() {
                 await deleteDownload(id, true)
                 const after = await getDownloads().catch(() => [] as UiDownloadItem[])
                 if (after.some((d) => d.id === id)) {
-                  await deleteDownload(id, true).catch(() => {})
+                  await deleteDownload(id, true)
                 }
                 await refreshLibrary()
-              })().catch((e) => showToast(String(e)))
+              })().catch(async (e) => {
+                // Delete failed (phase 5 contract): the entry is
+                // kept on the backend for retry — undo the
+                // optimistic removal/tombstone and say why.
+                deletedDownloadIdsRef.current.delete(id)
+                showToast(String(e))
+                applyDownloads(await getDownloads().catch(() => [] as UiDownloadItem[]))
+              })
             }}
             onPlayDownload={handlePlayDownload}
             onDeleteLocalFile={(path) => {
