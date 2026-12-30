@@ -486,6 +486,8 @@ pub struct UiSettings {
     pub last_update_check: u64,
     /// Automatic provider switching (design Part 3 §5). Default ON.
     pub auto_switch: bool,
+    /// Per-provider on/off for the WordPress index sources.
+    pub provider_toggles: std::collections::HashMap<String, bool>,
 }
 
 #[derive(Deserialize)]
@@ -650,6 +652,15 @@ fn enabled_providers(cfg: &config::Config) -> Vec<ProviderKind> {
     }
     if cfg.dramachi_enabled {
         out.push(ProviderKind::Dramachi);
+    }
+    if cfg.moviesdrive_enabled {
+        out.push(ProviderKind::MoviesDrive);
+    }
+    if cfg.hdhub4u_enabled {
+        out.push(ProviderKind::HdHub4u);
+    }
+    if cfg.uhdmovies_enabled {
+        out.push(ProviderKind::UhdMovies);
     }
     if cfg.addons_enabled {
         out.push(ProviderKind::Addons);
@@ -1199,6 +1210,16 @@ async fn play_media(
                 .map_err(|e| e.user_message())?;
             headers = resolved.headers;
             resolved.url
+        } else if release.provider.is_wp_index() {
+            let resolved = state
+                .service
+                .wp_client(release.provider)
+                .ok_or_else(|| "Source unavailable".to_string())?
+                .resolve_release(&release, ResolutionIntent::Playback)
+                .await
+                .map_err(|e| e.to_string())?;
+            headers = resolved.headers;
+            resolved.url
         } else {
             let mirror = release
                 .mirrors
@@ -1257,7 +1278,7 @@ async fn play_media(
         let mut seen_labels = std::collections::HashSet::new();
         if let Some(all_rels) = req.all_releases.as_ref() {
             for rel in all_rels {
-                if rel.provider == ProviderKind::FourKHdHub {
+                if rel.provider == ProviderKind::FourKHdHub || rel.provider.is_wp_index() {
                     continue;
                 }
                 // Magnets must never reach ExoPlayer — not as the played
@@ -1478,7 +1499,7 @@ async fn play_media(
             let mut seen_labels = std::collections::HashSet::new();
             if let Some(all_rels) = req.all_releases.as_ref() {
                 for rel in all_rels {
-                    if rel.provider == ProviderKind::FourKHdHub || rel.is_torrent() {
+                    if rel.provider == ProviderKind::FourKHdHub || rel.provider.is_wp_index() || rel.is_torrent() {
                         continue;
                     }
                     let Some(mirror) = rel.mirrors.first() else {
@@ -2247,7 +2268,7 @@ async fn fresh_release(
     req: &DownloadRequest,
     release: &Release,
 ) -> Option<Release> {
-    if release.provider == ProviderKind::FourKHdHub || release.is_torrent() {
+    if release.provider == ProviderKind::FourKHdHub || release.provider.is_wp_index() || release.is_torrent() {
         return None; // 4K re-resolves mirrors; magnets don't expire
     }
     let subject = req.subject_id.as_deref().filter(|s| !s.is_empty())?;
@@ -2423,6 +2444,25 @@ async fn attempt_download_candidate(
             Err(_) => {
                 return AttemptOutcome::Failed(
                     "4KHDHub mirror search timed out. Retry to try again.".to_string(),
+                )
+            }
+        }
+    } else if release.provider.is_wp_index() {
+        set_download_status(downloads_ref, dl_id, "Preparing").await;
+        let Some(client) = service.wp_client(release.provider) else {
+            return AttemptOutcome::Failed("Source unavailable".to_string());
+        };
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            client.resolve_release(&release, ResolutionIntent::Download),
+        )
+        .await
+        {
+            Ok(Ok(src)) => urls.push((src.url, src.headers)),
+            Ok(Err(e)) => return AttemptOutcome::Failed(e.to_string()),
+            Err(_) => {
+                return AttemptOutcome::Failed(
+                    "Mirror search timed out. Retry to try again.".to_string(),
                 )
             }
         }
@@ -3728,6 +3768,13 @@ async fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
             auto_update: cfg.auto_update,
             last_update_check: cfg.last_update_check,
             auto_switch: cfg.auto_switch,
+            provider_toggles: [
+                ("moviesdrive".to_string(), cfg.moviesdrive_enabled),
+                ("hdhub4u".to_string(), cfg.hdhub4u_enabled),
+                ("uhdmovies".to_string(), cfg.uhdmovies_enabled),
+            ]
+            .into_iter()
+            .collect(),
         }
     })
     .await
@@ -3740,6 +3787,7 @@ async fn save_settings(
     active_provider: String,
     download_dir: Option<String>,
     auto_switch: Option<bool>,
+    provider_toggles: Option<std::collections::HashMap<String, bool>>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         config::update(|cfg| {
@@ -3757,6 +3805,17 @@ async fn save_settings(
             }
             if let Some(auto) = auto_switch {
                 cfg.auto_switch = auto;
+            }
+            if let Some(toggles) = provider_toggles {
+                if let Some(v) = toggles.get("moviesdrive") {
+                    cfg.moviesdrive_enabled = *v;
+                }
+                if let Some(v) = toggles.get("hdhub4u") {
+                    cfg.hdhub4u_enabled = *v;
+                }
+                if let Some(v) = toggles.get("uhdmovies") {
+                    cfg.uhdmovies_enabled = *v;
+                }
             }
         });
     })
