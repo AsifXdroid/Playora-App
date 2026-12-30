@@ -40,7 +40,9 @@ static DOMAIN_COOLDOWN: LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn domain_on_cooldown(base: &Url) -> bool {
-    let Some(host) = base.host_str() else { return false };
+    let Some(host) = base.host_str() else {
+        return false;
+    };
     DOMAIN_COOLDOWN
         .lock()
         .ok()
@@ -215,6 +217,19 @@ impl WpClient {
         self.spec.kind
     }
 
+    /// Referer sent to mirror hosts (preflight + playback +
+    /// host-page fetches): several hosts 403 without one, and
+    /// 4KHDHub already sent its base while WP sent none, so the
+    /// same mirror worked there and failed here (phase 5).
+    fn referer(&self) -> String {
+        if let Ok(lock) = self.working_base.lock()
+            && let Some(base) = lock.as_ref()
+        {
+            return base.as_str().trim_end_matches('/').to_string();
+        }
+        self.spec.bases[0].trim_end_matches('/').to_string()
+    }
+
     /// Candidate bases in order: config/env override, last working,
     /// domains.json current, hardcoded fallbacks. Brand-host checked
     /// for the remote JSON so a poisoned entry can't redirect us.
@@ -273,9 +288,7 @@ impl WpClient {
                             .lock()
                             .ok()
                             .and_then(|lock| *lock)
-                            .is_some_and(|ts| {
-                                ts.elapsed() < std::time::Duration::from_secs(600)
-                            });
+                            .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(600));
                         let fetched = if recently_failed {
                             None
                         } else {
@@ -336,6 +349,7 @@ impl WpClient {
         let response = self
             .client
             .get(url)
+            .header(reqwest::header::REFERER, self.referer())
             .timeout(std::time::Duration::from_secs(7))
             .send()
             .await?;
@@ -348,16 +362,6 @@ impl WpClient {
             return Err(err);
         }
         read_limited_text(response, 4 * 1024 * 1024).await
-    }
-
-    /// Try `make_url(base)` on each candidate base; first success
-    /// wins and is remembered. All failing = last error (network),
-    /// never an empty "none" — couldn't-check stays distinct.
-    async fn fetch_via_bases<F>(&self, make_url: F) -> Result<(Url, String), WpError>
-    where
-        F: Fn(&Url) -> Option<Url>,
-    {
-        self.fetch_via_bases_validated(make_url, |_| true).await
     }
 
     /// Bases race in parallel (was sequential: one dead/blocked
@@ -454,10 +458,7 @@ impl WpClient {
                         .append_pair("_fields", "title,url,id");
                     Some(url)
                 },
-                |text| {
-                    serde_json::from_str::<serde_json::Value>(text)
-                        .is_ok_and(|v| v.is_array())
-                },
+                |text| serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_array()),
             )
             .await;
         let mut rest_proven_empty = false;
@@ -504,10 +505,7 @@ impl WpClient {
                         .append_pair("_fields", "title,link");
                     Some(url)
                 },
-                |text| {
-                    serde_json::from_str::<serde_json::Value>(text)
-                        .is_ok_and(|v| v.is_array())
-                },
+                |text| serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_array()),
             )
             .await?;
         parse_wp_posts(self.spec.kind, &base, &text)
@@ -572,8 +570,7 @@ impl WpClient {
                 let mirror = mirror.clone();
                 let release = release.clone();
                 async move { client.resolve_mirror(&mirror, &release, intent).await }
-            }),
-        )
+        }))
         .await;
         for res in mirror_results {
             match res {
@@ -588,24 +585,91 @@ impl WpClient {
             }
         }
         candidates.sort_by_key(|(url, label)| hubcloud::score(url, label, intent));
-        // Preflight in parallel, cap 6 (§6): sequential 10x8s
-        // probes could hang Play for over a minute. Highest-ranked
-        // seekable wins; probe failures never prove the file dead.
-        let probes = candidates.iter().take(6).cloned().collect::<Vec<_>>();
-        let results = futures::future::join_all(probes.iter().map(|(url, label)| {
+        // Preflight in parallel waves of 6 (phase 5): was top-6
+        // once, so candidate 7+ (often the only working mirror)
+        // was discarded and one flaky probe round failed Play.
+        // Waves continue past the top 6 (cap 18 probed), then one
+        // retry wave re-probes the best 3, then the best candidate
+        // is handed to the player unverified as a last resort —
+        // a failed probe is not proof the file is dead (probe
+        // 403s happen where playback with headers works), and the
+        // player's fallback chain still covers a real failure.
+        let referer = self.referer();
+        let mut chosen: Option<(String, String)> = None;
+        for wave in candidates.chunks(6).take(3) {
+            let (found, err) = self.probe_wave(wave, &referer).await;
+            if err.is_some() {
+                last_err = err;
+            }
+            if found.is_some() {
+                chosen = found;
+                break;
+            }
+        }
+        if chosen.is_none() && !candidates.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let retry: Vec<(String, String)> = candidates.iter().take(3).cloned().collect();
+            let (found, err) = self.probe_wave(&retry, &referer).await;
+            if err.is_some() {
+                last_err = err;
+            }
+            chosen = found;
+        }
+        let (url, label) = match chosen {
+            Some(pair) => pair,
+            None => match candidates.first() {
+                Some((url, label)) if hubcloud::validate_playback_url(url).is_ok() => {
+                    (url.clone(), label.clone())
+                }
+                _ => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        WpError::NoPlayableMirror(format!(
+                            "no working {} mirrors found",
+                            self.spec.kind.label()
+                        ))
+                    }));
+                }
+            },
+        };
+        Ok(PlaybackSource {
+            provider: self.spec.kind,
+            url,
+            headers: vec![
+                (
+                    "User-Agent".to_string(),
+                    crate::net::DEFAULT_BROWSER_USER_AGENT.to_string(),
+                ),
+                ("Referer".to_string(), referer),
+            ],
+            subtitle: None,
+            source_label: label,
+            max_height: None,
+        })
+    }
+
+    /// One parallel preflight wave: highest-ranked seekable wins,
+    /// else the highest-ranked playable; failures are reported,
+    /// never treated as proof a candidate is dead.
+    async fn probe_wave(
+        &self,
+        wave: &[(String, String)],
+        referer: &str,
+    ) -> (Option<(String, String)>, Option<WpError>) {
+        let results = futures::future::join_all(wave.iter().map(|(url, label)| {
             let client = self.clone();
             let url = url.clone();
             let label = label.clone();
-            async move { (label, client.preflight(&url).await) }
+            let referer = referer.to_string();
+            async move { (label, client.preflight(&url, &referer).await) }
         }))
         .await;
         let mut fallback: Option<(String, String)> = None;
+        let mut last_err: Option<WpError> = None;
         for (label, res) in results {
             match res {
                 Ok((final_url, seekable)) => {
                     if seekable {
-                        fallback = Some((final_url, label));
-                        break;
+                        return (Some((final_url, label)), last_err);
                     }
                     if fallback.is_none() {
                         fallback = Some((final_url, label));
@@ -614,25 +678,7 @@ impl WpClient {
                 Err(e) => last_err = Some(e),
             }
         }
-        let (url, label) = fallback.ok_or_else(|| {
-            last_err.unwrap_or_else(|| {
-                WpError::NoPlayableMirror(format!(
-                    "no working {} mirrors found",
-                    self.spec.kind.label()
-                ))
-            })
-        })?;
-        Ok(PlaybackSource {
-            provider: self.spec.kind,
-            url,
-            headers: vec![(
-                "User-Agent".to_string(),
-                crate::net::DEFAULT_BROWSER_USER_AGENT.to_string(),
-            )],
-            subtitle: None,
-            source_label: label,
-            max_height: None,
-        })
+        (fallback, last_err)
     }
 
     async fn resolve_mirror(
@@ -649,14 +695,47 @@ impl WpClient {
         let strip = |list: Vec<(String, String, Vec<(String, String)>)>| {
             list.into_iter().map(|(u, l, _)| (u, l)).collect::<Vec<_>>()
         };
+        // Season-pack folder (phase 5): exact episode inside or
+        // this mirror fails — never the first file in the folder.
+        // Parser stamps pack mirrors in their label, so a
+        // single-episode mirror grouped under a pack heading is
+        // not mistaken for a pack.
+        let pack = hubcloud::is_season_pack_label(&mirror.label);
+        if pack && !hubcloud::is_browsable_folder_host(&url) {
+            return Err(WpError::NoPlayableMirror(
+                "season pack on a non-browsable host".into(),
+            ));
+        }
         if host.contains("hubcloud.") {
-            // Single-episode folder: pick the exact episode file
-            // first when the page lists several.
-            if let (Some(season), Some(episode)) = (release.season, release.episode)
-                && let Some(file_url) = self.pick_episode_file(&url, season, episode).await
-            {
-                return Ok(strip(
-                    hubcloud::resolve(&self.client, &file_url, intent).await?,
+            if let (Some(season), Some(episode)) = (release.season, release.episode) {
+                // Episode-folder fallthrough fix: when the page
+                // lists episodes and none is the requested one,
+                // fail this mirror instead of resolving the folder
+                // URL (HubCloud then took the first file = wrong
+                // episode). A page with no episode links is a
+                // single-file page and resolves as before; a pack
+                // must prove the exact episode, so no-links fails.
+                match self.pick_episode_file(&url, season, episode).await? {
+                    hubcloud::EpisodeFolderPick::Exact(file_url) => {
+                        return Ok(strip(
+                            hubcloud::resolve(&self.client, &file_url, intent).await?,
+                        ));
+                    }
+                    hubcloud::EpisodeFolderPick::FolderWithoutEpisode => {
+                        return Err(WpError::NoPlayableMirror(format!(
+                            "episode S{season:02}E{episode:02} not in folder"
+                        )));
+                    }
+                    hubcloud::EpisodeFolderPick::NotAFolder if pack => {
+                        return Err(WpError::NoPlayableMirror(format!(
+                            "episode S{season:02}E{episode:02} not in season pack"
+                        )));
+                    }
+                    hubcloud::EpisodeFolderPick::NotAFolder => {}
+                }
+            } else if pack {
+                return Err(WpError::NoPlayableMirror(
+                    "season pack without a requested episode".into(),
                 ));
             }
             return Ok(strip(hubcloud::resolve(&self.client, &url, intent).await?));
@@ -673,51 +752,45 @@ impl WpClient {
         }
         if let Ok(direct) = hubcloud::validate_playback_url(&url)
             && is_media_url(&direct)
+            && !pack
         {
             return Ok(vec![(direct, mirror.label.clone())]);
         }
         // GDFlix / DriveSeed / shortener / unknown host page:
-        // generic extractor, one hop deep.
-        self.resolve_host_page(&url, release, intent, 0).await
+        // generic extractor, one hop deep. Packs require the
+        // exact episode inside (phase 5).
+        self.resolve_host_page(&url, release, intent, 0, pack)
+            .await
     }
 
-    /// HubCloud folder page -> episode file URL matching SxxExx.
-    async fn pick_episode_file(&self, url: &str, season: usize, episode: usize) -> Option<String> {
-        let html = self.fetch_text(Url::parse(url).ok()?).await.ok()?;
+    /// Folder page -> exact-episode pick (shared with 4KHDHub).
+    /// Fetch failure fails this mirror; other mirrors still try.
+    async fn pick_episode_file(
+        &self,
+        url: &str,
+        season: usize,
+        episode: usize,
+    ) -> Result<hubcloud::EpisodeFolderPick, WpError> {
+        let parsed = Url::parse(url).map_err(|_| WpError::InvalidUrl(url.into()))?;
+        let html = self.fetch_text(parsed).await?;
         // Sync extraction: Html is non-Send (Cell) and must never be
         // held across an await in these futures.
-        extract_episode_file(&html, season, episode)
+        Ok(hubcloud::pick_episode_from_folder(
+            &html, url, season, episode,
+        ))
     }
-}
-
-fn extract_episode_file(html: &str, season: usize, episode: usize) -> Option<String> {
-    let doc = Html::parse_document(html);
-    let mut found = None;
-    for node in doc.select(&SEL_LINKS) {
-        let Some(href) = node.value().attr("href") else {
-            continue;
-        };
-        let text = text_of(Some(node)).unwrap_or_default();
-        let hay = format!("{text} {href}");
-        if parse_season_episode(&hay) == Some((season, episode))
-            && href.starts_with("https://")
-            && href.contains("hubcloud.")
-        {
-            found = Some(href.to_string());
-            break;
-        }
-    }
-    found
 }
 
 fn extract_host_page_links(
     html: &str,
     parsed: &Url,
     url: &str,
-) -> (Vec<(String, String)>, Vec<String>) {
+) -> (Vec<(String, String)>, Vec<(String, String)>) {
     let doc = Html::parse_document(html);
     let mut out: Vec<(String, String)> = Vec::new();
-    let mut hops: Vec<String> = Vec::new();
+    // Hops carry their link label: folder pages name the episode
+    // in link text ("Show S01E03") while the href is opaque.
+    let mut hops: Vec<(String, String)> = Vec::new();
     for node in doc.select(&SEL_LINKS) {
         let Some(href) = node.value().attr("href") else {
             continue;
@@ -747,17 +820,17 @@ fn extract_host_page_links(
             || label.to_ascii_lowercase().contains("download")
             || label.to_ascii_lowercase().contains("direct")
             || label.to_ascii_lowercase().contains("drive");
-        if hop_host && !hops.contains(&abs_s) && abs_s != url {
-            hops.push(abs_s);
+        if hop_host && !hops.iter().any(|(h, _)| h == &abs_s) && abs_s != url {
+            hops.push((abs_s, label));
         }
     }
     // Meta-refresh / script redirects (shorteners).
     for target in extract_redirect_targets(html) {
         if let Ok(abs) = parsed.join(&target)
             && abs.scheme() == "https"
-            && !hops.contains(&abs.to_string())
+            && !hops.iter().any(|(h, _)| h == abs.as_str())
         {
-            hops.push(abs.to_string());
+            hops.push((abs.to_string(), String::new()));
         }
     }
     (out, hops)
@@ -770,6 +843,7 @@ impl WpClient {
         release: &Release,
         intent: ResolutionIntent,
         depth: usize,
+        require_exact_episode: bool,
     ) -> Result<Vec<(String, String)>, WpError> {
         if depth > 2 {
             return Err(WpError::NoPlayableMirror("host chain too deep".into()));
@@ -779,11 +853,60 @@ impl WpClient {
         // Sync extraction into owned strings; Html dropped before
         // any await below (non-Send across await broke preview #139).
         let (out, hops) = extract_host_page_links(&html, &parsed, url);
+        // Exact-episode gate (phase 5): when this page lists
+        // episode files, only the requested SxxExx may be taken —
+        // never the first file. A season pack must prove the exact
+        // episode even when no link carries SxxExx evidence.
+        let (out, hops) = match (release.season, release.episode) {
+            (Some(season), Some(episode)) => {
+                let se_of = |text: &str| parse_season_episode(text);
+                let exact_out: Vec<(String, String)> = out
+                    .iter()
+                    .filter(|(u, l)| se_of(&format!("{l} {u}")) == Some((season, episode)))
+                    .cloned()
+                    .collect();
+                if !exact_out.is_empty() {
+                    return Ok(exact_out);
+                }
+                let exact_hops: Vec<(String, String)> = hops
+                    .iter()
+                    .filter(|(h, l)| se_of(&format!("{l} {h}")) == Some((season, episode)))
+                    .cloned()
+                    .collect();
+                let saw_episode = out
+                    .iter()
+                    .any(|(u, l)| se_of(&format!("{l} {u}")).is_some())
+                    || hops
+                        .iter()
+                        .any(|(h, l)| se_of(&format!("{l} {h}")).is_some());
+                if saw_episode && exact_hops.is_empty() {
+                    return Err(WpError::NoPlayableMirror(format!(
+                        "episode S{season:02}E{episode:02} not in folder"
+                    )));
+                }
+                if require_exact_episode && exact_hops.is_empty() {
+                    return Err(WpError::NoPlayableMirror(format!(
+                        "episode S{season:02}E{episode:02} not in season pack"
+                    )));
+                }
+                if !exact_hops.is_empty() {
+                    (Vec::new(), exact_hops)
+                } else {
+                    (out, hops)
+                }
+            }
+            _ if require_exact_episode => {
+                return Err(WpError::NoPlayableMirror(
+                    "season pack without a requested episode".into(),
+                ));
+            }
+            _ => (out, hops),
+        };
         if !out.is_empty() {
             return Ok(out);
         }
         let mut last_err = None;
-        for hop in hops.into_iter().take(6) {
+        for (hop, _hop_label) in hops.into_iter().take(6) {
             let mirror = SourceMirror {
                 label: "Source".into(),
                 resolver_url: hop.clone(),
@@ -805,7 +928,7 @@ impl WpClient {
                     Err(e) => Err(e.into()),
                 }
             } else {
-                Box::pin(self.resolve_host_page(&hop, release, intent, depth + 1)).await
+                Box::pin(self.resolve_host_page(&hop, release, intent, depth + 1, false)).await
             };
             match res {
                 Ok(list) if !list.is_empty() => return Ok(list),
@@ -821,12 +944,13 @@ impl WpClient {
         }))
     }
 
-    async fn preflight(&self, url: &str) -> Result<(String, bool), WpError> {
+    async fn preflight(&self, url: &str, referer: &str) -> Result<(String, bool), WpError> {
         hubcloud::validate_playback_url(url)?;
         let probe = async {
             let response = self
                 .client
                 .get(url)
+                .header(reqwest::header::REFERER, referer)
                 .header(reqwest::header::RANGE, "bytes=0-8191")
                 .send()
                 .await?
@@ -1285,8 +1409,56 @@ fn info_field(text: &str, label: &str) -> Option<String> {
 }
 
 /// Release headings (h2-h6/p) carry quality/size/language; the
-/// download links under each heading are its mirrors. Zip/season
-/// packs excluded; single-episode folder links kept for series.
+/// download links under each heading are its mirrors. Zips are
+/// excluded; season-pack folders on browsable hosts are kept
+/// for series (exact episode extracted at resolve, pack size
+/// never shown as episode size); single-episode folders kept.
+
+/// Does this block carry release signal (quality / SxxExx /
+/// language / size / codec)? Pure download prose ("Download
+/// links below", "Click here to download") carries none and
+/// must never wipe the heading context (phase 5).
+fn context_signal(text: &str) -> bool {
+    detect_quality(text).is_some()
+        || parse_season_episode(text).is_some()
+        || detect_language(text).is_some()
+        || parse_size_in(text).is_some()
+        || detect_codec(text).is_some()
+}
+
+/// Accumulate heading context instead of replacing it wholesale
+/// (phase 5): download prose keeps the old context, a partial
+/// heading ("S01E05", "[1GB]", "Hindi") adds to it, and a full
+/// new release heading (quality + language/size/SxxExx) or a
+/// contradicting quality/SxxExx replaces it so the previous
+/// release's language/episode cannot carry over.
+fn merge_context(old: &str, new: &str) -> String {
+    if !context_signal(new) {
+        return old.to_string();
+    }
+    if old.is_empty() {
+        return new.to_string();
+    }
+    let new_full = detect_quality(new).is_some()
+        && (detect_language(new).is_some()
+            || parse_size_in(new).is_some()
+            || parse_season_episode(new).is_some());
+    if new_full {
+        return new.to_string();
+    }
+    if let (Some(a), Some(b)) = (detect_quality(old), detect_quality(new))
+        && a != b
+    {
+        return new.to_string();
+    }
+    if let (Some(a), Some(b)) = (parse_season_episode(old), parse_season_episode(new))
+        && a != b
+    {
+        return new.to_string();
+    }
+    format!("{old} {new}")
+}
+
 pub fn parse_releases(
     kind: ProviderKind,
     html: &str,
@@ -1298,7 +1470,12 @@ pub fn parse_releases(
         .select(&SEL_H1)
         .find_map(|n| text_of(Some(n)))
         .unwrap_or_default();
-    let page_language = detect_language(&raw_title);
+    // Page-title language only from tags, never title words:
+    // "Hindi Medium (2017) 1080p" is not Hindi audio.
+    let page_language = crate::providers::language::detect_language_excluding_title(
+        &raw_title,
+        &clean_post_title(&raw_title).0,
+    );
     let page_season = parse_season_number(&raw_title);
     let mut grouped: HashMap<String, Release> = HashMap::new();
     let mut context = String::new();
@@ -1323,47 +1500,94 @@ pub fn parse_releases(
             .collect();
         if mirror_links.is_empty() {
             // Heading/context line for the links that follow.
-            if detect_quality(&text).is_some()
-                || parse_season_episode(&text).is_some()
-                || text.to_ascii_lowercase().contains("download")
-            {
-                context = text;
-            }
+            // Accumulate: download prose must not wipe a real
+            // heading (phase 5).
+            context = merge_context(&context, &text);
             continue;
+        }
+        // A heading that itself contains the mirror link is
+        // context too (phase 5): "<h5>1080p Hindi [2GB]
+        // <a>Download</a></h5>" — the quality/language/size live
+        // in the block text, not the link label, and previously
+        // the previous heading's context carried over instead.
+        {
+            let mut heading = text.clone();
+            for (_, label) in &links {
+                if !label.is_empty()
+                    && let Some(pos) = heading.find(label.as_str())
+                {
+                    heading.replace_range(pos..pos + label.len(), " ");
+                }
+            }
+            let heading = heading.split_whitespace().collect::<Vec<_>>().join(" ");
+            if context_signal(&heading) {
+                context = merge_context(&context, &heading);
+            }
         }
         for (href, label) in mirror_links {
             let label_lower = label.to_ascii_lowercase();
+            // Zips always dropped. Season-pack folders kept only
+            // for a series request on a browsable folder host
+            // (hubcloud/gdflix/driveseed): the exact episode is
+            // extracted at resolve, else that mirror fails
+            // (phase 5). A pack for a movie request is useless.
+            let pack = hubcloud::is_season_pack_label(label)
+                || hubcloud::is_season_pack_label(&context);
             if label_lower.contains("zip")
-                || label_lower.contains("complete season")
-                || label_lower.contains("season pack")
-                || href.to_ascii_lowercase().ends_with(".zip")
+                || href
+                    .to_ascii_lowercase()
+                    .split(['?', '#'])
+                    .next()
+                    .is_some_and(|path| path.ends_with(".zip"))
             {
                 continue;
             }
+            if pack && (season == 0 || !hubcloud::is_browsable_folder_host(href)) {
+                continue;
+            }
             let hay = format!("{context} {label}");
-            let quality = detect_quality(&hay).or_else(|| detect_quality(&context));
+            // Label wins over heading context: a "Complete
+            // Season 2" link under a Season 1 heading is Season
+            // 2, and a 720p link under a 1080p heading is 720p.
+            let quality = detect_quality(label).or_else(|| detect_quality(&context));
             if quality.is_none() && season == 0 {
                 continue;
             }
-            let parsed_se = parse_season_episode(&hay).or_else(|| parse_season_episode(&context));
-            let link_season = parsed_se.map(|v| v.0).or(page_season);
+            let parsed_se =
+                parse_season_episode(label).or_else(|| parse_season_episode(&context));
+            let link_season = parsed_se
+                .map(|v| v.0)
+                .or_else(|| parse_season_number(label))
+                .or_else(|| parse_season_number(&context))
+                .or(page_season);
             if season > 0 {
-                // Series: exact episode link, or single-episode
-                // folder for the requested season.
+                // Series: exact episode link, single-episode
+                // folder, or season-pack folder — each only for
+                // the requested season. Packs prove the exact
+                // episode at resolve time, never here.
                 let single =
                     label_lower.contains("single episode") || label_lower.contains("single ep");
                 let exact = parsed_se == Some((season, episode))
-                    || parse_episode_label(&hay) == Some(episode)
-                        && link_season.is_none_or(|s| s == season);
-                if !exact && !single {
+                    || (parse_episode_label(label).or_else(|| parse_episode_label(&context))
+                        == Some(episode)
+                        && link_season.is_none_or(|s| s == season));
+                if pack {
+                    if link_season.is_some_and(|s| s != season) {
+                        continue;
+                    }
+                } else if !exact && !single {
                     continue;
-                }
-                if single && link_season.is_some_and(|s| s != season) {
+                } else if single && link_season.is_some_and(|s| s != season) {
                     continue;
                 }
             }
-            let size = parse_size_in(&hay).or_else(|| parse_size_in(&context));
-            let language = detect_language(&hay)
+            // Pack size is the whole season, never the episode's.
+            let size = if pack {
+                None
+            } else {
+                parse_size_in(label).or_else(|| parse_size_in(&context))
+            };
+            let language = detect_language(label)
                 .or_else(|| detect_language(&context))
                 .or_else(|| page_language.clone());
             let filename = if context.is_empty() {
@@ -1371,11 +1595,26 @@ pub fn parse_releases(
             } else {
                 context.clone()
             };
+            // Grouping key (phase 3): quality|size|language alone
+            // collapsed distinct encodes (x264 vs x265, different
+            // headings) that happen to share a rounded size into
+            // one row, losing an option and mixing mirrors. The
+            // heading context + codec distinguish real releases;
+            // mirrors under one heading still group together.
+            // No heading: fall back to the old key so bare mirror
+            // links for one release do not split apart.
+            let context_key = context
+                .to_ascii_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             let key = format!(
-                "{}|{}|{}",
+                "{}|{}|{}|{}|{}",
                 quality.clone().unwrap_or_default(),
                 size.map(|s| s.to_string()).unwrap_or_default(),
-                language.clone().unwrap_or_default()
+                language.clone().unwrap_or_default(),
+                detect_codec(&hay).unwrap_or_default(),
+                context_key
             );
             let release = grouped.entry(key).or_insert_with(|| Release {
                 provider: kind,
@@ -1391,9 +1630,14 @@ pub fn parse_releases(
                 file_idx: None,
                 seeders: None,
             });
+            if release.size_bytes.is_none() {
+                release.size_bytes = size;
+            }
             if !release.mirrors.iter().any(|m| &m.resolver_url == href) {
                 release.mirrors.push(SourceMirror {
-                    label: if label.is_empty() {
+                    label: if pack && !hubcloud::is_season_pack_label(label) {
+                        format!("Complete Season {season} - {label}")
+                    } else if label.is_empty() {
                         "Source".into()
                     } else {
                         label.clone()
@@ -1621,27 +1865,10 @@ fn detect_codec(value: &str) -> Option<String> {
 /// Named languages only, token-boundary (user rule: no multi/dual
 /// labels; Hindi named or it isn't claimed).
 pub fn detect_language(value: &str) -> Option<String> {
-    let lower = value.to_ascii_lowercase();
-    let mut found: Vec<&str> = Vec::new();
-    for (tokens, name) in [
-        (&["hindi", "hin"][..], "Hindi"),
-        (&["english", "eng"][..], "English"),
-        (&["tamil", "tam"][..], "Tamil"),
-        (&["telugu", "tel"][..], "Telugu"),
-        (&["kannada", "kan"][..], "Kannada"),
-        (&["malayalam", "mal"][..], "Malayalam"),
-        (&["bengali", "bangla"][..], "Bengali"),
-        (&["marathi"][..], "Marathi"),
-        (&["punjabi"][..], "Punjabi"),
-        (&["japanese", "jap", "jpn"][..], "Japanese"),
-        (&["korean", "kor"][..], "Korean"),
-        (&["chinese", "mandarin"][..], "Chinese"),
-    ] {
-        if tokens.iter().any(|t| token_present(&lower, t)) {
-            found.push(name);
-        }
-    }
-    (!found.is_empty()).then(|| found.join(", "))
+    // Shared signal precision (phase 1): ENG/Hindi SUB scrubbed
+    // before matching, [HI]/Hinglish/JAP named, no multi/dual
+    // labels, no bare flags on page titles (origin decoration).
+    crate::providers::language::detect_language_label(value, false, ", ")
 }
 
 fn token_present(lower: &str, token: &str) -> bool {
@@ -1727,6 +1954,7 @@ mod tests {
             &release,
             ResolutionIntent::Playback,
             0,
+            false,
         ));
     }
 
@@ -1773,6 +2001,74 @@ mod tests {
     }
 
     #[test]
+    fn same_quality_size_language_distinct_encodes_do_not_collapse() {
+        // Phase 3: quality|size|language grouping merged these two
+        // 1080p Hindi encodes (same rounded size) into one row.
+        let html = r#"<html><body>
+        <h1>Download Movie (2024) Hindi 1080p</h1>
+        <h5>Movie (2024) Hindi 1080p WEB-DL x264 [2GB]</h5>
+        <h5><a href="https://hubcloud.ist/drive/aaa">1080p [2GB]</a></h5>
+        <h5>Movie (2024) Hindi 1080p WEB-DL HEVC x265 [2GB]</h5>
+        <h5><a href="https://gdflix.io/file/bbb">1080p [2GB]</a></h5>
+        <h5><a href="https://hubdrive.example/file/ccc">1080p [2GB]</a></h5>
+        </body></html>"#;
+        let rels = parse_releases(ProviderKind::MoviesDrive, html, 0, 0);
+        assert_eq!(rels.len(), 2, "distinct encodes stay separate: {rels:?}");
+        // Mirrors under one heading still group into that release.
+        assert!(rels.iter().any(|r| r.mirrors.len() == 2));
+        assert!(rels.iter().any(|r| r.mirrors.len() == 1));
+    }
+
+    #[test]
+    fn heading_context_accumulates_and_download_prose_does_not_wipe() {
+        // Phase 5: "Download links below" used to replace the
+        // 1080p Hindi heading; a heading containing the link
+        // never became context at all.
+        let html = r#"<html><body>
+        <h1>Download Show Season 1 Hindi 720p</h1>
+        <h5>Show S01E03 Hindi 1080p WEB-DL [1.2GB]</h5>
+        <p>Download links are given below, click to download</p>
+        <p><a href="https://hubcloud.ist/drive/e3">Download</a></p>
+        <h5>Show S01E03 English 720p [600MB] <a href="https://gdflix.io/file/e3en">Download</a></h5>
+        </body></html>"#;
+        let rels = parse_releases(ProviderKind::MoviesDrive, html, 1, 3);
+        assert_eq!(rels.len(), 2, "{rels:?}");
+        let hindi = rels
+            .iter()
+            .find(|r| r.language.as_deref() == Some("Hindi"))
+            .expect("Hindi heading survives download prose");
+        assert_eq!(hindi.quality.as_deref(), Some("1080p"));
+        assert!(hindi.size_bytes.unwrap() > 1_000_000_000);
+        // Heading-with-link becomes its own context, no carryover.
+        let english = rels
+            .iter()
+            .find(|r| r.language.as_deref() == Some("English"))
+            .expect("heading-with-link context");
+        assert_eq!(english.quality.as_deref(), Some("720p"));
+    }
+
+    #[test]
+    fn season_pack_folder_kept_browsable_only_no_pack_size() {
+        let html = r#"<html><body>
+        <h1>Download Show Season 1 Hindi 1080p</h1>
+        <h5>Show Season 1 Hindi 1080p WEB-DL</h5>
+        <h5><a href="https://hubcloud.ist/drive/pack1">Complete Season 1 1080p [12GB]</a></h5>
+        <h5><a href="https://gdflix.io/folder/pack1">Season Pack 1080p [12GB]</a></h5>
+        <h5><a href="https://pixeldrain.com/u/pack1">Complete Season 1 1080p [12GB]</a></h5>
+        <h5><a href="https://hubcloud.ist/drive/pack.zip">Complete Season 1 Zip [12GB]</a></h5>
+        <h5><a href="https://driveseed.example/folder/pack2">Complete Season 2 1080p [12GB]</a></h5>
+        </body></html>"#;
+        let rels = parse_releases(ProviderKind::MoviesDrive, html, 1, 3);
+        assert_eq!(rels.len(), 1, "{rels:?}");
+        assert_eq!(rels[0].mirrors.len(), 2, "hubcloud+gdflix packs only");
+        assert_eq!(rels[0].size_bytes, None, "pack size is not episode size");
+        assert_eq!(rels[0].season, Some(1));
+        assert_eq!(rels[0].episode, Some(3));
+        // Movie request: packs are useless and dropped.
+        assert!(parse_releases(ProviderKind::MoviesDrive, html, 0, 0).is_empty());
+    }
+
+    #[test]
     fn parses_series_single_episode_only() {
         let rels = parse_releases(ProviderKind::MoviesDrive, SERIES_HTML, 1, 3);
         assert_eq!(rels.len(), 2);
@@ -1793,6 +2089,19 @@ mod tests {
             detect_language("[HIN] + JAP").as_deref(),
             Some("Hindi, Japanese")
         );
+        // Phase 1: subtitle scrub, [HI]/Hinglish, no bare flags.
+        assert_eq!(detect_language("Show ENG SUB 1080p"), None);
+        assert_eq!(detect_language("Show Hindi Sub 1080p"), None);
+        assert_eq!(
+            detect_language("Show Hindi Audio ENG SUB").as_deref(),
+            Some("Hindi")
+        );
+        assert_eq!(detect_language("Show [HI] 1080p").as_deref(), Some("Hindi"));
+        assert_eq!(
+            detect_language("Show Hinglish 1080p").as_deref(),
+            Some("Hindi")
+        );
+        assert_eq!(detect_language("Show 🇮🇳 1080p"), None);
     }
 
     #[test]
