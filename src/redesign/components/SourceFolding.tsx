@@ -14,7 +14,7 @@
 import { Captions, Check, ChevronDown, Download, Loader2, Star, Users } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { formatBytes, type ProviderKind, type Release } from '../../api/moviebox'
-import { isHindi, rankReleases, type RankedRelease, type ScoreOptions } from '../smartPick'
+import { preferredLanguageLabel, rankReleases, type RankedRelease, type ScoreOptions } from '../smartPick'
 import { providerLabel } from '../types'
 
 export interface ProviderGroup {
@@ -38,66 +38,18 @@ function qualityLabel(rel: Release): string {
   return rel.quality?.trim() || 'Auto'
 }
 
-const LANGUAGE_NAMES: Record<string, string> = {
-  hin: 'Hindi',
-  eng: 'English',
-  tam: 'Tamil',
-  tel: 'Telugu',
-  mal: 'Malayalam',
-  kan: 'Kannada',
-  ben: 'Bengali',
-  mar: 'Marathi',
-  pan: 'Punjabi',
-  urd: 'Urdu',
-  spa: 'Spanish',
-  fra: 'French',
-  deu: 'German',
-  jpn: 'Japanese',
-  kor: 'Korean',
-  chi: 'Chinese',
-  zho: 'Chinese',
-  rus: 'Russian',
-  ara: 'Arabic',
-}
-
-function languageName(raw: string): string {
-  const key = raw.trim().toLowerCase()
-  return LANGUAGE_NAMES[key] ?? raw.trim().replace(/\b\w/g, (c) => c.toUpperCase())
-}
-
-/** Languages on this release, Hindi always first. */
+/** The one language shown (user rule, 2026-12-30): Hindi if
+ *  present, else English, else Original. No multi/dual labels. */
 function languagesOf(rel: Release): string[] {
-  const parts = (rel.language ?? '')
-    .split(/[,+/|]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map(languageName)
-  if (isHindi(rel) && !parts.some((p) => p.toLowerCase() === 'hindi')) {
-    parts.unshift('Hindi')
-  }
-  const seen = new Set<string>()
-  const unique = parts.filter((p) => {
-    const k = p.toLowerCase()
-    if (seen.has(k)) return false
-    seen.add(k)
-    return true
-  })
-  return unique.sort(
-    (a, b) =>
-      (b.toLowerCase() === 'hindi' ? 1 : 0) - (a.toLowerCase() === 'hindi' ? 1 : 0),
-  )
+  return [preferredLanguageLabel(rel)]
 }
 
-/** Every language in the group, Hindi first. */
+/** Best language present in the group, one chip only. */
 function groupLanguages(ranked: RankedRelease[]): string[] {
-  const seen = new Map<string, string>()
-  for (const r of ranked) {
-    for (const lang of languagesOf(r.release)) seen.set(lang.toLowerCase(), lang)
-  }
-  return [...seen.values()].sort(
-    (a, b) =>
-      (b.toLowerCase() === 'hindi' ? 1 : 0) - (a.toLowerCase() === 'hindi' ? 1 : 0),
-  )
+  const labels = ranked.map((r) => preferredLanguageLabel(r.release))
+  if (labels.includes('Hindi')) return ['Hindi']
+  if (labels.includes('English')) return ['English']
+  return ['Original']
 }
 
 function sizeRange(ranked: RankedRelease[]): string | null {
