@@ -311,6 +311,12 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 const DETAILS_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAMS_TIMEOUT: Duration = Duration::from_secs(8);
 const SWITCH_BUDGET: Duration = Duration::from_secs(12);
+/// Alternatives walk budget: 7 providers race in parallel while
+/// streams paint separately, so this can be longer than the
+/// switch budget without delaying Play. 12 s starved MovieBox/
+/// UHDMovies on mobile data (couldn't-check on every title,
+/// 2026-12-30); frontend auto-retries anyone still unchecked.
+const ALTERNATIVES_BUDGET: Duration = Duration::from_secs(20);
 /// How long a rich (verified, multi-name) alias set is trusted
 /// before a background refresh. Was 24 h; Phase 1 verification
 /// makes a wrong set unlikely, but 6 h bounds the blast radius
@@ -1337,36 +1343,46 @@ impl PlayoraService {
                     self.search_typed(provider, variant, 1),
                 )
                 .await;
+                // Health is recorded once per provider below,
+                // not per variant: two variant failures in one
+                // query must not trip the breaker (§3).
                 let result = match result {
-                    Ok(Ok(items)) => {
-                        self.router.record_success(provider, started.elapsed());
-                        Ok(items)
-                    }
-                    Ok(Err(e)) => {
-                        self.router.record_failure(provider, &e);
-                        Err(e)
-                    }
-                    Err(_) => {
-                        self.router.record_timeout(provider);
-                        Err(ProviderError::Network(format!(
-                            "{} search timed out",
-                            provider.label()
-                        )))
-                    }
+                    Ok(Ok(items)) => Ok(items),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err(ProviderError::Network(format!(
+                        "{} search timed out",
+                        provider.label()
+                    ))),
                 };
-                (provider, result)
+                (provider, started.elapsed(), result)
             })
         });
         let mut grouped: Vec<(ProviderKind, Vec<CatalogItem>)> = Vec::new();
         let mut first_error: Option<ProviderError> = None;
-        for (provider, result) in futures::future::join_all(searches).await {
+        let mut health: std::collections::HashMap<ProviderKind, (bool, Duration, Option<ProviderError>)> =
+            std::collections::HashMap::new();
+        for (provider, elapsed, result) in futures::future::join_all(searches).await {
+            let entry = health.entry(provider).or_insert((false, elapsed, None));
             match result {
-                Ok(items) => grouped.push((provider, items)),
+                Ok(items) => {
+                    entry.0 = true;
+                    grouped.push((provider, items));
+                }
                 Err(e) => {
+                    if entry.2.is_none() {
+                        entry.2 = Some(e.clone());
+                    }
                     if first_error.is_none() {
                         first_error = Some(e);
                     }
                 }
+            }
+        }
+        for (provider, (any_ok, elapsed, err)) in health {
+            if any_ok {
+                self.router.record_success(provider, elapsed);
+            } else if let Some(e) = err {
+                self.router.record_failure(provider, &e);
             }
         }
         (grouped, first_error)
@@ -1967,7 +1983,10 @@ impl PlayoraService {
             }
         };
         match &res {
-            Ok(_) => self.router.record_success(provider, started.elapsed()),
+            Ok(rels) if !rels.is_empty() => {
+                self.router.record_success(provider, started.elapsed())
+            }
+            Ok(_) => {}
             Err(e) => self.router.record_failure(provider, e),
         }
         res
@@ -3095,6 +3114,16 @@ impl PlayoraService {
                 unchecked.push(p);
             }
         }
+        // Dead-mark accounting (§1): circuit-open providers are
+        // filtered out of the ranked order and would vanish from
+        // the verdict, letting a title hide on incomplete
+        // evidence. Every eligible enabled provider not checked
+        // counts as unchecked.
+        for p in Self::fallback_order(media_type, preferred, enabled) {
+            if !checked.contains(&p) && !unchecked.contains(&p) {
+                unchecked.push(p);
+            }
+        }
 
         // Ambiguous best match: ask once inline, never auto-play it.
         if let Some(cand) = pending {
@@ -3161,8 +3190,9 @@ impl PlayoraService {
         season: usize,
         episode: usize,
         enabled: &[ProviderKind],
+        allow_dead_verdict: bool,
     ) -> AlternativesResult {
-        let deadline = Instant::now() + SWITCH_BUDGET;
+        let deadline = Instant::now() + ALTERNATIVES_BUDGET;
         let is_series = media_type == MediaType::Series || season > 0 || episode > 0;
         let alias_key = match_cache_key(title, year, media_type);
         let fresh_aliases = match self.alias_cached(&alias_key) {
@@ -3229,18 +3259,38 @@ impl PlayoraService {
             let svc = self.clone();
             let title_owned = title.to_string();
             futs.push(async move {
-                let attempt = svc.try_fallback_provider(
-                    provider,
-                    &title_owned,
-                    &alt,
-                    year,
-                    media_type,
-                    season,
-                    episode,
-                    is_series,
-                    deadline,
-                    store_negative,
-                );
+                // Addons always via crosswalk-ID path (§2): the
+                // plain title search missed Torrentio streams for
+                // known IMDb/Kitsu IDs in the sheet.
+                let attempt = async {
+                    if provider == ProviderKind::Addons {
+                        svc.try_addons_deadline(
+                            &title_owned,
+                            &alt,
+                            year,
+                            media_type,
+                            season,
+                            episode,
+                            is_series,
+                            deadline,
+                        )
+                        .await
+                    } else {
+                        svc.try_fallback_provider(
+                            provider,
+                            &title_owned,
+                            &alt,
+                            year,
+                            media_type,
+                            season,
+                            episode,
+                            is_series,
+                            deadline,
+                            store_negative,
+                        )
+                        .await
+                    }
+                };
                 let res =
                     tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), attempt)
                         .await;
@@ -3418,6 +3468,7 @@ impl PlayoraService {
             }
         }
         if out.is_empty()
+            && allow_dead_verdict
             && alias_final
             && !seen.is_empty()
             && Self::dead_verdict_allowed(
