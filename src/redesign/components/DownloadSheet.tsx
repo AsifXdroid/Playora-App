@@ -54,7 +54,7 @@ export function DownloadSheet({
   )
   // Same smart folding as Sources, incl. alternatives' direct releases.
   const providerGroups: ProviderGroup[] = useMemo(() => {
-    const all = ['moviebox', 'fourkhdhub', 'dramachi', 'addons'] as const
+    const all = ['moviebox', 'fourkhdhub', 'moviesdrive', 'hdhub4u', 'uhdmovies', 'dramachi', 'addons'] as const
     return all.map((provider) => {
       const rels = cleanReleases.filter((r) => r.provider === provider)
       return {
