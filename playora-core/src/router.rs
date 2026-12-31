@@ -110,14 +110,10 @@ impl SourceRouter {
             CircuitState::Closed => true,
             CircuitState::Open => false,
             CircuitState::HalfOpen => {
-                if st
-                    .probe_claimed_until
-                    .is_some_and(|until| now < until)
-                {
+                if st.probe_claimed_until.is_some_and(|until| now < until) {
                     false
                 } else {
-                    st.probe_claimed_until =
-                        Some(now + Duration::from_secs(PROBE_CLAIM_SECS));
+                    st.probe_claimed_until = Some(now + Duration::from_secs(PROBE_CLAIM_SECS));
                     true
                 }
             }
@@ -250,6 +246,7 @@ impl SourceRouter {
             ProviderKind::FourKHdHub,
             ProviderKind::MoviesDrive,
             ProviderKind::HdHub4u,
+            ProviderKind::BollyFlix,
             ProviderKind::UhdMovies,
             ProviderKind::MovieBox,
         ]
@@ -292,6 +289,7 @@ impl SourceRouter {
             ProviderKind::BdixDhakaFlix,
             ProviderKind::MoviesDrive,
             ProviderKind::HdHub4u,
+            ProviderKind::BollyFlix,
             ProviderKind::UhdMovies,
         ];
         all.into_iter()
@@ -419,7 +417,10 @@ mod tests {
     #[test]
     fn retry_after_opens_immediately_and_half_open_admits_one_probe() {
         let router = SourceRouter::new();
-        router.record_failure(ProviderKind::MoviesDrive, &ProviderError::RateLimited(Some(120)));
+        router.record_failure(
+            ProviderKind::MoviesDrive,
+            &ProviderError::RateLimited(Some(120)),
+        );
         assert!(!router.is_callable(ProviderKind::MoviesDrive));
         let snap = router
             .snapshots()

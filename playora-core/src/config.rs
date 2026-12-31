@@ -1,4 +1,4 @@
-use crate::providers::addons::models::{strip_legacy_debrid_segment, InstalledAddon};
+use crate::providers::addons::models::{InstalledAddon, strip_legacy_debrid_segment};
 use crate::providers::models::ProviderKind;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,6 +22,8 @@ pub struct Config {
     pub hdhub4u_enabled: bool,
     #[serde(default = "default_true")]
     pub uhdmovies_enabled: bool,
+    #[serde(default = "default_true")]
+    pub bollyflix_enabled: bool,
     pub bdix_circleftp_enabled: bool,
     pub bdix_dhakaflix_enabled: bool,
     pub bdix_probed: bool,
@@ -39,6 +41,8 @@ pub struct Config {
     /// Settings toggle sticks. Default false for fresh and old configs.
     pub torrentio_seeded: bool,
     pub peerflix_seeded: bool,
+    pub meteor_seeded: bool,
+    pub torrentsdb_seeded: bool,
     pub builtin_default_migrated: bool,
     /// One-time migration back to external default on PC (stable rule:
     /// inbuilt player crashes there; MPV/VLC default, choice kept).
@@ -111,6 +115,7 @@ impl Default for Config {
             moviesdrive_enabled: true,
             hdhub4u_enabled: true,
             uhdmovies_enabled: true,
+            bollyflix_enabled: true,
             bdix_circleftp_enabled: false,
             bdix_dhakaflix_enabled: false,
             bdix_probed: false,
@@ -120,6 +125,8 @@ impl Default for Config {
             addons_default_migrated: false,
             torrentio_seeded: false,
             peerflix_seeded: false,
+            meteor_seeded: false,
+            torrentsdb_seeded: false,
             builtin_default_migrated: false,
             external_default_migrated: false,
             default_player: None,
@@ -490,14 +497,34 @@ pub fn load_addons() -> Vec<InstalledAddon> {
         let u = a.manifest_url.to_ascii_lowercase();
         !u.contains("comet.elfhosted.com/manifest.json")
             && !u.contains("mediafusion.elfhosted.com/manifest.json")
+            // Peerflix is a Spanish addon seeded by mistake as the
+            // Hindi/English backup (2026-12-31); Meteor replaces it.
+            && !u.contains("peerflix.mov")
     });
+    // Upgrade a stored plain Torrentio to Hindi-first + kitsu:
+    // same streams, Hindi sorted front, anime IDs asked.
+    for a in &mut list {
+        let u = a.manifest_url.to_ascii_lowercase();
+        if u.contains("torrentio.strem.fun") && !u.contains("language=hindi") {
+            a.manifest_url = InstalledAddon::TORRENTIO_MANIFEST.to_string();
+            changed = true;
+        }
+        if u.contains("torrentio.strem.fun")
+            && !a.id_prefixes.iter().any(|p| p.starts_with("kitsu"))
+        {
+            a.id_prefixes.push("kitsu".to_string());
+            changed = true;
+        }
+    }
     if list.len() != before_len {
         changed = true;
     }
 
     let cfg_now = load();
     let torrentio_key = addon_url_key(InstalledAddon::TORRENTIO_MANIFEST);
-    if !list.iter().any(|a| addon_url_key(&a.manifest_url) == torrentio_key)
+    if !list
+        .iter()
+        .any(|a| addon_url_key(&a.manifest_url) == torrentio_key)
         && !cfg_now.torrentio_seeded
     {
         list.push(InstalledAddon::torrentio_default());
@@ -506,14 +533,28 @@ pub fn load_addons() -> Vec<InstalledAddon> {
             cfg.torrentio_seeded = true;
         });
     }
-    let peerflix_key = addon_url_key(InstalledAddon::PEERFLIX_MANIFEST);
-    if !list.iter().any(|a| addon_url_key(&a.manifest_url) == peerflix_key)
-        && !cfg_now.peerflix_seeded
+    let meteor_key = addon_url_key(InstalledAddon::METEOR_MANIFEST);
+    if !list
+        .iter()
+        .any(|a| addon_url_key(&a.manifest_url) == meteor_key)
+        && !cfg_now.meteor_seeded
     {
-        list.push(InstalledAddon::peerflix_default());
+        list.push(InstalledAddon::meteor_default());
         changed = true;
         update(|cfg| {
-            cfg.peerflix_seeded = true;
+            cfg.meteor_seeded = true;
+        });
+    }
+    let torrentsdb_key = addon_url_key(InstalledAddon::TORRENTSDB_MANIFEST);
+    if !list
+        .iter()
+        .any(|a| addon_url_key(&a.manifest_url) == torrentsdb_key)
+        && !cfg_now.torrentsdb_seeded
+    {
+        list.push(InstalledAddon::torrentsdb_default());
+        changed = true;
+        update(|cfg| {
+            cfg.torrentsdb_seeded = true;
         });
     }
     if changed {

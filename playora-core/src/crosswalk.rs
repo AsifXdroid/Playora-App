@@ -224,6 +224,30 @@ impl CanonicalIds {
                 ids.push(format!("tmdb:{tmdb}"));
             }
         }
+        // Anime-native namespaces Meteor declares (2026-12-31):
+        // only addons declaring the prefix are asked, so extra
+        // IDs cost nothing for tt/kitsu-only addons.
+        for (prefix, value) in [
+            ("anilist", &self.anilist),
+            ("mal", &self.mal),
+            ("anidb", &self.anidb),
+        ] {
+            if let Some(v) = value {
+                if is_series && episode > 0 {
+                    ids.push(format!("{prefix}:{v}:{episode}"));
+                } else {
+                    ids.push(format!("{prefix}:{v}"));
+                }
+            }
+        }
+        if let Some(tvdb) = &self.tvdb {
+            if is_series && episode > 0 {
+                let s = if season == 0 { 1 } else { season };
+                ids.push(format!("tvdb:{tvdb}:{s}:{episode}"));
+            } else {
+                ids.push(format!("tvdb:{tvdb}"));
+            }
+        }
         ids
     }
 
@@ -671,7 +695,13 @@ mod tests {
         assert_eq!(query.mal.as_deref(), Some("52991"));
         assert_eq!(
             query.stremio_stream_ids(true, 1, 5),
-            vec!["tt22248376:1:5", "kitsu:46474:5", "tmdb:209867:1:5"]
+            vec![
+                "tt22248376:1:5",
+                "kitsu:46474:5",
+                "tmdb:209867:1:5",
+                "anilist:154587:5",
+                "mal:52991:5",
+            ]
         );
         // Fribb TMDB is stored kind-namespaced as TV.
         assert_eq!(query.tmdb.as_deref(), Some("tv:209867"));

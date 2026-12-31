@@ -11,16 +11,16 @@ use crate::providers::bdix::circleftp::CircleFtpClient;
 use crate::providers::bdix::dhakaflix::client::DhakaFlixClient;
 use crate::providers::fourkhdhub::FourKHdHubClient;
 use crate::providers::matcher::{
-    ASK_THRESHOLD, AUTO_SWITCH_THRESHOLD, absolute_episode_by_season, alias_sets_intersect, match_cache_key,
-    negative_cache_key, parse_title, parse_year, rank_alias_names, score_candidate_for_season,
-    verified_identity,
+    ASK_THRESHOLD, AUTO_SWITCH_THRESHOLD, absolute_episode_by_season, alias_sets_intersect,
+    match_cache_key, negative_cache_key, parse_title, parse_year, rank_alias_names,
+    score_candidate_for_season, verified_identity,
 };
 use crate::providers::models::{
     AlternativesResult, CatalogItem, MediaDetails, MediaType, NoProviderInfo, ProviderError,
     ProviderKind, Release, SubtitleOption, SwitchCandidate, SwitchOutcome, SwitchReason,
 };
 use crate::providers::moviebox::client::MovieBoxClient;
-use crate::providers::wordpress::{HDHUB4U, MOVIESDRIVE, UHDMOVIES, WpClient};
+use crate::providers::wordpress::{BOLLYFLIX, HDHUB4U, MOVIESDRIVE, UHDMOVIES, WpClient};
 use crate::router::{SourceHealthSnapshot, SourceRouter};
 
 pub type MovieBoxService = PlayoraService;
@@ -36,6 +36,7 @@ pub struct PlayoraService {
     pub moviesdrive_client: WpClient,
     pub hdhub4u_client: WpClient,
     pub uhdmovies_client: WpClient,
+    pub bollyflix_client: WpClient,
     pub http_client: reqwest::Client,
     pub crosswalk: CrosswalkIndex,
     pub router: SourceRouter,
@@ -71,12 +72,7 @@ pub struct PlayoraService {
     /// (the duplicate walk caused the 429s/timeouts it then
     /// retried). Key includes enabled set + dead-verdict flag.
     alternatives_inflight: Arc<
-        Mutex<
-            HashMap<
-                String,
-                tokio::sync::watch::Receiver<Option<Option<AlternativesResult>>>,
-            >,
-        >,
+        Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<Option<AlternativesResult>>>>>,
     >,
 }
 
@@ -278,8 +274,7 @@ fn apply_learned_match(
         derived
     };
     if !derived.is_empty() {
-        entry.season_counts_by_number =
-            merge_season_counts(&entry.counts_by_season(), &derived);
+        entry.season_counts_by_number = merge_season_counts(&entry.counts_by_season(), &derived);
         // Keep the legacy positional field in sync for downgrade.
         entry.season_counts = entry
             .season_counts_by_number
@@ -427,7 +422,6 @@ fn variant_batches(base: &[String], season_variants: &[String]) -> (Vec<String>,
     (first, rest)
 }
 
-
 /// Early-exit softening (content-yield phase 4): identity exit
 /// stays, but while the pool lacks Hindi the search continues in
 /// the background — batch 2, extra tied candidates, learned
@@ -497,11 +491,9 @@ fn merge_releases_into(base: &mut Vec<Release>, extra: Vec<Release>) {
     for rel in extra {
         let existing = base.iter_mut().find(|x| {
             x.filename == rel.filename && x.size_bytes == rel.size_bytes
-                || x.mirrors.iter().any(|m| {
-                    rel.mirrors
-                        .iter()
-                        .any(|n| n.resolver_url == m.resolver_url)
-                })
+                || x.mirrors
+                    .iter()
+                    .any(|m| rel.mirrors.iter().any(|n| n.resolver_url == m.resolver_url))
         });
         match existing {
             Some(kept) => {
@@ -518,10 +510,7 @@ fn merge_releases_into(base: &mut Vec<Release>, extra: Vec<Release>) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (a, b) => a.or(b),
                 };
-                crate::providers::language::merge_language_label(
-                    &mut kept.language,
-                    rel.language,
-                );
+                crate::providers::language::merge_language_label(&mut kept.language, rel.language);
             }
             None => base.push(rel),
         }
@@ -653,7 +642,8 @@ fn search_provider_priority(provider: ProviderKind) -> usize {
         ProviderKind::FourKHdHub => 3,
         ProviderKind::MoviesDrive => 4,
         ProviderKind::HdHub4u => 5,
-        ProviderKind::UhdMovies => 6,
+        ProviderKind::BollyFlix => 6,
+        ProviderKind::UhdMovies => 7,
         ProviderKind::BdixCircleFtp | ProviderKind::BdixDhakaFlix => 4,
     }
 }
@@ -696,8 +686,7 @@ fn same_catalog_identity(a: &CatalogItem, b: &CatalogItem) -> bool {
     // not a different title); part conflict already returned
     // above. Alias intersection alone would now reject S1-vs-S2
     // pack names, so an exact primary-base match also counts.
-    let primary_base_match =
-        !a_primary.base.is_empty() && a_primary.base == b_primary.base;
+    let primary_base_match = !a_primary.base.is_empty() && a_primary.base == b_primary.base;
     if !primary_base_match && !alias_sets_intersect(&a_names, &b_names, episodic) {
         return false;
     }
@@ -759,10 +748,7 @@ fn catalog_index_add(index: &mut HashMap<String, Vec<usize>>, item: &CatalogItem
     }
 }
 
-fn catalog_index_candidates(
-    index: &HashMap<String, Vec<usize>>,
-    item: &CatalogItem,
-) -> Vec<usize> {
+fn catalog_index_candidates(index: &HashMap<String, Vec<usize>>, item: &CatalogItem) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::new();
     for key in catalog_index_keys(item) {
         if let Some(list) = index.get(&key) {
@@ -784,8 +770,7 @@ fn merge_catalog_card(entry: &mut CatalogItem, item: CatalogItem) {
     entry.ids.merge_checked(&item.ids);
     union_alt_titles(entry, &item);
     let prefer_item = (is_season_pack(entry) && !is_season_pack(&item))
-        || search_provider_priority(item.id.provider)
-            < search_provider_priority(entry.id.provider);
+        || search_provider_priority(item.id.provider) < search_provider_priority(entry.id.provider);
     if prefer_item {
         let poster = entry.poster_url.take();
         let old_year = entry.year.take();
@@ -797,7 +782,10 @@ fn merge_catalog_card(entry: &mut CatalogItem, item: CatalogItem) {
         entry.ids.merge_checked(&merged_ids);
         for name in std::iter::once(old_title).chain(merged_alts) {
             if !name.eq_ignore_ascii_case(&entry.title)
-                && !entry.alt_titles.iter().any(|t| t.eq_ignore_ascii_case(&name))
+                && !entry
+                    .alt_titles
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(&name))
             {
                 entry.alt_titles.push(name);
             }
@@ -1162,8 +1150,7 @@ fn dead_key_matches(dead: &HashMap<String, i64>, item: &CatalogItem) -> bool {
             fields.len() >= 5
                 && fields[0] == parsed.base
                 && (fields[2] == type_str
-                    || (item.media_type.is_episodic()
-                        && matches!(fields[2], "series" | "anime")))
+                    || (item.media_type.is_episodic() && matches!(fields[2], "series" | "anime")))
                 && fields[3] == format!("s{season}")
                 && fields[4] == format!("p{part}")
         });
@@ -1196,6 +1183,7 @@ impl PlayoraService {
             moviesdrive_client: WpClient::new(MOVIESDRIVE),
             hdhub4u_client: WpClient::new(HDHUB4U),
             uhdmovies_client: WpClient::new(UHDMOVIES),
+            bollyflix_client: WpClient::new(BOLLYFLIX),
             http_client,
             crosswalk,
             router: SourceRouter::new(),
@@ -1214,6 +1202,7 @@ impl PlayoraService {
             ProviderKind::MoviesDrive => Some(&self.moviesdrive_client),
             ProviderKind::HdHub4u => Some(&self.hdhub4u_client),
             ProviderKind::UhdMovies => Some(&self.uhdmovies_client),
+            ProviderKind::BollyFlix => Some(&self.bollyflix_client),
             _ => None,
         }
     }
@@ -1276,6 +1265,7 @@ impl PlayoraService {
             ProviderKind::MoviesDrive => Provider::capabilities(&self.moviesdrive_client),
             ProviderKind::HdHub4u => Provider::capabilities(&self.hdhub4u_client),
             ProviderKind::UhdMovies => Provider::capabilities(&self.uhdmovies_client),
+            ProviderKind::BollyFlix => Provider::capabilities(&self.bollyflix_client),
         }
     }
 
@@ -1314,9 +1304,8 @@ impl PlayoraService {
                 Provider::search(&self.moviesdrive_client, query, page).await
             }
             ProviderKind::HdHub4u => Provider::search(&self.hdhub4u_client, query, page).await,
-            ProviderKind::UhdMovies => {
-                Provider::search(&self.uhdmovies_client, query, page).await
-            }
+            ProviderKind::UhdMovies => Provider::search(&self.uhdmovies_client, query, page).await,
+            ProviderKind::BollyFlix => Provider::search(&self.bollyflix_client, query, page).await,
         }
     }
 
@@ -1474,8 +1463,10 @@ impl PlayoraService {
         });
         let mut grouped: Vec<(ProviderKind, Vec<CatalogItem>)> = Vec::new();
         let mut first_error: Option<ProviderError> = None;
-        let mut health: std::collections::HashMap<ProviderKind, (bool, Duration, Option<ProviderError>)> =
-            std::collections::HashMap::new();
+        let mut health: std::collections::HashMap<
+            ProviderKind,
+            (bool, Duration, Option<ProviderError>),
+        > = std::collections::HashMap::new();
         for (provider, elapsed, result) in futures::future::join_all(searches).await {
             let entry = health.entry(provider).or_insert((false, elapsed, None));
             match result {
@@ -1840,10 +1831,13 @@ impl PlayoraService {
                 }
                 Ok(combined)
             }
-            ProviderKind::MoviesDrive | ProviderKind::HdHub4u | ProviderKind::UhdMovies => {
-                let client = self.wp_client(provider).ok_or_else(|| {
-                    ProviderError::Unavailable("Source unavailable".to_string())
-                })?;
+            ProviderKind::MoviesDrive
+            | ProviderKind::HdHub4u
+            | ProviderKind::UhdMovies
+            | ProviderKind::BollyFlix => {
+                let client = self
+                    .wp_client(provider)
+                    .ok_or_else(|| ProviderError::Unavailable("Source unavailable".to_string()))?;
                 if anime {
                     client
                         .search("anime hindi")
@@ -1985,12 +1979,9 @@ impl PlayoraService {
             ProviderKind::MoviesDrive => {
                 Provider::details(&self.moviesdrive_client, subject_id).await
             }
-            ProviderKind::HdHub4u => {
-                Provider::details(&self.hdhub4u_client, subject_id).await
-            }
-            ProviderKind::UhdMovies => {
-                Provider::details(&self.uhdmovies_client, subject_id).await
-            }
+            ProviderKind::HdHub4u => Provider::details(&self.hdhub4u_client, subject_id).await,
+            ProviderKind::UhdMovies => Provider::details(&self.uhdmovies_client, subject_id).await,
+            ProviderKind::BollyFlix => Provider::details(&self.bollyflix_client, subject_id).await,
         }?;
         self.crosswalk.enrich(&mut details.ids);
         let key = match_cache_key(
@@ -2083,8 +2074,10 @@ impl PlayoraService {
                 ReleaseProvider::episode_streams(&self.hdhub4u_client, id, season, episode).await
             }
             ProviderKind::UhdMovies => {
-                ReleaseProvider::episode_streams(&self.uhdmovies_client, id, season, episode)
-                    .await
+                ReleaseProvider::episode_streams(&self.uhdmovies_client, id, season, episode).await
+            }
+            ProviderKind::BollyFlix => {
+                ReleaseProvider::episode_streams(&self.bollyflix_client, id, season, episode).await
             }
             ProviderKind::BdixCircleFtp => {
                 self.circleftp_client
@@ -2098,9 +2091,7 @@ impl PlayoraService {
             }
         };
         match &res {
-            Ok(rels) if !rels.is_empty() => {
-                self.router.record_success(provider, started.elapsed())
-            }
+            Ok(rels) if !rels.is_empty() => self.router.record_success(provider, started.elapsed()),
             Ok(_) => {}
             Err(e) => self.router.record_failure(provider, e),
         }
@@ -2124,6 +2115,7 @@ impl PlayoraService {
                 ProviderKind::MoviesDrive,
                 ProviderKind::HdHub4u,
                 ProviderKind::FourKHdHub,
+                ProviderKind::BollyFlix,
                 ProviderKind::UhdMovies,
             ],
             MediaType::Series => &[
@@ -2132,6 +2124,7 @@ impl PlayoraService {
                 ProviderKind::Dramachi,
                 ProviderKind::FourKHdHub,
                 ProviderKind::Addons,
+                ProviderKind::BollyFlix,
                 ProviderKind::UhdMovies,
             ],
             MediaType::Movie => &[
@@ -2140,6 +2133,7 @@ impl PlayoraService {
                 ProviderKind::MoviesDrive,
                 ProviderKind::Dramachi,
                 ProviderKind::Addons,
+                ProviderKind::BollyFlix,
                 ProviderKind::UhdMovies,
             ],
         };
@@ -2215,7 +2209,9 @@ impl PlayoraService {
     ) {
         if let Ok(mut guard) = self.match_cache.lock() {
             guard.retain(|_, e| e.inserted.elapsed() <= MATCH_CACHE_TTL);
-            cap_map(&mut guard, 511, |e| -(e.inserted.elapsed().as_secs() as i64));
+            cap_map(&mut guard, 511, |e| {
+                -(e.inserted.elapsed().as_secs() as i64)
+            });
             guard.insert(
                 match_cache_key(title, year, media_type),
                 MatchCacheEntry {
@@ -2802,9 +2798,7 @@ impl PlayoraService {
                 // Batch 1: an auto hit cancels the rest (batch 2
                 // then looks for Hindi). Batch 2: only a Hindi
                 // auto hit cancels — it exists to find Hindi.
-                let auto_hit = candidates
-                    .iter()
-                    .any(|(s, _)| *s >= AUTO_SWITCH_THRESHOLD);
+                let auto_hit = candidates.iter().any(|(s, _)| *s >= AUTO_SWITCH_THRESHOLD);
                 if auto_hit && (batch_idx == 0 || !needs_batch2(&candidates)) {
                     break;
                 }
@@ -3402,8 +3396,7 @@ impl PlayoraService {
         // title/episode/enabled-set share one provider blast.
         let mut enabled_keys: Vec<&str> = enabled.iter().map(|p| p.cache_key()).collect();
         enabled_keys.sort_unstable();
-        let mut alt_keys: Vec<String> =
-            alt_titles.iter().map(|a| a.to_ascii_lowercase()).collect();
+        let mut alt_keys: Vec<String> = alt_titles.iter().map(|a| a.to_ascii_lowercase()).collect();
         alt_keys.sort();
         let key = format!(
             "{}|s{season}e{episode}|{}|{}|dead={allow_dead_verdict}",
@@ -3871,9 +3864,8 @@ impl PlayoraService {
                     }
                     Err(_) => {
                         if direct_error.is_none() {
-                            direct_error = Some(ProviderError::Network(
-                                "Addons check timed out".to_string(),
-                            ));
+                            direct_error =
+                                Some(ProviderError::Network("Addons check timed out".to_string()));
                         }
                         None
                     }
@@ -4883,10 +4875,46 @@ mod tests {
         // Equal identity scores: Hindi-tagged listing first even
         // when its subject_id sorts later; higher score still wins.
         let mut cands = vec![
-            (0.95, catalog_item(ProviderKind::MoviesDrive, "a-original", "Show (2024)", Some("2024"), MediaType::Series)),
-            (0.95, catalog_item(ProviderKind::MoviesDrive, "z-hindi", "Show (2024) - Hindi Dub", Some("2024"), MediaType::Series)),
-            (0.96, catalog_item(ProviderKind::MoviesDrive, "m-best", "Show (2024)", Some("2024"), MediaType::Series)),
-            (0.95, catalog_item(ProviderKind::MoviesDrive, "b-english", "Show (2024) - English Dub", Some("2024"), MediaType::Series)),
+            (
+                0.95,
+                catalog_item(
+                    ProviderKind::MoviesDrive,
+                    "a-original",
+                    "Show (2024)",
+                    Some("2024"),
+                    MediaType::Series,
+                ),
+            ),
+            (
+                0.95,
+                catalog_item(
+                    ProviderKind::MoviesDrive,
+                    "z-hindi",
+                    "Show (2024) - Hindi Dub",
+                    Some("2024"),
+                    MediaType::Series,
+                ),
+            ),
+            (
+                0.96,
+                catalog_item(
+                    ProviderKind::MoviesDrive,
+                    "m-best",
+                    "Show (2024)",
+                    Some("2024"),
+                    MediaType::Series,
+                ),
+            ),
+            (
+                0.95,
+                catalog_item(
+                    ProviderKind::MoviesDrive,
+                    "b-english",
+                    "Show (2024) - English Dub",
+                    Some("2024"),
+                    MediaType::Series,
+                ),
+            ),
         ];
         sort_candidates(&mut cands);
         let ids: Vec<&str> = cands.iter().map(|(_, h)| h.id.value.as_str()).collect();
@@ -4895,11 +4923,41 @@ mod tests {
 
     #[test]
     fn batch2_runs_only_while_no_hindi_auto_hit() {
-        let original = vec![(0.95, catalog_item(ProviderKind::MoviesDrive, "a", "Show (2024)", Some("2024"), MediaType::Series))];
-        assert!(needs_batch2(&original), "Original auto hit must not block Hindi search");
-        let hindi = vec![(0.95, catalog_item(ProviderKind::MoviesDrive, "z", "Show (2024) - Hindi Dub", Some("2024"), MediaType::Series))];
+        let original = vec![(
+            0.95,
+            catalog_item(
+                ProviderKind::MoviesDrive,
+                "a",
+                "Show (2024)",
+                Some("2024"),
+                MediaType::Series,
+            ),
+        )];
+        assert!(
+            needs_batch2(&original),
+            "Original auto hit must not block Hindi search"
+        );
+        let hindi = vec![(
+            0.95,
+            catalog_item(
+                ProviderKind::MoviesDrive,
+                "z",
+                "Show (2024) - Hindi Dub",
+                Some("2024"),
+                MediaType::Series,
+            ),
+        )];
         assert!(!needs_batch2(&hindi), "Hindi auto hit keeps identity exit");
-        let ask_hindi = vec![(0.80, catalog_item(ProviderKind::MoviesDrive, "z", "Show (2024) - Hindi Dub", Some("2024"), MediaType::Series))];
+        let ask_hindi = vec![(
+            0.80,
+            catalog_item(
+                ProviderKind::MoviesDrive,
+                "z",
+                "Show (2024) - Hindi Dub",
+                Some("2024"),
+                MediaType::Series,
+            ),
+        )];
         assert!(needs_batch2(&ask_hindi), "ask-band Hindi is not an exit");
         assert!(needs_batch2(&[]));
     }
@@ -4928,7 +4986,10 @@ mod tests {
         rel.language = Some("Multi Audio".to_string());
         assert!(release_has_hindi(&rel, "Show"));
         rel.filename = "Show S01E01 Multi Audio 1080p.mkv".to_string();
-        assert!(!release_has_hindi(&rel, "Show"), "multi never implies Hindi");
+        assert!(
+            !release_has_hindi(&rel, "Show"),
+            "multi never implies Hindi"
+        );
         // Title words are not audio.
         rel.language = None;
         rel.filename = "Hindi Medium 2017 1080p.mkv".to_string();
@@ -5209,19 +5270,55 @@ mod tests {
     #[test]
     fn catalog_year_off_by_one_guarded_and_parts_separate() {
         // Exact primary base, one-year provider disagreement: merge.
-        let a = catalog_item(ProviderKind::MovieBox, "1", "King", Some("2026"), MediaType::Movie);
-        let b = catalog_item(ProviderKind::Dramachi, "2", "King", Some("2025"), MediaType::Movie);
+        let a = catalog_item(
+            ProviderKind::MovieBox,
+            "1",
+            "King",
+            Some("2026"),
+            MediaType::Movie,
+        );
+        let b = catalog_item(
+            ProviderKind::Dramachi,
+            "2",
+            "King",
+            Some("2025"),
+            MediaType::Movie,
+        );
         assert!(same_catalog_identity(&a, &b));
         // Two years apart never merges (remake).
-        let c = catalog_item(ProviderKind::Dramachi, "3", "King", Some("2024"), MediaType::Movie);
+        let c = catalog_item(
+            ProviderKind::Dramachi,
+            "3",
+            "King",
+            Some("2024"),
+            MediaType::Movie,
+        );
         assert!(!same_catalog_identity(&a, &c));
         // Alt-title-only match across a year gap does not merge.
-        let mut d = catalog_item(ProviderKind::Dramachi, "4", "Raja", Some("2025"), MediaType::Movie);
+        let mut d = catalog_item(
+            ProviderKind::Dramachi,
+            "4",
+            "Raja",
+            Some("2025"),
+            MediaType::Movie,
+        );
         d.alt_titles = vec!["King".to_string()];
         assert!(!same_catalog_identity(&a, &d));
         // Part 1 vs Part 2 are different cards.
-        let p1 = catalog_item(ProviderKind::MovieBox, "5", "Show Part 1", Some("2024"), MediaType::Anime);
-        let p2 = catalog_item(ProviderKind::Dramachi, "6", "Show Part 2", Some("2024"), MediaType::Anime);
+        let p1 = catalog_item(
+            ProviderKind::MovieBox,
+            "5",
+            "Show Part 1",
+            Some("2024"),
+            MediaType::Anime,
+        );
+        let p2 = catalog_item(
+            ProviderKind::Dramachi,
+            "6",
+            "Show Part 2",
+            Some("2024"),
+            MediaType::Anime,
+        );
         assert!(!same_catalog_identity(&p1, &p2));
         let merged = merge_browse_results(vec![
             (ProviderKind::MovieBox, vec![p1]),
@@ -5229,8 +5326,20 @@ mod tests {
         ]);
         assert_eq!(merged.len(), 2);
         // Season packs of one show still merge into one card.
-        let s1 = catalog_item(ProviderKind::MovieBox, "7", "Show Season 1", Some("2024"), MediaType::Anime);
-        let s2 = catalog_item(ProviderKind::Dramachi, "8", "Show Season 2", Some("2024"), MediaType::Anime);
+        let s1 = catalog_item(
+            ProviderKind::MovieBox,
+            "7",
+            "Show Season 1",
+            Some("2024"),
+            MediaType::Anime,
+        );
+        let s2 = catalog_item(
+            ProviderKind::Dramachi,
+            "8",
+            "Show Season 2",
+            Some("2024"),
+            MediaType::Anime,
+        );
         assert!(same_catalog_identity(&s1, &s2));
     }
 
@@ -5275,27 +5384,54 @@ mod tests {
     #[test]
     fn dead_key_canonical_matching() {
         let mut dead: HashMap<String, i64> = HashMap::new();
-        dead.insert(match_cache_key("King [Hindi][CAM]", Some(2026), MediaType::Movie), 1);
+        dead.insert(
+            match_cache_key("King [Hindi][CAM]", Some(2026), MediaType::Movie),
+            1,
+        );
         dead.insert(match_cache_key("Show", Some(2024), MediaType::Anime), 1);
         // Same canonical identity under a different provider spelling.
         assert!(dead_key_matches(
             &dead,
-            &catalog_item(ProviderKind::Dramachi, "x", "King", Some("2026"), MediaType::Movie)
+            &catalog_item(
+                ProviderKind::Dramachi,
+                "x",
+                "King",
+                Some("2026"),
+                MediaType::Movie
+            )
         ));
         // Known different year never matches.
         assert!(!dead_key_matches(
             &dead,
-            &catalog_item(ProviderKind::Dramachi, "x", "King", Some("2025"), MediaType::Movie)
+            &catalog_item(
+                ProviderKind::Dramachi,
+                "x",
+                "King",
+                Some("2025"),
+                MediaType::Movie
+            )
         ));
         // Episodic flavour difference (anime vs series) matches.
         assert!(dead_key_matches(
             &dead,
-            &catalog_item(ProviderKind::Dramachi, "x", "Show", Some("2024"), MediaType::Series)
+            &catalog_item(
+                ProviderKind::Dramachi,
+                "x",
+                "Show",
+                Some("2024"),
+                MediaType::Series
+            )
         ));
         // Season-pack card of a dead base show hides too.
         assert!(dead_key_matches(
             &dead,
-            &catalog_item(ProviderKind::Dramachi, "x", "Show Season 2", Some("2024"), MediaType::Series)
+            &catalog_item(
+                ProviderKind::Dramachi,
+                "x",
+                "Show Season 2",
+                Some("2024"),
+                MediaType::Series
+            )
         ));
         // Yearless card matches on base/type/season/part.
         assert!(dead_key_matches(
@@ -5306,15 +5442,31 @@ mod tests {
 
     #[test]
     fn dead_verdict_gate_ask_band_never_dead() {
-        assert!(PlayoraService::dead_verdict_allowed(true, true, false, 0, 0, false));
-        assert!(PlayoraService::dead_verdict_allowed(true, true, false, 1, 1, false));
+        assert!(PlayoraService::dead_verdict_allowed(
+            true, true, false, 0, 0, false
+        ));
+        assert!(PlayoraService::dead_verdict_allowed(
+            true, true, false, 1, 1, false
+        ));
         // Ask-band / mapping-unknown seen: never dead.
-        assert!(!PlayoraService::dead_verdict_allowed(true, true, false, 0, 0, true));
-        assert!(!PlayoraService::dead_verdict_allowed(false, true, false, 0, 0, false));
-        assert!(!PlayoraService::dead_verdict_allowed(true, false, false, 0, 0, false));
-        assert!(!PlayoraService::dead_verdict_allowed(true, true, true, 0, 0, false));
-        assert!(!PlayoraService::dead_verdict_allowed(true, true, false, 2, 1, false));
-        assert!(!PlayoraService::dead_verdict_allowed(true, true, false, 1, 2, false));
+        assert!(!PlayoraService::dead_verdict_allowed(
+            true, true, false, 0, 0, true
+        ));
+        assert!(!PlayoraService::dead_verdict_allowed(
+            false, true, false, 0, 0, false
+        ));
+        assert!(!PlayoraService::dead_verdict_allowed(
+            true, false, false, 0, 0, false
+        ));
+        assert!(!PlayoraService::dead_verdict_allowed(
+            true, true, true, 0, 0, false
+        ));
+        assert!(!PlayoraService::dead_verdict_allowed(
+            true, true, false, 2, 1, false
+        ));
+        assert!(!PlayoraService::dead_verdict_allowed(
+            true, true, false, 1, 2, false
+        ));
     }
 
     #[test]
@@ -5341,7 +5493,11 @@ mod tests {
                 .collect(),
         };
         // Specials + a gap in S1 numbering: max number wins.
-        details.seasons = vec![season(0, &[1, 2]), season(1, &[1, 2, 12]), season(2, &[1, 2, 3])];
+        details.seasons = vec![
+            season(0, &[1, 2]),
+            season(1, &[1, 2, 12]),
+            season(2, &[1, 2, 3]),
+        ];
         assert_eq!(
             season_counts_from_details(&details),
             vec![(0, 2), (1, 12), (2, 3)]
