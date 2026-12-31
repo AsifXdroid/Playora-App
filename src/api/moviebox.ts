@@ -663,14 +663,20 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${val.toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`
 }
 
-// --- Tester-only preview channel (muse branch) ---------------------------
-// Build-time gate: true only in muse preview builds, where the preview
+// --- Tester-only preview channel (core-rebuild branch) -------------------
+// Build-time gate: true only in preview builds, where the preview
 // workflow sets VITE_MOVIEBOX_PREVIEW=1 before `npm run build`. The
 // release workflow never sets it, so release installs never see the
 // tester section. Do not gate on version strings.
-export const IS_PREVIEW_BUILD: boolean =
-  (import.meta as unknown as { env?: Record<string, string | undefined> }).env
-    ?.VITE_MOVIEBOX_PREVIEW === '1'
+const previewEnv = (
+  import.meta as unknown as { env?: Record<string, string | undefined> }
+).env
+export const IS_PREVIEW_BUILD: boolean = previewEnv?.VITE_MOVIEBOX_PREVIEW === '1'
+/** This preview's build number (GitHub run number), baked in by the
+ * preview workflow. 0 in stable/dev builds. */
+export const PREVIEW_BUILD_NUMBER: number =
+  Number.parseInt(previewEnv?.VITE_PREVIEW_BUILD_NUMBER ?? '', 10) || 0
+export const PREVIEW_BUILD_SHA: string = (previewEnv?.VITE_PREVIEW_BUILD_SHA ?? '').slice(0, 7)
 
 export interface PreviewBuildInfo {
   run_number: number
@@ -684,7 +690,7 @@ export interface PreviewBuildInfo {
   run_url: string | null
 }
 
-/** Latest successful muse preview build. Token is optional for the check
+/** Latest successful core-rebuild preview build. Token is optional for the check
  * (the run list is public) but required to download the artifact. */
 export async function checkPreviewBuild(token?: string | null): Promise<PreviewBuildInfo> {
   return invoke<PreviewBuildInfo>('check_preview_build', { token: token ?? null })
@@ -775,14 +781,15 @@ export async function isWifiConnected(): Promise<boolean> {
   return invoke<boolean>('is_wifi_connected')
 }
 
-export type NetworkType = 'wifi' | 'cellular' | 'unknown'
+export type NetworkType = 'wifi' | '5g' | 'cellular' | 'unknown'
 
-/** "wifi" (unmetered), "cellular" (mobile data), or "unknown".
- * Unknown must never block playback/downloads. Desktop: "wifi". */
+/** "wifi"/"5g" (unmetered — 5G is unlimited, user 2026-12-31),
+ * "cellular" (4G mobile data, metered), or "unknown". Unknown
+ * must never block playback/downloads. Desktop: "wifi". */
 export async function getNetworkType(): Promise<NetworkType> {
   try {
     const t = await invoke<string>('get_network_type')
-    return t === 'wifi' || t === 'cellular' ? t : 'unknown'
+    return t === 'wifi' || t === '5g' || t === 'cellular' ? t : 'unknown'
   } catch {
     return 'unknown'
   }
