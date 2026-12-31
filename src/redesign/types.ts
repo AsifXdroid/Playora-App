@@ -41,6 +41,8 @@ export function providerLabel(p: string): string {
       return 'HDHub4U'
     case 'uhdmovies':
       return 'UHDMovies'
+    case 'bollyflix':
+      return 'BollyFlix'
     case 'addons':
       return 'Torrentio / Addons'
     case 'bdix_circleftp':
