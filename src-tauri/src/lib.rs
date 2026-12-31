@@ -488,6 +488,7 @@ pub struct UiSettings {
     pub auto_switch: bool,
     /// Per-provider on/off for the WordPress index sources.
     pub provider_toggles: std::collections::HashMap<String, bool>,
+    pub treat_5g_as_unlimited: bool,
 }
 
 #[derive(Deserialize)]
@@ -715,8 +716,8 @@ fn empty_streams_response(served_by: ProviderKind, served_id: String) -> Streams
 /// subtitles survive the switch (signal-truth phase 1). Same
 /// title/season/episode; a different-cut risk is handled by the
 /// player's duration guard on swap, not by dropping captions.
-async fn streams_response_from_outcome(
-    state: &AppState,
+fn streams_response_from_outcome(
+    _state: &AppState,
     outcome: SwitchOutcome,
     preferred: ProviderKind,
     preferred_id: &str,
@@ -728,20 +729,7 @@ async fn streams_response_from_outcome(
         SwitchOutcome::Stayed { releases } => {
             let releases: Vec<Release> =
                 releases.into_iter().filter(|r| !r.is_preview()).collect();
-            let mut subtitles = Vec::new();
-            if preferred == ProviderKind::MovieBox {
-                let rid = releases
-                    .iter()
-                    .find_map(|r| r.resource_id.as_deref())
-                    .unwrap_or("");
-                if let Ok(caps) = state
-                    .service
-                    .get_ext_captions(preferred_id, rid, sibling_ids, season, episode)
-                    .await
-                {
-                    subtitles = caps;
-                }
-            }
+            let subtitles = Vec::new();
             StreamsResponse {
                 releases,
                 subtitles,
@@ -759,16 +747,7 @@ async fn streams_response_from_outcome(
             reason,
             alternatives,
         } => {
-            let mut subtitles = Vec::new();
-            if preferred == ProviderKind::MovieBox {
-                if let Ok(caps) = state
-                    .service
-                    .get_ext_captions(preferred_id, "", sibling_ids, season, episode)
-                    .await
-                {
-                    subtitles = caps;
-                }
-            }
+            let subtitles = Vec::new();
             StreamsResponse {
             releases: candidate
                 .releases
@@ -871,7 +850,7 @@ async fn get_episode_streams(
                     Some(progress),
                 )
                 .await;
-            let mut resp = streams_response_from_outcome(
+            let resp = streams_response_from_outcome(
                 &state,
                 outcome,
                 kind,
@@ -879,17 +858,7 @@ async fn get_episode_streams(
                 &sibling_ids,
                 season,
                 episode,
-            )
-            .await;
-            if resp.subtitles.is_empty() && !resp.releases.is_empty() {
-                let wyzie = state
-                    .service
-                    .fetch_wyzie_subtitles(title, year_num, media, season, episode, None)
-                    .await;
-                if !wyzie.is_empty() {
-                    resp.subtitles = wyzie;
-                }
-            }
+            );
             return Ok(resp);
         }
     }
@@ -902,41 +871,7 @@ async fn get_episode_streams(
         .await
         .map_err(|e| e.user_message(kind))?;
 
-    let mut subtitles = Vec::new();
-    if kind == ProviderKind::MovieBox {
-        let rid = releases
-            .iter()
-            .find_map(|r| r.resource_id.as_deref())
-            .unwrap_or("");
-        if let Ok(caps) = state
-            .service
-            .get_ext_captions(&id, rid, &sibling_ids, season, episode)
-            .await
-        {
-            subtitles = caps;
-        }
-    }
-
-    if subtitles.is_empty() {
-        if let Some(ref title_val) = title {
-            let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
-            let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
-            let wyzie = state
-                .service
-                .fetch_wyzie_subtitles(title_val, year_num, media, season, episode, None)
-                .await;
-            if !wyzie.is_empty() {
-                subtitles = wyzie
-                    .into_iter()
-                    .map(|w| playora_core::providers::models::SubtitleOption {
-                        name: w.name,
-                        url: w.url,
-                    })
-                    .collect();
-            }
-        }
-    }
-
+    let subtitles = Vec::new();
     Ok(StreamsResponse {
         releases,
         subtitles,
@@ -948,6 +883,45 @@ async fn get_episode_streams(
         pending_candidate: None,
         no_provider: None,
     })
+}
+
+
+/// Captions off the streams critical path: frontend fetches after
+/// releases paint and merges. MovieBox ext captions first, Wyzie fallback.
+#[tauri::command]
+async fn fetch_subtitles(
+    state: State<'_, AppState>,
+    provider: String,
+    id: String,
+    sibling_ids: Vec<String>,
+    season: usize,
+    episode: usize,
+    title: Option<String>,
+    year: Option<String>,
+    media_type: Option<String>,
+) -> Result<Vec<playora_core::providers::models::SubtitleOption>, String> {
+    let kind = parse_provider(Some(&provider));
+    let mut subtitles: Vec<playora_core::providers::models::SubtitleOption> = Vec::new();
+    if kind == ProviderKind::MovieBox {
+        if let Ok(caps) = state
+            .service
+            .get_ext_captions(&id, "", &sibling_ids, season, episode)
+            .await
+        {
+            subtitles = caps;
+        }
+    }
+    if subtitles.is_empty() {
+        if let Some(title_val) = title.as_deref() {
+            let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+            let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
+            subtitles = state
+                .service
+                .fetch_wyzie_subtitles(title_val, year_num, media, season, episode, None)
+                .await;
+        }
+    }
+    Ok(subtitles)
 }
 
 /// All matches for a title across the fallback providers, without
@@ -4035,7 +4009,12 @@ async fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
             auto_update: cfg.auto_update,
             last_update_check: cfg.last_update_check,
             auto_switch: cfg.auto_switch,
+            treat_5g_as_unlimited: cfg.treat_5g_as_unlimited,
             provider_toggles: [
+                ("moviebox".to_string(), cfg.moviebox_enabled),
+                ("fourkhdhub".to_string(), cfg.fourkhdhub_enabled),
+                ("dramachi".to_string(), cfg.dramachi_enabled),
+                ("addons".to_string(), cfg.addons_enabled),
                 ("moviesdrive".to_string(), cfg.moviesdrive_enabled),
                 ("hdhub4u".to_string(), cfg.hdhub4u_enabled),
                 ("uhdmovies".to_string(), cfg.uhdmovies_enabled),
@@ -4056,6 +4035,7 @@ async fn save_settings(
     download_dir: Option<String>,
     auto_switch: Option<bool>,
     provider_toggles: Option<std::collections::HashMap<String, bool>>,
+    treat_5g_as_unlimited: Option<bool>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         config::update(|cfg| {
@@ -4074,7 +4054,14 @@ async fn save_settings(
             if let Some(auto) = auto_switch {
                 cfg.auto_switch = auto;
             }
+            if let Some(v) = treat_5g_as_unlimited {
+                cfg.treat_5g_as_unlimited = v;
+            }
             if let Some(toggles) = provider_toggles {
+                if let Some(v) = toggles.get("moviebox") { cfg.moviebox_enabled = *v; }
+                if let Some(v) = toggles.get("fourkhdhub") { cfg.fourkhdhub_enabled = *v; }
+                if let Some(v) = toggles.get("dramachi") { cfg.dramachi_enabled = *v; }
+                if let Some(v) = toggles.get("addons") { cfg.addons_enabled = *v; }
                 if let Some(v) = toggles.get("moviesdrive") {
                     cfg.moviesdrive_enabled = *v;
                 }
@@ -4900,6 +4887,7 @@ pub fn run() {
             get_merged_browse_catalog,
             get_media_details,
             get_episode_streams,
+            fetch_subtitles,
             get_source_health,
             find_alternatives,
             set_provider_pin,
