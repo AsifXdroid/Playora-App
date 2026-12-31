@@ -122,8 +122,75 @@ if (!(ranked[0].playClass === 0 && ranked[1].playClass === 1)) {
   failures++
 }
 
+// 8. English preference: English beats Hindi when user selects English.
+check(
+  'preferredLanguage=english picks English over Hindi',
+  bestRelease(
+    [rel('moviesdrive', '1080p', 1.4, { language: 'Hindi' }), rel('hdhub4u', '1080p', 1.4, { language: 'English' })],
+    { ...movie, preferredLanguage: 'english' },
+  ),
+  'hdhub4u',
+)
+
+// 9. Unknown-size torrent must NOT jump into playClass=0 over direct 480p.
+const unknownSizeTorrent: Release = {
+  ...rel('addons', '2160p', 0, { torrent: true, seeders: 100, language: 'Hindi' }),
+  size_bytes: null,
+}
+const unkRanked = rankReleases([rel('moviebox', '480p', 0.5), unknownSizeTorrent], movie)
+if (unkRanked[0].release.provider !== 'moviebox' || unkRanked[1].playClass === 0) {
+  console.log('FAIL unknown-size torrent jumped to playClass=0:', unkRanked.map((r) => `${r.release.provider}:${r.playClass}`))
+  failures++
+} else {
+  console.log('PASS unknown-size torrent stays behind direct (playClass=' + unkRanked[1].playClass + ')')
+}
+
+// 10. Dead torrent (0 seeders) scores strictly below weak torrent (2 seeders).
+const deadVsWeak = rankReleases(
+  [
+    rel('addons', '1080p', 1.4, { torrent: true, seeders: 0, language: 'Hindi' }),
+    rel('addons', '1080p', 1.4, { torrent: true, seeders: 2, language: 'Hindi' }),
+  ],
+  movie,
+)
+if (!(deadVsWeak[0].release.seeders === 2 && deadVsWeak[0].score > deadVsWeak[1].score)) {
+  console.log('FAIL dead vs weak torrent score:', deadVsWeak.map((r) => `s=${r.release.seeders} score=${r.score}`))
+  failures++
+} else {
+  console.log(`PASS weak torrent (${deadVsWeak[0].score}) > dead torrent (${deadVsWeak[1].score})`)
+}
+
+// 11. Expanded CAM token (TS/DVDSCR) penalized behind clean 480p.
+const tsCam: Release = {
+  ...rel('moviesdrive', '1080p', 1.4, { language: 'Hindi' }),
+  filename: 'Movie 2026 Hindi 1080p TS.mkv',
+}
+check(
+  '1080p TS loses to clean 480p',
+  bestRelease([tsCam, rel('moviebox', '480p', 0.5, { language: 'Hindi' })], movie),
+  'moviebox',
+)
+
+// 12. Video file ending in .ts is NOT misclassified as CAM.
+const mpegTs: Release = {
+  ...rel('moviesdrive', '1080p', 1.4, { language: 'Hindi' }),
+  filename: 'Movie.2026.Hindi.1080p.ts',
+}
+check(
+  '1080p .ts extension still beats clean 480p',
+  bestRelease([mpegTs, rel('moviebox', '480p', 0.5, { language: 'Hindi' })], movie),
+  'moviesdrive',
+)
+
+// 13. Bloated direct 6.6GB/24m loses to healthy 1.7GB torrent same tier.
+check('bloated direct loses to healthy torrent',
+  bestRelease([rel('fourkhdhub','1080p',6.6,{language:'Hindi'}), rel('addons','1080p',1.7,{torrent:true,seeders:50,language:'Hindi'})], {runtimeMinutes:24,isEpisode:true}),
+  'addons')
+// 14. Unknown seeders beats dead.
+const unkSeed = rankReleases([rel('addons','1080p',1.4,{torrent:true,seeders:null,language:'Hindi'}), rel('addons','1080p',1.4,{torrent:true,seeders:0,language:'Hindi'})], movie)
+if (unkSeed[0].release.seeders !== null) { console.log('FAIL unknown seeders'); failures++ } else console.log('PASS unknown seeders > dead')
 if (failures > 0) {
   console.error(`${failures} trace failure(s)`)
   process.exit(1)
 }
-console.log('All Torrentio-later traces pass.')
+console.log('All Torrentio-later + Trial 8 traces pass.')
