@@ -772,7 +772,7 @@ async fn read_limited_text(
 
 fn build_client() -> reqwest::Client {
     crate::net::http_client_builder()
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(9))
         .connect_timeout(std::time::Duration::from_secs(5))
         .user_agent(BROWSER_UA)
         .redirect(reqwest::redirect::Policy::limited(5))
