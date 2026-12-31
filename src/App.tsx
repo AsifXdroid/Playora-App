@@ -14,6 +14,10 @@ import { Search, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   checkAppUpdate,
+  checkPreviewBuild,
+  getPreviewToken,
+  IS_PREVIEW_BUILD,
+  PREVIEW_BUILD_NUMBER,
   deleteDownload,
   deleteLocalFile,
   downloadAppUpdate,
@@ -34,6 +38,7 @@ import {
   installAddonPreset,
   installAppUpdate,
   isTauriRuntime,
+  getNetworkType,
   isWifiConnected,
   pauseDownload,
   playMedia,
@@ -105,6 +110,7 @@ import {
   poolHasReleases,
 } from './redesign/sourcePoolCache'
 import { dedupeReleaseList, mergeReleaseCopy, releaseIdentityKey } from './redesign/releaseIdentity'
+import { upgradeAllowed } from './redesign/qualityLadder'
 import { providerLabel } from './redesign/types'
 import {
   ANIME_SNAPSHOT_KEY,
@@ -692,6 +698,7 @@ export default function App() {
   const [alternatives, setAlternatives] = useState<SwitchCandidate[]>([])
   const [alternativesLoading, setAlternativesLoading] = useState(false)
   const [alternativesUnreachable, setAlternativesUnreachable] = useState<string[]>([])
+  const [alternativesChecked, setAlternativesChecked] = useState<string[]>([])
   const streamsRef = useRef<StreamsResponse | null>(null)
   const alternativesRef = useRef<SwitchCandidate[]>([])
   const unreachableRef = useRef<string[]>([])
@@ -930,8 +937,22 @@ export default function App() {
     void getAddons().then(setAddons).catch(() => {})
     void getMaxRefreshRate().then(setRefreshInfo).catch(() => {})
     void getRefreshRateMode().then(setRefreshMode).catch(() => {})
-    void checkAppUpdate(false).then(setUpdateInfo).catch(() => {})
-  }, [inTauri, refreshLibrary])
+    if (IS_PREVIEW_BUILD) {
+      // Preview app: follow preview builds only, never offer the stable
+      // APK (that would update the separate stable install).
+      void getPreviewToken()
+        .catch(() => null)
+        .then((token) => checkPreviewBuild(token))
+        .then((info) => {
+          if (info.run_number > PREVIEW_BUILD_NUMBER) {
+            showToast(`Preview #${info.run_number} ready — Settings → Preview update`)
+          }
+        })
+        .catch(() => {})
+    } else {
+      void checkAppUpdate(false).then(setUpdateInfo).catch(() => {})
+    }
+  }, [inTauri, refreshLibrary, showToast])
 
   // Load Browse catalog (cache-first via playora-core)
   const loadBrowse = useCallback(
@@ -1369,6 +1390,8 @@ export default function App() {
           .then((result) => {
             if (seq !== streamSeqRef.current) return
             applyUnreachable(result.unreachable as string[])
+            setAlternativesChecked(result.checked as string[])
+            setAlternativesChecked(result.checked as string[])
             firstUnreachable = result.unreachable as string[]
             const alts = result.candidates
             altsVerdict =
@@ -1404,6 +1427,9 @@ export default function App() {
           })
             .catch(() => {
               altsVerdict = 'unknown'
+              // Tauri reject = couldn't check, never fake none.
+              if (seq === streamSeqRef.current)
+                applyUnreachable(['moviebox','fourkhdhub','moviesdrive','hdhub4u','bollyflix','uhdmovies','dramachi','addons'])
             })
             .finally(() => {
               if (seq !== streamSeqRef.current) return
@@ -1421,7 +1447,7 @@ export default function App() {
               }
             })
         }
-        altTimer = window.setTimeout(() => startAlternatives?.(), 3000)
+        altTimer = window.setTimeout(() => startAlternatives?.(), 6000)
         // Couldn't-check providers get one automatic extended retry
         // (race, 2026-12-30) — never left decorative. Late results
         // merge; Best hysteresis keeps the sheet stable.
@@ -1442,6 +1468,8 @@ export default function App() {
             .then((result) => {
               if (seq !== streamSeqRef.current) return
               applyUnreachable(result.unreachable as string[])
+            setAlternativesChecked(result.checked as string[])
+            setAlternativesChecked(result.checked as string[])
               {
                 const merged = [...alternativesRef.current]
                 for (const a of result.candidates) {
@@ -1660,7 +1688,7 @@ export default function App() {
         }
         return false
       }
-      playTriedRef.current.add(`${release.provider}:${release.filename}`)
+      playTriedRef.current.add(releaseIdentityKey(release))
       if (!inPlayer) {
         setPlayPreparing({
           label: preparingLabel(release),
@@ -1745,17 +1773,20 @@ export default function App() {
           .map((r) => r.release)
           .find(
             (r) =>
-              !playTriedRef.current.has(`${r.provider}:${r.filename}`) &&
+              !playTriedRef.current.has(releaseIdentityKey(r)) &&
               !isMagnetUrl(releaseBestUrl(r)) &&
               qualityRank(r.quality) > 0 &&
               qualityRank(r.quality) < bestQ &&
               // Same shown language (Hindi/English/Original):
               // never silently jump language on upgrade.
-              preferredLanguageLabel(r) === preferredLanguageLabel(release),
+              preferredLanguageLabel(r, details?.title ?? selectedItem.title) ===
+              preferredLanguageLabel(release, details?.title ?? selectedItem.title),
           )
         if (!instant) return false
-        const onWifi = await isWifiConnected().catch(() => false)
-        if (!onWifi) return false
+        // Unmetered only: Wi-Fi or 5G (unlimited, user
+        // 2026-12-31); metered 4G never double-streams.
+        const netKind = await getNetworkType().catch(() => 'unknown' as const)
+        if (!upgradeAllowed(netKind)) return false
         const gen = ++upgradeGenRef.current
         const instantAlt = activeAlternatives.find((a) => a.provider === instant.provider)
         await playMedia({
@@ -1768,7 +1799,7 @@ export default function App() {
           subtitle_url: subUrl,
           notice: `${instant.quality ?? 'Auto'} · upgrading…`,
         })
-        playTriedRef.current.add(`${instant.provider}:${instant.filename}`)
+        playTriedRef.current.add(releaseIdentityKey(instant))
         onLaunched()
         const sessionAtStart = sessionRef.current
         const bestReleaseRef = release
@@ -1820,7 +1851,7 @@ export default function App() {
               direct_url: info.stream_url,
               subtitle_url: subUrl ?? info.subtitle_url,
               resume_seconds: Math.floor(position),
-              notice: `Upgraded · ${bestReleaseRef.quality ?? 'Best'} · ${preferredLanguageLabel(bestReleaseRef)}`,
+              notice: `Upgraded · ${bestReleaseRef.quality ?? 'Best'} · ${preferredLanguageLabel(bestReleaseRef, details?.title ?? selectedItem.title)}`,
             })
             // Duration guard: different cut (CAM vs WEB, recap,
             // logos) would land seconds off — swap back to the
@@ -1939,7 +1970,7 @@ export default function App() {
               const next = fallbackCandidates(allReleases(), release, {
                 hasCaptions: (activeStreams?.subtitles.length ?? 0) > 0,
                 ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)),
-              }).find((r) => !playTriedRef.current.has(`${r.release.provider}:${r.release.filename}`))
+              }).find((r) => !playTriedRef.current.has(releaseIdentityKey(r.release)))
               if (next) {
                 showToast(switchMessage(release, next.release))
                 void handlePlayRef.current?.(next.release)
@@ -1970,7 +2001,7 @@ export default function App() {
         const next = fallbackCandidates(allReleases(), release, {
           hasCaptions: (activeStreams?.subtitles.length ?? 0) > 0,
           ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)),
-        }).find((r) => !playTriedRef.current.has(`${r.release.provider}:${r.release.filename}`))
+        }).find((r) => !playTriedRef.current.has(releaseIdentityKey(r.release)))
         if (next && playTriedRef.current.size < 5) {
           const msg = switchMessage(release, next.release)
           if (!inPlayer) {
@@ -2401,7 +2432,7 @@ export default function App() {
         // do not relaunch the player behind the user's back.
         if (sessionRef.current !== session) return
         const untried = pool.filter(
-          (r) => !playTriedRef.current.has(`${r.provider}:${r.filename}`),
+          (r) => !playTriedRef.current.has(releaseIdentityKey(r)),
         )
         const prefChoice = preferredFor(untried, target.season, target.episode)
         // Playback-failure fallback: same provider first, then
@@ -2411,7 +2442,7 @@ export default function App() {
         const triedKeys = [...playTriedRef.current]
         const failedRelease = sameEpisode
           ? pool.find(
-              (r) => `${r.provider}:${r.filename}` === triedKeys[triedKeys.length - 1],
+              (r) => releaseIdentityKey(r) === triedKeys[triedKeys.length - 1],
             )
           : undefined
         const scoreOpts = { hasCaptions: (res?.subtitles.length ?? 0) > 0, ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)) }
@@ -3063,6 +3094,7 @@ export default function App() {
             alternatives={alternatives}
             alternativesLoading={alternativesLoading}
             alternativesUnreachable={alternativesUnreachable}
+          alternativesChecked={alternativesChecked}
             selectedSubtitleUrl={selectedSubtitleUrl}
             torrentStatus={torrentStatus}
             playPreparing={playPreparing}
@@ -3290,6 +3322,7 @@ export default function App() {
                 .catch((e) => showToast(String(e)))
                 .finally(() => setCheckingUpdate(false))
             }}
+            showToast={showToast}
             onInstallUpdate={() => {
               if (!updateInfo?.apk_url) return
               showToast('Downloading update…')
