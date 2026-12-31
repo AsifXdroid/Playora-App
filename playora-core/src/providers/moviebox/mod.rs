@@ -561,7 +561,7 @@ fn empty_streams_error(
     } else if let Some(error) = play_info_error {
         ProviderError::from(error)
     } else {
-        ProviderError::Unavailable("No stream sources available".to_string())
+        ProviderError::NotFound
     }
 }
 
@@ -751,7 +751,7 @@ mod tests {
             err.to_string(),
             "Provider is temporarily unavailable: HTTP status 503"
         );
-        let err = empty_streams_error(0, None);
-        assert!(err.to_string().contains("No stream sources"));
+        // Answered empty = NotFound: never trips breaker.
+        assert!(matches!(empty_streams_error(0, None), ProviderError::NotFound));
     }
 }

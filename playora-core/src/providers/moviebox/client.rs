@@ -25,8 +25,8 @@ const RETRY_STATUS_CODES: &[u16] = &[403, 406, 407, 429, 500, 502, 503, 504];
 /// the session and repeated the whole walk — up to ~28 requests
 /// for one call on mobile data.
 const MAX_HOSTS_PER_ROUND: usize = 3;
-const ROUND_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
-const ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+const ROUND_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+const ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(thiserror::Error, Debug)]
 pub enum ScraperError {
@@ -64,7 +64,7 @@ impl Default for MovieBoxClient {
 impl MovieBoxClient {
     pub fn new() -> Self {
         let client = crate::net::http_client_builder()
-            .timeout(std::time::Duration::from_secs(12))
+            .timeout(std::time::Duration::from_secs(9))
             .connect_timeout(std::time::Duration::from_secs(3))
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .pool_idle_timeout(std::time::Duration::from_secs(90))

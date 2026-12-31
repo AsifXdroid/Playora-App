@@ -942,7 +942,7 @@ pub fn resolve_dash_manifest_from_policy(sign_cookie: &str) -> Option<String> {
 /// Returns `None` when the URL carries no `/<N>p/` quality segment.
 fn url_quality_hint(url: &str) -> Option<u32> {
     let lower = url.to_ascii_lowercase();
-    ["480p", "720p", "1080p", "2160p"]
+    ["360p", "480p", "720p", "1080p", "1440p", "2160p"]
         .into_iter()
         .filter_map(|tag| {
             lower
@@ -1055,64 +1055,74 @@ pub fn moviebox_play_info_json_to_releases(
         parsed_resolutions.sort_unstable_by(|a, b| b.cmp(a));
         parsed_resolutions.dedup();
 
-        let mut res_list = if parsed_resolutions.is_empty() {
-            vec![1080]
-        } else {
-            parsed_resolutions
-        };
-        // The provider's `resolutions` list is a claim about the title, not
-        // the URL: a `/low/480p/` manifest must not spawn 1080p/720p
-        // releases for itself. Clamp to what the URL actually advertises.
-        if let Some(hint) = url_quality_hint(&playable_url) {
-            let clamped: Vec<u32> = res_list.iter().copied().filter(|r| *r <= hint).collect();
-            res_list = if clamped.is_empty() { vec![hint] } else { clamped };
-        }
-
-        let is_preview = playable_url.to_ascii_lowercase().contains("/preview/");
-        let codec_disp = codec.as_deref().unwrap_or(format_type);
-
-        let highest_res = res_list.first().copied().unwrap_or(1080) as f64;
-
-        for res in res_list {
-            let res_label = format!("{res}p");
-            let preview_tag = if is_preview { " [Preview]" } else { "" };
-            let filename = if season > 0 && episode > 0 {
-                format!("{title_prefix} S{season:02}E{episode:02} {res_label} {codec_disp}{preview_tag}")
-            } else {
-                format!("{title_prefix} {res_label} {codec_disp}{preview_tag}")
+        // Honest rungs (signal-truth phase 1, 2026-12-31): one
+        // stream = ONE release. The old code cloned the same URL
+        // into 1080/720/480 rows with fabricated scaled sizes;
+        // dedupe then collapsed them to a single fake-1080 row.
+        // A DASH/HLS manifest is adaptive: quality is its claimed
+        // ceiling, labelled Auto. A progressive file is the one
+        // resolution its URL advertises, else the single claimed
+        // resolution, else unknown — never invented.
+        let lower_url = playable_url.to_ascii_lowercase();
+        let is_manifest = lower_url
+            .split(['?', '#'])
+            .next()
+            .is_some_and(|path| path.ends_with(".mpd") || path.ends_with(".m3u8"))
+            || lower_url.contains("/dash/")
+            || lower_url.contains("/hls/");
+        let hint = url_quality_hint(&playable_url);
+        let ceiling = parsed_resolutions.first().copied();
+        let (quality, quality_tag) = if is_manifest {
+            let cap = match (hint, ceiling) {
+                (Some(h), Some(c)) => Some(h.min(c)),
+                (Some(h), None) => Some(h),
+                (None, c) => c,
             };
-
-            let mirror = SourceMirror {
-                label: format!("{res_label} {codec_disp}{preview_tag}"),
+            match cap {
+                Some(cap) => (Some(format!("{cap}p")), format!("Auto {cap}p")),
+                None => (None, "Auto".to_string()),
+            }
+        } else if let Some(h) = hint {
+            (Some(format!("{h}p")), format!("{h}p"))
+        } else if parsed_resolutions.len() == 1 {
+            let r = parsed_resolutions[0];
+            (Some(format!("{r}p")), format!("{r}p"))
+        } else {
+            (None, String::new())
+        };
+        let is_preview = lower_url.contains("/preview/");
+        let codec_disp = codec.as_deref().unwrap_or(format_type);
+        let preview_tag = if is_preview { " [Preview]" } else { "" };
+        let tag = if quality_tag.is_empty() {
+            codec_disp.to_string()
+        } else {
+            format!("{quality_tag} {codec_disp}")
+        };
+        let filename = if season > 0 && episode > 0 {
+            format!("{title_prefix} S{season:02}E{episode:02} {tag}{preview_tag}")
+        } else {
+            format!("{title_prefix} {tag}{preview_tag}")
+        };
+        releases.push(Release {
+            provider: ProviderKind::MovieBox,
+            filename,
+            quality,
+            codec: codec.clone(),
+            language: language_from_fields(stream).or_else(|| context_language.clone()),
+            // Real reported size only; never scaled per fake rung.
+            size_bytes,
+            season: if season > 0 { Some(season) } else { None },
+            episode: if episode > 0 { Some(episode) } else { None },
+            mirrors: vec![SourceMirror {
+                label: format!("{tag}{preview_tag}"),
                 resolver_url: playable_url.clone(),
                 headers: headers.clone(),
                 direct_file: true,
-            };
-
-            let scaled_size = size_bytes.map(|total| {
-                if (res as f64) >= highest_res || highest_res <= 0.0 {
-                    total
-                } else {
-                    let scale = (res as f64 / highest_res).powf(1.6);
-                    (total as f64 * scale.clamp(0.15, 1.0)) as u64
-                }
-            });
-
-            releases.push(Release {
-                provider: ProviderKind::MovieBox,
-                filename,
-                quality: Some(res_label),
-                codec: codec.clone(),
-                language: language_from_fields(stream).or_else(|| context_language.clone()),
-                size_bytes: scaled_size,
-                season: if season > 0 { Some(season) } else { None },
-                episode: if episode > 0 { Some(episode) } else { None },
-                mirrors: vec![mirror],
-                resource_id: stream_id.clone(),
-                file_idx: None,
-                seeders: None,
-            });
-        }
+            }],
+            resource_id: stream_id.clone(),
+            file_idx: None,
+            seeders: None,
+        });
     }
 
     releases
@@ -1483,13 +1493,13 @@ mod tests {
         });
 
         let releases = moviebox_play_info_json_to_releases(&payload, 0, 0, "TestAgent/1.0");
-        assert_eq!(releases.len(), 3);
+        // One manifest = one honest Auto release at its ceiling,
+        // real size, no cloned rungs / fabricated scaled sizes.
+        assert_eq!(releases.len(), 1);
         assert_eq!(releases[0].quality.as_deref(), Some("1080p"));
         assert_eq!(releases[0].resolution_u64(), 1080);
-        assert_eq!(releases[1].quality.as_deref(), Some("720p"));
-        assert_eq!(releases[1].resolution_u64(), 720);
-        assert_eq!(releases[2].quality.as_deref(), Some("480p"));
-        assert_eq!(releases[2].resolution_u64(), 480);
+        assert_eq!(releases[0].size_bytes, Some(1_500_000_000));
+        assert!(releases[0].filename.contains("Auto 1080p"));
         assert_eq!(releases[0].codec.as_deref(), Some("hevc"));
         assert_eq!(
             releases[0].direct_url(),
@@ -1678,7 +1688,8 @@ mod tests {
         });
 
         let releases = moviebox_play_info_json_to_releases(&payload, 0, 0, "TestAgent/1.0");
-        assert_eq!(releases.len(), 3);
+        // One manifest, one honest Auto release (no cloned rungs).
+        assert_eq!(releases.len(), 1);
         assert_eq!(
             releases[0].direct_url(),
             Some(
@@ -1686,8 +1697,7 @@ mod tests {
             )
         );
         assert_eq!(releases[0].quality.as_deref(), Some("1080p"));
-        assert_eq!(releases[1].quality.as_deref(), Some("720p"));
-        assert_eq!(releases[2].quality.as_deref(), Some("480p"));
+        assert_eq!(releases[0].size_bytes, Some(1_682_353_414));
         assert_eq!(releases[0].codec.as_deref(), Some("hevc"));
     }
     #[test]
