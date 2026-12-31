@@ -552,13 +552,21 @@ fn is_year_token(token: &str) -> bool {
 pub fn parse_year(raw: Option<&str>) -> Option<i32> {
     let s = raw?;
     let bytes = s.as_bytes();
-    bytes.windows(4).find_map(|w| {
-        if w.iter().all(|b| b.is_ascii_digit()) && matches!(w[0], b'1' | b'2') {
-            std::str::from_utf8(w).ok()?.parse::<i32>().ok()
-        } else {
-            None
+    for i in 0..bytes.len().saturating_sub(3) {
+        let w = &bytes[i..i + 4];
+        if !w.iter().all(u8::is_ascii_digit) {
+            continue;
         }
-    })
+        if !matches!((w[0], w[1]), (b'1', b'9') | (b'2', b'0')) {
+            continue;
+        }
+        let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let right_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return std::str::from_utf8(w).ok()?.parse::<i32>().ok();
+        }
+    }
+    None
 }
 
 /// Jaccard overlap of the two token sets: |A ∩ B| / |A ∪ B|.
@@ -631,6 +639,8 @@ pub fn score_candidate_for_season(
     cand_titles.extend(candidate.alt_titles.iter().cloned());
     let mut best_title_score = 0.0f32;
     let mut cand_year = parse_year(candidate.year.as_deref());
+    let mut matched_season_pack_for_req = false;
+    let query_has_colon = title.contains(':');
     for raw in &cand_titles {
         let cand = parse_title(raw, episodic);
         if cand.base.is_empty() {
@@ -649,6 +659,16 @@ pub fn score_candidate_for_season(
             if req > 0 && req as u32 != c {
                 continue;
             }
+            if req > 1 && req as u32 == c {
+                matched_season_pack_for_req = true;
+            }
+        } else if let Some(req) = requested_season
+            && req > 1
+            && cand.season.is_none()
+            && candidate.season_count == Some(req)
+        {
+            // WP search cleans "Season 4" out of hit.title and stores it in season_count.
+            matched_season_pack_for_req = true;
         }
         if query.final_season && cand.season == Some(1) {
             continue;
@@ -679,7 +699,54 @@ pub fn score_candidate_for_season(
         {
             cap = cap.min(AUTO_SWITCH_THRESHOLD - 0.01);
         }
-        let score = base_similarity(&query.base, &cand.base, episodic).min(cap);
+        let mut score = base_similarity(&query.base, &cand.base, episodic).min(cap);
+        // Localized movie subtitle match (e.g. "Stree 2: Sarkate Ka Aatank"
+        // vs "Stree 2", same exact year): only when query has no ':',
+        // prefix before ':' matches query.base identically, and subtitle has
+        // no sequel/spinoff markers. Exact-year check below seals safety.
+        if score == 0.0
+            && !episodic
+            && !query_has_colon
+            && let Some((prefix, subtitle)) = raw.split_once(':')
+            && parse_title(prefix, false).base == query.base
+        {
+            let sub_toks: Vec<String> = parse_title(subtitle, false)
+                .base
+                .split(' ')
+                .map(str::to_string)
+                .collect();
+            let is_sequel = sub_toks.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "part"
+                        | "chapter"
+                        | "volume"
+                        | "vol"
+                        | "two"
+                        | "three"
+                        | "four"
+                        | "five"
+                        | "ii"
+                        | "iii"
+                        | "iv"
+                        | "2"
+                        | "3"
+                        | "4"
+                        | "movie"
+                        | "returns"
+                        | "reloaded"
+                        | "revolutions"
+                        | "forever"
+                        | "origins"
+                        | "prophecy"
+                        | "resurrections"
+                        | "making"
+                )
+            });
+            if !is_sequel && year.or(query.year).is_some() && year.or(query.year) == cand_year {
+                score = 0.89f32.min(cap);
+            }
+        }
         if score > best_title_score {
             best_title_score = score;
         }
@@ -695,6 +762,10 @@ pub fn score_candidate_for_season(
                 (0.0, true)
             } else if diff == 1 {
                 (-0.07, true)
+            } else if episodic && matched_season_pack_for_req && got > want {
+                // Later seasons air years after Season 1 premiere (e.g.
+                // Stranger Things 2016 -> Season 4 2022, AoT 2013 -> S2 2017).
+                (-0.02, true)
             } else {
                 return 0.0;
             }
@@ -1506,8 +1577,19 @@ mod tests {
     fn parse_year_finds_four_digit_years() {
         assert_eq!(parse_year(Some("2021")), Some(2021));
         assert_eq!(parse_year(Some("2021-03-04")), Some(2021));
+        assert_eq!(parse_year(Some("Jujutsu Kaisen 720p | 1080p WEB-DL")), None);
+        assert_eq!(parse_year(Some("Movie 2160p 1440p 1920x1080")), None);
+        assert_eq!(parse_year(Some("Movie 1080p (2020) WEB-DL")), Some(2020));
         assert_eq!(parse_year(None), None);
         assert_eq!(parse_year(Some("unknown")), None);
+        assert_eq!(
+            crate::providers::models::extract_4digit_year("JJK 720p | 1080p WEB-DL"),
+            ""
+        );
+        assert_eq!(
+            crate::providers::models::extract_4digit_year("Dune 2160p (2021)"),
+            "2021"
+        );
     }
 
     #[test]

@@ -471,6 +471,10 @@ pub struct AlternativesResult {
     pub candidates: Vec<SwitchCandidate>,
     pub checked: Vec<ProviderKind>,
     pub unreachable: Vec<ProviderKind>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub provider_errors: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addon_errors: Vec<String>,
 }
 
 /// Outcome of `MovieBoxService::resolve_playable_source`.
@@ -639,12 +643,24 @@ pub fn clean_stream_text(input: &str) -> String {
 }
 
 pub fn extract_4digit_year(raw: &str) -> String {
-    raw.as_bytes()
-        .windows(4)
-        .find(|window| window.iter().all(u8::is_ascii_digit) && matches!(window[0], b'1' | b'2'))
-        .and_then(|window| std::str::from_utf8(window).ok())
-        .map(str::to_string)
-        .unwrap_or_default()
+    let bytes = raw.as_bytes();
+    for i in 0..bytes.len().saturating_sub(3) {
+        let w = &bytes[i..i + 4];
+        if !w.iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        if !matches!((w[0], w[1]), (b'1', b'9') | (b'2', b'0')) {
+            continue;
+        }
+        let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let right_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            if let Ok(s) = std::str::from_utf8(w) {
+                return s.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 pub fn parse_size_bytes(text: &str) -> Option<u64> {
