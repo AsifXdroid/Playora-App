@@ -4,7 +4,7 @@
 // seeders, sane size) or the only option.
 // Run: npx esbuild scripts/smartpick-trace.ts --bundle --platform=node \
 //        --outfile=/tmp/smartpick-trace.mjs && node /tmp/smartpick-trace.mjs
-import { bestRelease, fallbackCandidates, rankReleases } from '../src/redesign/smartPick'
+import { bestRelease, fallbackCandidates, isJunkRelease, rankReleases } from '../src/redesign/smartPick'
 import type { ProviderKind, Release } from '../src/api/moviebox'
 
 const GB = 1024 * 1024 * 1024
@@ -189,6 +189,49 @@ check('bloated direct loses to healthy torrent',
 // 14. Unknown seeders beats dead.
 const unkSeed = rankReleases([rel('addons','1080p',1.4,{torrent:true,seeders:null,language:'Hindi'}), rel('addons','1080p',1.4,{torrent:true,seeders:0,language:'Hindi'})], movie)
 if (unkSeed[0].release.seeders !== null) { console.log('FAIL unknown seeders'); failures++ } else console.log('PASS unknown seeders > dead')
+// 15. No junk Best fallback: only sample/archive/search releases -> none.
+const junkOnly: Release[] = [
+  { ...rel('addons', '1080p', 0.01, { language: 'Hindi' }), filename: 'Movie.Sample.mkv' },
+  { ...rel('moviesdrive', '1080p', 1.4, { language: 'Hindi' }), filename: 'Movie.1080p.zip' },
+  {
+    ...rel('moviesdrive', '1080p', 1.4, { language: 'Hindi' }),
+    mirrors: [{ label: 'Download', resolver_url: 'https://hubcloud.ist/drive/search-recover.php?q=x', headers: [], direct_file: false }],
+  },
+]
+if (bestRelease(junkOnly, movie) !== null || rankReleases(junkOnly, movie).length !== 0) {
+  console.log('FAIL junk Best fallback:', bestRelease(junkOnly, movie)?.filename)
+  failures++
+} else console.log('PASS no junk Best fallback')
+// Junk mirror among good mirrors does not kill the release.
+const mixedMirrors: Release = {
+  ...rel('moviesdrive', '1080p', 1.4, { language: 'Hindi' }),
+  mirrors: [
+    { label: 'Login', resolver_url: 'https://example.com/login', headers: [], direct_file: false },
+    { label: 'Drive', resolver_url: 'https://cdn.example.com/file.mkv', headers: [], direct_file: true },
+  ],
+}
+if (isJunkRelease(mixedMirrors, movie)) { console.log('FAIL mixed mirrors junk'); failures++ }
+else console.log('PASS mixed mirrors not junk')
+
+// 16. Unknown size+seeder Hindi torrent sinks below known English direct.
+const unknownTorrent: Release = {
+  ...rel('addons', '1080p', 0, { torrent: true, language: 'Hindi' }),
+  size_bytes: null,
+  seeders: null,
+}
+check(
+  'unknown Hindi torrent vs known English direct',
+  bestRelease([unknownTorrent, rel('hdhub4u', '720p', 1.2, { language: 'English' })], movie),
+  'hdhub4u',
+)
+// Known-size Hindi torrent (seeders unknown) stays in Hindi tier.
+const knownSizeTorrent: Release = { ...unknownTorrent, size_bytes: Math.round(1.4 * GB) }
+check(
+  'known-size Hindi torrent vs English direct',
+  bestRelease([knownSizeTorrent, rel('hdhub4u', '720p', 1.2, { language: 'English' })], movie),
+  'addons',
+)
+
 if (failures > 0) {
   console.error(`${failures} trace failure(s)`)
   process.exit(1)
