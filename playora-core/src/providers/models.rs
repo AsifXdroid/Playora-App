@@ -22,10 +22,12 @@ pub enum ProviderKind {
     HdHub4u,
     #[serde(rename = "uhdmovies")]
     UhdMovies,
+    #[serde(rename = "bollyflix")]
+    BollyFlix,
 }
 
 impl ProviderKind {
-    pub const ENABLED: [Self; 8] = [
+    pub const ENABLED: [Self; 9] = [
         Self::MovieBox,
         Self::FourKHdHub,
         Self::Dramachi,
@@ -33,6 +35,7 @@ impl ProviderKind {
         Self::BdixDhakaFlix,
         Self::MoviesDrive,
         Self::HdHub4u,
+        Self::BollyFlix,
         Self::UhdMovies,
     ];
 
@@ -47,6 +50,7 @@ impl ProviderKind {
             Self::MoviesDrive => "moviesdrive",
             Self::HdHub4u => "hdhub4u",
             Self::UhdMovies => "uhdmovies",
+            Self::BollyFlix => "bollyflix",
         }
     }
 
@@ -61,6 +65,7 @@ impl ProviderKind {
             Self::MoviesDrive => "MoviesDrive",
             Self::HdHub4u => "HDHub4U",
             Self::UhdMovies => "UHDMovies",
+            Self::BollyFlix => "BollyFlix",
         }
     }
 
@@ -75,6 +80,7 @@ impl ProviderKind {
             "moviesdrive" => Some(Self::MoviesDrive),
             "hdhub4u" => Some(Self::HdHub4u),
             "uhdmovies" => Some(Self::UhdMovies),
+            "bollyflix" => Some(Self::BollyFlix),
             _ => None,
         }
     }
@@ -82,7 +88,10 @@ impl ProviderKind {
     /// WordPress download-index providers whose mirrors need
     /// resolver extraction before playback/download.
     pub const fn is_wp_index(self) -> bool {
-        matches!(self, Self::MoviesDrive | Self::HdHub4u | Self::UhdMovies)
+        matches!(
+            self,
+            Self::MoviesDrive | Self::HdHub4u | Self::UhdMovies | Self::BollyFlix
+        )
     }
 
     pub const fn is_bdix(self) -> bool {
@@ -134,7 +143,10 @@ pub struct CatalogItem {
     /// matching; never displayed as the main title.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alt_titles: Vec<String>,
-    #[serde(default, skip_serializing_if = "crate::crosswalk::CanonicalIds::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::crosswalk::CanonicalIds::is_empty"
+    )]
     pub ids: crate::crosswalk::CanonicalIds,
 }
 
@@ -179,7 +191,10 @@ pub struct MediaDetails {
     pub dubs: Vec<AudioTrackOption>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alt_titles: Vec<String>,
-    #[serde(default, skip_serializing_if = "crate::crosswalk::CanonicalIds::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::crosswalk::CanonicalIds::is_empty"
+    )]
     pub ids: crate::crosswalk::CanonicalIds,
 }
 
@@ -340,6 +355,7 @@ impl Release {
                 ProviderKind::MoviesDrive => "MoviesDrive",
                 ProviderKind::HdHub4u => "HDHub4U",
                 ProviderKind::UhdMovies => "UHDMovies",
+                ProviderKind::BollyFlix => "BollyFlix",
                 ProviderKind::MovieBox => "Direct",
             })
     }
@@ -376,12 +392,8 @@ impl Release {
     /// quality-options loop, the frontend Play button and the TUI all use
     /// it, so a magnet can never again silently reach a player.
     pub fn is_torrent(&self) -> bool {
-        self.direct_url()
-            .is_some_and(|u| u.starts_with("magnet:"))
-            || self
-                .mirrors
-                .iter()
-                .any(|m| m.label.contains("[Torrent]"))
+        self.direct_url().is_some_and(|u| u.starts_with("magnet:"))
+            || self.mirrors.iter().any(|m| m.label.contains("[Torrent]"))
     }
 }
 
@@ -496,7 +508,9 @@ impl SwitchOutcome {
             Self::Stayed { releases } => releases,
             Self::Switched { candidate, .. } => &candidate.releases,
             Self::NeedsConfirmation { .. } => &[],
-            Self::NotFound { preview_releases, .. } => preview_releases,
+            Self::NotFound {
+                preview_releases, ..
+            } => preview_releases,
         }
     }
 }
