@@ -13,7 +13,8 @@ const HOST_POOL: &[&str] = &[
     "https://api4.aoneroom.com",
     "https://api4sg.aoneroom.com",
     "https://api3.aoneroom.com",
-    "https://api6sg.aoneroom.com",
+    // api6sg.aoneroom.com pruned 2026-12-31: DNS NXDOMAIN, it
+    // ate 1 of only 3 host tries per round.
     "https://api.inmoviebox.com",
 ];
 
