@@ -30,8 +30,8 @@ static DOMAINS_CACHE: LazyLock<Mutex<Option<(std::time::Instant, serde_json::Val
     LazyLock::new(|| Mutex::new(None));
 /// Single-flight guard + last failed fetch (negative cache 10 min):
 /// every concurrent caller used to re-fetch on expiry (§5).
-static DOMAINS_FETCH_LOCK: LazyLock<tokio::sync::Mutex<()>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(()));
+static DOMAINS_FETCH_LOCK: LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 static DOMAINS_LAST_FAIL: LazyLock<Mutex<Option<std::time::Instant>>> =
     LazyLock::new(|| Mutex::new(None));
 /// Per-domain cooldown after 403/429: a blocked domain was re-hit
@@ -51,7 +51,9 @@ fn domain_on_cooldown(base: &Url) -> bool {
 }
 
 fn cool_down_domain(base: &Url) {
-    cool_down_domain_secs(base, 300);
+    // 2 min, was 5: one 403 on a single-base provider removed
+    // it from every title for 5 min (2026-12-31 screenshots).
+    cool_down_domain_secs(base, 120);
 }
 
 fn cool_down_domain_secs(base: &Url, secs: u64) {
@@ -202,70 +204,58 @@ impl From<crate::providers::fourkhdhub::FourKHdHubError> for WpError {
 /// stale-if-error, 10-min negative cache). Also used by
 /// 4KHDHub for its "4khdhub" rotation key.
 pub(crate) async fn domains_json(client: &reqwest::Client) -> Option<serde_json::Value> {
-    {
-        let fresh = DOMAINS_CACHE.lock().ok().and_then(|lock| {
-            lock.as_ref()
-                .filter(|(ts, _)| ts.elapsed() < std::time::Duration::from_secs(4 * 3600))
-                .map(|(_, v)| v.clone())
-        });
-        match fresh {
-            Some(v) => Some(v),
-            None => {
-                // Single-flight: one caller fetches, the rest
-                // wait and reuse. Stale-if-error: an expired
-                // cached copy beats no domain at all. Failed
-                // fetch is negative-cached 10 min.
-                let _guard = DOMAINS_FETCH_LOCK.lock().await;
-                let fresh = DOMAINS_CACHE.lock().ok().and_then(|lock| {
-                    lock.as_ref()
-                        .filter(|(ts, _)| ts.elapsed() < std::time::Duration::from_secs(4 * 3600))
-                        .map(|(_, v)| v.clone())
-                });
-                if let Some(v) = fresh {
-                    Some(v)
-                } else {
-                    let recently_failed = DOMAINS_LAST_FAIL
-                        .lock()
-                        .ok()
-                        .and_then(|lock| *lock)
-                        .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(600));
-                    let fetched = if recently_failed {
-                        None
-                    } else {
-                        async {
-                            let resp = client
-                                .get(DOMAINS_JSON)
-                                .timeout(std::time::Duration::from_secs(3))
-                                .send()
-                                .await
-                                .ok()?;
-                            let text = resp.text().await.ok()?;
-                            serde_json::from_str::<serde_json::Value>(&text).ok()
-                        }
+    // Non-blocking (2026-12-31): this used to await the fetch
+    // (up to 3 s) with every WP caller queued on the lock,
+    // inside a 5-6 s search cap on slow mobile data — the
+    // rotation list ate the search it was meant to save.
+    // Serve fresh/stale cache instantly, refresh in background;
+    // hardcoded verified bases race meanwhile.
+    let cached = DOMAINS_CACHE
+        .lock()
+        .ok()
+        .and_then(|lock| lock.as_ref().map(|(ts, v)| (ts.elapsed(), v.clone())));
+    let fresh = cached
+        .as_ref()
+        .is_some_and(|(age, _)| *age < std::time::Duration::from_secs(4 * 3600));
+    if !fresh {
+        let recently_failed = DOMAINS_LAST_FAIL
+            .lock()
+            .ok()
+            .and_then(|lock| *lock)
+            .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(600));
+        if !recently_failed
+            && let Ok(guard) = DOMAINS_FETCH_LOCK.clone().try_lock_owned()
+        {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let _guard = guard;
+                let fetched = async {
+                    let resp = client
+                        .get(DOMAINS_JSON)
+                        .timeout(std::time::Duration::from_secs(3))
+                        .send()
                         .await
-                    };
-                    match fetched {
-                        Some(v) => {
-                            if let Ok(mut lock) = DOMAINS_CACHE.lock() {
-                                *lock = Some((std::time::Instant::now(), v.clone()));
-                            }
-                            Some(v)
+                        .ok()?;
+                    let text = resp.text().await.ok()?;
+                    serde_json::from_str::<serde_json::Value>(&text).ok()
+                }
+                .await;
+                match fetched {
+                    Some(v) => {
+                        if let Ok(mut lock) = DOMAINS_CACHE.lock() {
+                            *lock = Some((std::time::Instant::now(), v));
                         }
-                        None => {
-                            if !recently_failed && let Ok(mut lock) = DOMAINS_LAST_FAIL.lock() {
-                                *lock = Some(std::time::Instant::now());
-                            }
-                            // Stale-if-error.
-                            DOMAINS_CACHE
-                                .lock()
-                                .ok()
-                                .and_then(|lock| lock.as_ref().map(|(_, v)| v.clone()))
+                    }
+                    None => {
+                        if let Ok(mut lock) = DOMAINS_LAST_FAIL.lock() {
+                            *lock = Some(std::time::Instant::now());
                         }
                     }
                 }
-            }
+            });
         }
     }
+    cached.map(|(_, v)| v)
 }
 
 type PageCache = Arc<Mutex<Option<(String, std::time::Instant, String)>>>;
@@ -278,7 +268,7 @@ pub struct WpClient {
     page_cache: PageCache,
     /// Provider park: every base blocked/dead/non-catalog at once
     /// (UHDMovies 0/6, 2026-12-31) — fail fast as couldn't-check
-    /// for 10 min instead of burning a walk slot every title.
+    /// for 3 min instead of burning a walk slot every title.
     /// Success clears it; domains.json rotation revives it.
     parked_until: Arc<Mutex<Option<std::time::Instant>>>,
 }
@@ -397,6 +387,20 @@ impl WpClient {
         F: Fn(&Url) -> Option<Url>,
         V: Fn(&Url, &str) -> bool,
     {
+        self.fetch_via_bases_validated_retry(true, make_url, validate)
+            .await
+    }
+
+    async fn fetch_via_bases_validated_retry<F, V>(
+        &self,
+        allow_retry: bool,
+        make_url: F,
+        validate: V,
+    ) -> Result<(Url, String), WpError>
+    where
+        F: Fn(&Url) -> Option<Url>,
+        V: Fn(&Url, &str) -> bool,
+    {
         use futures::stream::{FuturesUnordered, StreamExt};
         // One retry round with backoff when every base failed
         // transiently (timeout/connect/gateway): a bad network
@@ -421,13 +425,16 @@ impl WpClient {
                 .filter(|b| !domain_on_cooldown(b))
                 .cloned()
                 .collect();
-            // All on cooldown: race them anyway rather than
-            // reporting unreachable without trying.
-            let race_bases = if live_bases.is_empty() {
-                all_bases
-            } else {
-                live_bases
-            };
+            // All on cooldown: fail fast couldn't-check and
+            // leave the slow link to priority providers, instead
+            // of re-hitting blocked domains every walk/retry.
+            if live_bases.is_empty() && !all_bases.is_empty() {
+                return Err(WpError::Blocked(format!(
+                    "{} domains cooling down after block/dead response",
+                    self.spec.kind.label()
+                )));
+            }
+            let race_bases = live_bases;
             for base in race_bases {
                 let Some(url) = make_url(&base) else { continue };
                 let client = self.clone();
@@ -478,12 +485,12 @@ impl WpClient {
             let err = last_err.unwrap_or_else(|| {
                 WpError::NoPlayableMirror(format!("{} unreachable", self.spec.kind.label()))
             });
-            if attempt == 0 && any_transient {
+            if attempt == 0 && any_transient && allow_retry {
                 continue;
             }
             if saw_dead && !any_transient {
                 if let Ok(mut lock) = self.parked_until.lock() {
-                    *lock = Some(std::time::Instant::now() + std::time::Duration::from_secs(600));
+                    *lock = Some(std::time::Instant::now() + std::time::Duration::from_secs(180));
                 }
             }
             return Err(err);
@@ -522,7 +529,7 @@ impl WpClient {
             rest_proven_empty = true;
         }
         let html_res = self
-            .fetch_via_bases_validated(
+            .fetch_via_bases_validated_retry(!rest_proven_empty,
                 |base| {
                     let mut url = base.clone();
                     url.query_pairs_mut().append_pair("s", &q);
@@ -533,12 +540,18 @@ impl WpClient {
             .await;
         match html_res {
             Ok((base, html)) => Ok(parse_html_search(self.spec.kind, &base, &html)),
-            // REST-empty + HTML-error is CouldntCheck, not
-            // proven-empty (reliability §1): only both answering
-            // empty may feed negative cache / dead-marking.
+            // REST answered a valid empty list: the catalog was
+            // checked. A slow HTML fallback timing out must not
+            // flip an unreleased title to couldn't-check
+            // (2026-12-31). REST-error + HTML-error stays
+            // couldn't-check. Negative-cache/dead gates are
+            // handled by the caller, not here.
             Err(e) => {
-                let _ = rest_proven_empty;
-                Err(e)
+                if rest_proven_empty {
+                    Ok(Vec::new())
+                } else {
+                    Err(e)
+                }
             }
         }
     }
