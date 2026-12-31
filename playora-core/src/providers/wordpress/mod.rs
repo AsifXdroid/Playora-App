@@ -358,7 +358,7 @@ impl WpClient {
             .client
             .get(url)
             .header(reqwest::header::REFERER, self.referer())
-            .timeout(std::time::Duration::from_secs(7))
+            .timeout(std::time::Duration::from_millis(4500))
             .send()
             .await?;
         let retry_after = response
@@ -473,8 +473,10 @@ impl WpClient {
                             saw_dead = true;
                         }
                         if matches!(&e, WpError::Network(n) if n.is_connect()) {
-                            // DNS NXDOMAIN / SSL / connect dead.
-                            cool_down_domain_secs(&base, 900);
+                            // Transient connect/DNS hiccup on slow
+                            // 4G must not exile a single-base
+                            // provider 15 min (2026-12-31 audit).
+                            cool_down_domain_secs(&base, 90);
                             saw_dead = true;
                         }
                         any_transient |= e.is_transient();
