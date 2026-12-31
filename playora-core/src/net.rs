@@ -65,8 +65,16 @@ impl Resolve for FallbackResolver {
         let primary = Arc::clone(&GLOBAL_RESOLVER);
         let fallback = Arc::clone(&FALLBACK_RESOLVER);
         Box::pin(async move {
-            match primary.lookup_ip(name.as_str()).await {
-                Ok(lookup) => {
+            // Bound primary DNS: a hung/spoofed system resolver
+            // used to eat the whole connect timeout before the
+            // DoH fallback ever ran (2026-12-31 slow 4G).
+            let primary_res = tokio::time::timeout(
+                std::time::Duration::from_millis(2500),
+                primary.lookup_ip(name.as_str()),
+            )
+            .await;
+            match primary_res {
+                Ok(Ok(lookup)) => {
                     let addrs: Addrs = Box::new(
                         lookup
                             .into_iter()
@@ -74,22 +82,30 @@ impl Resolve for FallbackResolver {
                     );
                     Ok(addrs)
                 }
-                Err(primary_err) => {
+                other => {
+                    let primary_err = match other {
+                        Ok(Err(e)) => e,
+                        _ => hickory_resolver::ResolveError::from(
+                            "primary DNS lookup timed out",
+                        ),
+                    };
                     log::debug!(
                         "primary DNS lookup for {} failed ({primary_err}); retrying with fallback public DNS",
                         name.as_str()
                     );
-                    let lookup =
-                        fallback
-                            .lookup_ip(name.as_str())
-                            .await
-                            .map_err(|fallback_err| {
-                                log::warn!(
-                                    "fallback DNS lookup for {} also failed: {fallback_err}",
-                                    name.as_str()
-                                );
-                                primary_err
-                            })?;
+                    let lookup = tokio::time::timeout(
+                        std::time::Duration::from_secs(4),
+                        fallback.lookup_ip(name.as_str()),
+                    )
+                    .await
+                    .map_err(|_| primary_err.clone())?
+                    .map_err(|fallback_err| {
+                        log::warn!(
+                            "fallback DNS lookup for {} also failed: {fallback_err}",
+                            name.as_str()
+                        );
+                        primary_err
+                    })?;
                     let addrs: Addrs = Box::new(
                         lookup
                             .into_iter()
