@@ -2,6 +2,32 @@ use super::adapter::stream_item_to_release_mapped;
 use super::client::AddonClient;
 use super::models::InstalledAddon;
 use crate::providers::models::Release;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Per-addon cooldown: 429/502/timeout cools only that addon.
+static ADDON_COOLDOWN: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+fn addon_cooling(key: &str) -> bool {
+    let Ok(mut g) = ADDON_COOLDOWN.lock() else { return false };
+    let map = g.get_or_insert_with(HashMap::new);
+    match map.get(key) {
+        Some(until) if *until > Instant::now() => true,
+        Some(_) => { map.remove(key); false }
+        None => false,
+    }
+}
+fn addon_cool(key: &str, secs: u64) {
+    if let Ok(mut g) = ADDON_COOLDOWN.lock() {
+        g.get_or_insert_with(HashMap::new)
+            .insert(key.to_string(), Instant::now() + Duration::from_secs(secs.clamp(5, 900)));
+    }
+}
+fn addon_clear(key: &str) {
+    if let Ok(mut g) = ADDON_COOLDOWN.lock() {
+        if let Some(map) = g.as_mut() { map.remove(key); }
+    }
+}
 
 pub fn clean_addon_subject_id(subject_id: &str) -> &str {
     subject_id
@@ -88,7 +114,7 @@ fn pick_addon_ids(candidate_ids: &[String], id_prefixes: &[String]) -> Vec<Strin
         .find(|cid| cid.starts_with("kitsu:") && matches_prefix(cid))
         && !matching.contains(abs)
     {
-        if matching.len() >= 5 {
+        if matching.len() >= 3 {
             matching.pop();
         }
         matching.push(abs.clone());
@@ -132,6 +158,10 @@ pub async fn aggregate_streams_for_ids_mapped(
         // identity-verified upstream and releases dedupe by
         // hash/URL below, so asking both is safe. Bounded (see pick_addon_ids).
         let picked_ids = pick_addon_ids(candidate_ids, &addon.id_prefixes);
+        let base_key = AddonClient::base_addon_url(&addon.manifest_url);
+        if addon_cooling(&base_key) {
+            continue;
+        }
         for picked_id in picked_ids {
             let base_url = AddonClient::base_addon_url(&addon.manifest_url);
             let addon_name = addon.name.clone();
@@ -143,12 +173,13 @@ pub async fn aggregate_streams_for_ids_mapped(
                     // 8s: Meteor/Torrentio return 500-1000+ streams
                     // (~200KB JSON); 5s timed out on mobile data
                     // mid-body (2026-12-31).
-                    std::time::Duration::from_millis(8000),
+                    std::time::Duration::from_millis(5000),
                     client_clone.fetch_streams(&base_url, &m_type, &picked_id),
                 )
                 .await;
                 match streams_res {
                     Ok(Ok(items)) => {
+                        addon_clear(&base_url);
                         let mut releases = Vec::new();
                         for item in &items {
                             if let Some(rel) = stream_item_to_release_mapped(
@@ -172,10 +203,17 @@ pub async fn aggregate_streams_for_ids_mapped(
                     // §1, 2026-12-30). Returning empty here fed the
                     // negative cache and dead-marking.
                     Ok(Err(err)) => {
+                        if err.contains("429") || err.contains("502") {
+                            let ra = err.split("retry-after=").nth(1)
+                                .and_then(|s| s.trim_end_matches(')').parse::<u64>().ok())
+                                .unwrap_or(120);
+                            addon_cool(&base_url, ra);
+                        }
                         log::warn!("addon {addon_name} failed to fetch streams: {err}");
                         (Vec::new(), Some(format!("{addon_name}: {err}")))
                     }
                     Err(_) => {
+                        addon_cool(&base_url, 60);
                         log::warn!("addon {addon_name} timed out fetching streams");
                         (Vec::new(), Some(format!("{addon_name}: timed out")))
                     }
@@ -186,9 +224,9 @@ pub async fn aggregate_streams_for_ids_mapped(
 
     let mut all_releases = Vec::new();
     let mut blocked_addons = Vec::new();
-    // Cap concurrent addon payloads: 9 parallel ~200KB JSON
-    // fetches starved slow 4G (2026-12-31 audit).
-    let mut tasks = stream::iter(jobs).buffer_unordered(4);
+    // Cap concurrent addon payloads: 3 lets each enabled addon fetch
+    // once in parallel without flooding a slow 4G link.
+    let mut tasks = stream::iter(jobs).buffer_unordered(3);
     while let Some(res) = tasks.next().await {
         all_releases.extend(res.0);
         if let Some(blocked) = res.1 {

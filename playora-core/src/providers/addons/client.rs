@@ -206,7 +206,17 @@ impl AddonClient {
             .map_err(|e| format!("Streams request failed: {e}"))?;
 
         if !resp.status().is_success() {
-            return Err(format!("Streams returned HTTP {}", resp.status()));
+            let status = resp.status();
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(ra) = retry_after {
+                return Err(format!("Streams returned HTTP {status} (retry-after={ra})"));
+            }
+            return Err(format!("Streams returned HTTP {status}"));
         }
 
         let mut raw: serde_json::Value = resp

@@ -172,48 +172,76 @@ pub fn meta_detail_to_media_details(detail: &MetaDetail) -> MediaDetails {
     }
 }
 
-pub fn parse_quality(text: &str) -> Option<String> {
-    let upper = text.to_ascii_uppercase();
-    if upper.contains("2160P") || upper.contains("4K") || upper.contains("UHD") {
-        Some("2160p".to_string())
-    } else if upper.contains("1080P")
-        || upper.contains("FHD")
-        || upper.contains("FULL HD")
-        || upper.contains("FULLHD")
-    {
-        Some("1080p".to_string())
-    } else if upper.contains("720P")
-        || upper
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|w| w == "HD")
-    {
-        Some("720p".to_string())
-    } else if upper.contains("480P")
-        || upper
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|w| w == "SD")
-    {
-        Some("480p".to_string())
-    } else {
-        None
+fn has_ascii_token(lower: &str, token: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(token) {
+        let at = start + pos;
+        let prev_ok = at == 0
+            || lower[..at]
+                .chars()
+                .last()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let end = at + token.len();
+        let next_ok = end >= lower.len()
+            || lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = at + token.len().max(1);
     }
+    false
+}
+
+pub fn parse_quality(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    for (tokens, label) in [
+        (&["4320p", "8k"][..], "4320p"),
+        (&["2160p"][..], "2160p"),
+        (&["1440p"][..], "1440p"),
+        (&["1080p", "fhd", "fullhd"][..], "1080p"),
+        (&["720p"][..], "720p"),
+        (&["576p"][..], "576p"),
+        (&["480p"][..], "480p"),
+        (&["360p"][..], "360p"),
+    ] {
+        if tokens.iter().any(|t| has_ascii_token(&lower, t)) {
+            return Some(label.to_string());
+        }
+    }
+    if lower.contains("full hd") {
+        return Some("1080p".to_string());
+    }
+    for (tokens, label) in [
+        (&["2160", "4k", "uhd"][..], "2160p"),
+        (&["1080"][..], "1080p"),
+        (&["720", "hd"][..], "720p"),
+        (&["480", "sd"][..], "480p"),
+    ] {
+        if tokens.iter().any(|t| has_ascii_token(&lower, t)) {
+            return Some(label.to_string());
+        }
+    }
+    None
 }
 
 pub fn parse_codec(text: &str) -> Option<String> {
-    let upper = text.to_ascii_uppercase();
-    if upper.contains("HEVC")
-        || upper.contains("X265")
-        || upper.contains("H.265")
-        || upper.contains("H265")
+    let lower = text.to_ascii_lowercase();
+    if has_ascii_token(&lower, "hevc")
+        || has_ascii_token(&lower, "x265")
+        || has_ascii_token(&lower, "h.265")
+        || has_ascii_token(&lower, "h265")
     {
         Some("HEVC/x265".to_string())
-    } else if upper.contains("X264")
-        || upper.contains("H.264")
-        || upper.contains("H264")
-        || upper.contains("AVC")
+    } else if has_ascii_token(&lower, "x264")
+        || has_ascii_token(&lower, "h.264")
+        || has_ascii_token(&lower, "h264")
+        || has_ascii_token(&lower, "avc")
     {
         Some("AVC/x264".to_string())
-    } else if upper.contains("AV1") {
+    } else if has_ascii_token(&lower, "av1") {
         Some("AV1".to_string())
     } else {
         None
@@ -338,12 +366,10 @@ pub fn parse_season_episode(text: &str) -> Option<(usize, usize)> {
                         {
                             e_idx += 1;
                         }
-                        if e_idx < len
-                            && (bytes[e_idx] == b'E' || bytes[e_idx] == b'e')
-                            && e_idx + 1 < len
-                            && bytes[e_idx + 1].is_ascii_digit()
-                        {
-                            let e_start = e_idx + 1;
+                        if e_idx < len && (bytes[e_idx] == b'E' || bytes[e_idx] == b'e') {
+                            // Both S02E01 and S02EP01 occur in addon file names.
+                            let e_start = e_idx + if bytes.get(e_idx + 1).is_some_and(|b| *b == b'P' || *b == b'p') { 2 } else { 1 };
+                            if e_start >= len || !bytes[e_start].is_ascii_digit() { i += 1; continue; }
                             let mut e_end = e_start;
                             while e_end < len && bytes[e_end].is_ascii_digit() {
                                 e_end += 1;
@@ -526,25 +552,26 @@ pub fn stream_item_to_release_mapped(
         format!("{stream_name_str} {title_str} {desc_str} {hints_filename}");
 
     if season > 0 && episode > 0 {
-        if let Some((stream_s, stream_e)) = parse_season_episode(&combined_text) {
-            let exact = stream_s == season && stream_e == episode;
-            // Absolute numbering equivalence: S01E56 pack file is
-            // S02E05 when the mapping says so — but only from a
-            // season-compatible listing (Phase 4: S03E56 is not
-            // S02E05 just because 56 is the absolute number).
-            let absolute_match = absolute
-                .is_some_and(|abs| stream_e == abs && (stream_s == 1 || stream_s == season));
-            if !exact && !absolute_match {
-                return None;
+        // A display title can say S01E01 while behaviorHints.filename
+        // says S02E01. Parsing only the concatenation accepted the
+        // wrong file because the first marker happened to match.
+        let mut marked = false;
+        for text in [hints_filename, title_str, desc_str, stream_name_str] {
+            if let Some((stream_s, stream_e)) = parse_season_episode(text) {
+                marked = true;
+                let exact = stream_s == season && stream_e == episode;
+                let absolute_match = absolute
+                    .is_some_and(|abs| stream_e == abs && (stream_s == 1 || stream_s == season));
+                if !exact && !absolute_match { return None; }
             }
-        } else if let Some(stream_e) = parse_episode_only(&combined_text) {
-            // No S/E marker, but an episode-only marker ("E56",
-            // "EP05") that matches neither the episode nor its
-            // absolute number is a different episode — the old
-            // filter passed it blind. Truly unmarked streams
-            // still pass: the addon was queried by exact ID.
-            if stream_e != episode && absolute != Some(stream_e) {
-                return None;
+        }
+        if !marked {
+            if let Some(stream_e) = parse_episode_only(&combined_text) {
+                // Truly unmarked streams still pass: the addon was
+                // queried by the exact episode ID.
+                if stream_e != episode && absolute != Some(stream_e) {
+                    return None;
+                }
             }
         }
     }
@@ -726,6 +753,13 @@ pub fn release_to_playback_source(release: &Release) -> Option<PlaybackSource> {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn ds4k_tag_is_not_fake_2160p() {
+        assert_eq!(parse_quality("Movie.2024.1080p.WEB-DL.DS4K.mkv").as_deref(), Some("1080p"));
+        assert_eq!(parse_quality("Movie DS4K").as_deref(), None);
+        assert_eq!(parse_quality("Movie.2160p.WEB-DL.mkv").as_deref(), Some("2160p"));
+    }
 
     #[test]
     fn behavior_hints_filename_drives_language_quality_episode() {
@@ -1086,5 +1120,19 @@ mod tests {
         assert!(stream_item_to_release_mapped("T", &item("Show EP05 1080p"), 2, 5, Some(56)).is_some());
         // Truly unmarked still passes (queried by exact ID).
         assert!(stream_item_to_release_mapped("T", &item("Show 1080p WEB"), 2, 5, Some(56)).is_some());
+    }
+
+    #[test]
+    fn independently_rejects_wrong_episode_in_filename() {
+        let item: StreamItem = serde_json::from_value(serde_json::json!({
+            "name":"Torrentio", "title":"Solo Leveling S01E01 1080p",
+            "infoHash":"abcdef0123456789abcdef0123456789abcdef01",
+            "behaviorHints":{"filename":"Solo Leveling S02E01 Hindi.mkv"}
+        })).unwrap();
+        assert!(stream_item_to_release_mapped("T", &item, 1, 1, None).is_none());
+        assert_eq!(parse_season_episode("Show.S02EP01.Hindi.mkv"), Some((2,1)));
+        assert!(stream_item_to_release_mapped("T", &
+            serde_json::from_value(serde_json::json!({"name":"Torrentio", "title":"Show S02EP01", "url":"https://example.com/stream"})).unwrap(),
+            1, 1, None).is_none());
     }
 }
