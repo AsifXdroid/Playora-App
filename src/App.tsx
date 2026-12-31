@@ -21,6 +21,8 @@ import {
   deleteDownload,
   deleteLocalFile,
   downloadAppUpdate,
+  downloadPreviewBuild,
+  formatBytes,
   episodeLoadFailed,
   findAlternatives,
   getAddons,
@@ -37,7 +39,6 @@ import {
   getSourceHealth,
   getTorrentStreamStatus,
   installAddonPreset,
-  installAppUpdate,
   isTauriRuntime,
   getNetworkType,
   pauseDownload,
@@ -54,6 +55,7 @@ import {
   stopTorrentStream,
   toggleFavorite,
   type AppUpdateInfo,
+  type PreviewBuildInfo,
   type CatalogItem,
   type FavoriteItem,
   type LocalMediaFile,
@@ -88,6 +90,7 @@ import {
 } from './redesign/components/DownloadSheet'
 import { PosterGrid } from './redesign/components/PosterGrid'
 import { SqueezingDock } from './redesign/components/SqueezingDock'
+import { UpdateInstallPrompt } from './redesign/components/UpdateInstallPrompt'
 import { DetailScreen } from './redesign/screens/DetailScreen'
 import { HomeScreen } from './redesign/screens/HomeScreen'
 import { LibraryScreen } from './redesign/screens/LibraryScreen'
@@ -685,6 +688,11 @@ export default function App() {
   const [refreshMode, setRefreshMode] = useState<RefreshRateMode | null>(null)
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [updatePromptOpen, setUpdatePromptOpen] = useState(false)
+  const [previewInfo, setPreviewInfo] = useState<PreviewBuildInfo | null>(null)
+  const [previewPromptOpen, setPreviewPromptOpen] = useState(false)
+  // Auto (on-open) update popups show on Home only; manual Settings checks show immediately.
+  const [updatePromptAuto, setUpdatePromptAuto] = useState(true)
 
   // Active Detail state
   const [selectedItem, setSelectedItem] = useState<CatalogItem | null>(null)
@@ -946,12 +954,19 @@ export default function App() {
         .then((token) => checkPreviewBuild(token))
         .then((info) => {
           if (info.run_number > PREVIEW_BUILD_NUMBER) {
-            showToast(`Preview #${info.run_number} ready — Settings → Preview update`)
+            setPreviewInfo(info)
+            setPreviewPromptOpen(true)
           }
         })
         .catch(() => {})
     } else {
-      void checkAppUpdate(false).then(setUpdateInfo).catch(() => {})
+      // Every open = real check (forced bypasses 6h throttle); stable checks stable releases.
+      void checkAppUpdate(true)
+        .then((info) => {
+          setUpdateInfo(info)
+          if (info.update_available) setUpdatePromptOpen(true)
+        })
+        .catch(() => {})
     }
   }, [inTauri, refreshLibrary, showToast])
 
@@ -3356,23 +3371,52 @@ export default function App() {
               void checkAppUpdate(true)
                 .then((info) => {
                   setUpdateInfo(info)
-                  showToast(info.update_available ? `v${info.latest_version} ready` : 'Up to date')
+                  if (info.update_available) { setUpdatePromptAuto(false); setUpdatePromptOpen(true) }
+                  else showToast('Up to date')
                 })
                 .catch((e) => showToast(String(e)))
                 .finally(() => setCheckingUpdate(false))
             }}
             showToast={showToast}
             onInstallUpdate={() => {
-              if (!updateInfo?.apk_url) return
-              showToast('Downloading update…')
-              void downloadAppUpdate(updateInfo.apk_url, updateInfo.apk_size, updateInfo.sha256_url)
-                .then((dl) => installAppUpdate(dl.path))
-                .then((res) => showToast(res.message))
-                .catch((e) => showToast(String(e)))
+              if (updateInfo?.apk_url) { setUpdatePromptAuto(false); setUpdatePromptOpen(true) }
             }}
           />
         )}
       </div>
+
+      {updatePromptOpen && updateInfo?.update_available && updateInfo.apk_url && (!updatePromptAuto || (activeTab === 'home' && !selectedItem)) && (
+        <UpdateInstallPrompt
+          title={`Playora v${updateInfo.latest_version} is ready`}
+          subtitle={updateInfo.apk_size ? formatBytes(updateInfo.apk_size) : 'Playora'}
+          download={async () => {
+            const dl = await downloadAppUpdate(
+              updateInfo.apk_url as string,
+              updateInfo.apk_size,
+              updateInfo.sha256_url,
+            )
+            return dl.path
+          }}
+          onClose={() => setUpdatePromptOpen(false)}
+        />
+      )}
+      {previewPromptOpen && previewInfo?.artifact_id && activeTab === 'home' && !selectedItem && (
+        <UpdateInstallPrompt
+          title={`Preview #${previewInfo.run_number} is ready`}
+          subtitle={
+            previewInfo.artifact_size_bytes
+              ? formatBytes(previewInfo.artifact_size_bytes)
+              : 'Playora Preview'
+          }
+          download={async () => {
+            const token = await getPreviewToken()
+            if (!token) throw new Error('Add your GitHub token in Settings → Preview update first')
+            const dl = await downloadPreviewBuild(token, previewInfo.artifact_id as number)
+            return dl.path
+          }}
+          onClose={() => setPreviewPromptOpen(false)}
+        />
+      )}
 
       {/* Bottom pill Home · Library · Settings + search circle (hidden on Detail) */}
       {!selectedItem && !sourcesSheetOpen && !searchOpen && (
