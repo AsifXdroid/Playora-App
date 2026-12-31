@@ -7,6 +7,7 @@ export type ProviderKind =
   | 'moviesdrive'
   | 'hdhub4u'
   | 'uhdmovies'
+  | 'bollyflix'
   | 'addons'
   | 'bdix_circleftp'
   | 'bdix_dhakaflix'
