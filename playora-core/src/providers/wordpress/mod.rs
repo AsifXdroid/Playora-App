@@ -232,9 +232,7 @@ pub(crate) async fn domains_json(client: &reqwest::Client) -> Option<serde_json:
             .ok()
             .and_then(|lock| *lock)
             .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(600));
-        if !recently_failed
-            && let Ok(guard) = DOMAINS_FETCH_LOCK.clone().try_lock_owned()
-        {
+        if !recently_failed && let Ok(guard) = DOMAINS_FETCH_LOCK.clone().try_lock_owned() {
             let client = client.clone();
             tokio::spawn(async move {
                 let _guard = guard;
@@ -552,11 +550,9 @@ impl WpClient {
             return Ok(items);
         }
         let path_search = self.spec.path_search;
-        let encoded_q = percent_encoding::utf8_percent_encode(
-            q.trim(),
-            percent_encoding::NON_ALPHANUMERIC,
-        )
-        .to_string();
+        let encoded_q =
+            percent_encoding::utf8_percent_encode(q.trim(), percent_encoding::NON_ALPHANUMERIC)
+                .to_string();
         let html_res = self
             .fetch_via_bases_validated_retry(
                 !rest_proven_empty,
@@ -585,10 +581,8 @@ impl WpClient {
     }
 
     async fn search_pingora(&self, query: &str) -> Result<Vec<CatalogItem>, WpError> {
-        let mut url = Url::parse(
-            "https://search.pingora.fyi/collections/post/documents/search",
-        )
-        .map_err(|e| WpError::InvalidUrl(e.to_string()))?;
+        let mut url = Url::parse("https://search.pingora.fyi/collections/post/documents/search")
+            .map_err(|e| WpError::InvalidUrl(e.to_string()))?;
         url.query_pairs_mut()
             .append_pair("q", query)
             .append_pair("query_by", "post_title,category,stars,director,imdb_id")
@@ -612,7 +606,12 @@ impl WpClient {
             return Err(err);
         }
         let text = read_limited_text(resp, 1024 * 1024).await?;
-        parse_pingora_search(&text)
+        // Relative permalinks join the current base (live-proven:
+        // pingora also returns bare "/slug/" permalinks, which
+        // Url::parse dropped, losing the whole hit).
+        let base = Url::parse(&format!("{}/", self.referer()))
+            .unwrap_or_else(|_| Url::parse(self.spec.bases[0]).expect("static base"));
+        parse_pingora_search(&base, &text)
     }
 
     /// Latest posts (browse feed) via WP REST posts endpoint.
@@ -682,6 +681,33 @@ impl WpClient {
         release: &Release,
         intent: ResolutionIntent,
     ) -> Result<PlaybackSource, WpError> {
+        // Play deadline (2026-12-31, Detective Is Already Dead):
+        // mirror hops (20s client timeout) + preflight waves
+        // (8s x up to 4) could stack past 40s of silent
+        // "preparing" before fallback switched source. Playback
+        // resolve gets 12s total, then the fallback cascade
+        // tries the next source with a visible switch message.
+        // Downloads keep the long budget.
+        let budget = match intent {
+            ResolutionIntent::Playback => std::time::Duration::from_secs(12),
+            ResolutionIntent::Download => std::time::Duration::from_secs(60),
+        };
+        tokio::time::timeout(budget, self.resolve_release_inner(release, intent))
+            .await
+            .map_err(|_| {
+                WpError::NoPlayableMirror(format!(
+                    "{} resolve timed out after {}s",
+                    self.spec.kind.label(),
+                    budget.as_secs()
+                ))
+            })?
+    }
+
+    async fn resolve_release_inner(
+        &self,
+        release: &Release,
+        intent: ResolutionIntent,
+    ) -> Result<PlaybackSource, WpError> {
         if release.provider != self.spec.kind {
             return Err(WpError::Parse("release belongs to another provider".into()));
         }
@@ -713,15 +739,24 @@ impl WpClient {
         // once, so candidate 7+ (often the only working mirror)
         // was discarded and one flaky probe round failed Play.
         // Waves continue past the top 6 (cap 18 probed), then one
-        // retry wave re-probes the best 3, then the best candidate
-        // is handed to the player unverified as a last resort —
-        // a failed probe is not proof the file is dead (probe
-        // 403s happen where playback with headers works), and the
-        // player's fallback chain still covers a real failure.
+        // retry wave re-probes the best 3, then only a candidate
+        // whose probe was inconclusive (timeout/connect) may be
+        // handed to the player unverified. A proven-dead candidate
+        // (HTML/archive, 403/404) is never returned — the fallback
+        // cascade switching source beats a guaranteed dead Best.
         let referer = self.referer();
         let mut chosen: Option<(String, String)> = None;
+        // Probe verdicts per candidate (dead-Best fix): proven
+        // dead (HTML/archive content type, HTTP 403/404, invalid
+        // URL) must never be handed to the player unverified —
+        // that was a guaranteed dead Best. Only an inconclusive
+        // probe (timeout/connect) may fall through unverified.
+        let mut proven_dead: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut inconclusive: std::collections::HashSet<String> = std::collections::HashSet::new();
         for wave in candidates.chunks(6).take(3) {
-            let (found, err) = self.probe_wave(wave, &referer).await;
+            let (found, err, dead, incon) = self.probe_wave(wave, &referer).await;
+            proven_dead.extend(dead);
+            inconclusive.extend(incon);
             if err.is_some() {
                 last_err = err;
             }
@@ -733,7 +768,11 @@ impl WpClient {
         if chosen.is_none() && !candidates.is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             let retry: Vec<(String, String)> = candidates.iter().take(3).cloned().collect();
-            let (found, err) = self.probe_wave(&retry, &referer).await;
+            let (found, err, dead, incon) = self.probe_wave(&retry, &referer).await;
+            // A later proven-dead verdict overrides an earlier
+            // inconclusive one for the same candidate.
+            proven_dead.extend(dead);
+            inconclusive.extend(incon);
             if err.is_some() {
                 last_err = err;
             }
@@ -741,10 +780,12 @@ impl WpClient {
         }
         let (url, label) = match chosen {
             Some(pair) => pair,
-            None => match candidates.first() {
-                Some((url, label)) if hubcloud::validate_playback_url(url).is_ok() => {
-                    (url.clone(), label.clone())
-                }
+            None => match candidates.iter().find(|(url, _)| {
+                inconclusive.contains(url)
+                    && !proven_dead.contains(url)
+                    && hubcloud::validate_playback_url(url).is_ok()
+            }) {
+                Some((url, label)) => (url.clone(), label.clone()),
                 _ => {
                     return Err(last_err.unwrap_or_else(|| {
                         WpError::NoPlayableMirror(format!(
@@ -772,37 +813,65 @@ impl WpClient {
     }
 
     /// One parallel preflight wave: highest-ranked seekable wins,
-    /// else the highest-ranked playable; failures are reported,
-    /// never treated as proof a candidate is dead.
+    /// else the highest-ranked playable. Failures are classified
+    /// per candidate: proven dead vs inconclusive (timeout/
+    /// connect), so the unverified last resort can tell them apart.
     async fn probe_wave(
         &self,
         wave: &[(String, String)],
         referer: &str,
-    ) -> (Option<(String, String)>, Option<WpError>) {
+    ) -> (
+        Option<(String, String)>,
+        Option<WpError>,
+        Vec<String>,
+        Vec<String>,
+    ) {
         let results = futures::future::join_all(wave.iter().map(|(url, label)| {
             let client = self.clone();
             let url = url.clone();
             let label = label.clone();
             let referer = referer.to_string();
-            async move { (label, client.preflight(&url, &referer).await) }
+            async move {
+                let res = client.preflight(&url, &referer).await;
+                (url, label, res)
+            }
         }))
         .await;
         let mut fallback: Option<(String, String)> = None;
         let mut last_err: Option<WpError> = None;
-        for (label, res) in results {
+        let mut proven_dead: Vec<String> = Vec::new();
+        let mut inconclusive: Vec<String> = Vec::new();
+        for (url, label, res) in results {
             match res {
                 Ok((final_url, seekable)) => {
                     if seekable {
-                        return (Some((final_url, label)), last_err);
+                        return (
+                            Some((final_url, label)),
+                            last_err,
+                            proven_dead,
+                            inconclusive,
+                        );
                     }
                     if fallback.is_none() {
                         fallback = Some((final_url, label));
                     }
                 }
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    if probe_proven_dead(&e) {
+                        proven_dead.push(url);
+                    } else if probe_inconclusive(&e) {
+                        inconclusive.push(url);
+                    } else {
+                        // Unclassified failure: treat as proven —
+                        // unverified fallback is only for the
+                        // known-inconclusive timeout/connect case.
+                        proven_dead.push(url);
+                    }
+                    last_err = Some(e);
+                }
             }
         }
-        (fallback, last_err)
+        (fallback, last_err, proven_dead, inconclusive)
     }
 
     async fn resolve_mirror(
@@ -831,6 +900,18 @@ impl WpClient {
             ));
         }
         if host.contains("hubcloud.") {
+            if hubcloud::is_search_recover_url(&url) {
+                return Ok(strip(
+                    hubcloud::resolve_search_recover(
+                        &self.client,
+                        &url,
+                        intent,
+                        release.season,
+                        release.episode,
+                    )
+                    .await?,
+                ));
+            }
             if let (Some(season), Some(episode)) = (release.season, release.episode) {
                 // Episode-folder fallthrough fix: when the page
                 // lists episodes and none is the requested one,
@@ -904,6 +985,117 @@ impl WpClient {
     }
 }
 
+/// Probe failure that proves the candidate dead: HTML/archive
+/// content type, HTTP 403/404 (or 401/410), invalid/archive URL.
+/// Such a candidate must never be returned unverified.
+fn probe_proven_dead(err: &WpError) -> bool {
+    match err {
+        WpError::InvalidUrl(_) | WpError::Blocked(_) => true,
+        WpError::Network(e) => {
+            matches!(e.status().map(|s| s.as_u16()), Some(401 | 403 | 404 | 410))
+        }
+        WpError::NoPlayableMirror(msg) => msg.contains("invalid media content type"),
+        _ => false,
+    }
+}
+
+/// Probe failure that proves nothing: timeout or connect error.
+/// Only these may fall through to the player unverified.
+fn probe_inconclusive(err: &WpError) -> bool {
+    match err {
+        WpError::Network(e) => e.is_timeout() || e.is_connect(),
+        WpError::NoPlayableMirror(msg) => msg.contains("timed out"),
+        _ => false,
+    }
+}
+
+/// Navigation/promo hop on a generic folder page: provider
+/// homepage domains (root/category/tag/search paths), login/
+/// telegram/vpn/tutorial labels or hosts. Real mirror hosts
+/// (hubcloud/gdflix/…) with a file path are never nav.
+fn is_nav_hop(host: &str, path: &str, label: &str) -> bool {
+    let label_lower = label.to_ascii_lowercase();
+    let label_tokens: Vec<&str> = label_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    const NAV_LABELS: &[&str] = &[
+        "home", "homepage", "login", "register", "signup", "telegram", "vpn", "tutorial", "join",
+        "channel", "dmca", "contact", "about", "privacy",
+    ];
+    if !label_tokens.is_empty()
+        && label_tokens.iter().all(|t| {
+            NAV_LABELS.contains(t) || matches!(*t, "how" | "to" | "download" | "our" | "us")
+        })
+        && label_tokens.iter().any(|t| NAV_LABELS.contains(t))
+    {
+        return true;
+    }
+    if host == "t.me" || host.contains("telegram.") || host.contains("youtube.") {
+        return true;
+    }
+    // Provider homepage domains: a hop back to the catalog site
+    // itself (root or listing paths) is navigation, not a file.
+    const PROVIDER_BRANDS: &[&str] = &[
+        "moviesdrive",
+        "hdhub4u",
+        "bollyflix",
+        "uhdmovies",
+        "4khdhub",
+    ];
+    if PROVIDER_BRANDS.iter().any(|b| host.contains(b)) {
+        let p = path.to_ascii_lowercase();
+        if p == "/"
+            || p.contains("/category/")
+            || p.contains("/tag/")
+            || p.contains("/search/")
+            || p.contains("/page/")
+            || p.contains("wp-login")
+            || p.contains("/login")
+        {
+            return true;
+        }
+        // A post page on the provider site is also not a mirror
+        // hop from a folder page (it loops back to the catalog).
+        return true;
+    }
+    path.to_ascii_lowercase().contains("wp-login") || path.to_ascii_lowercase().contains("/login")
+}
+
+/// Many opaque hops with identical generic labels and no exact
+/// episode marker: an episode list in disguise. Taking the first
+/// hop plays episode 1 whatever was requested (AoT S2E5 -> E01).
+fn opaque_episode_hops(hops: &[(String, String)]) -> bool {
+    if hops.len() < 5 {
+        return false;
+    }
+    let norm = |label: &str| {
+        label
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    };
+    let host_of = |url: &str| {
+        Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .unwrap_or_default()
+    };
+    let (host0, label0) = (host_of(&hops[0].0), norm(&hops[0].1));
+    if label0.is_empty()
+        || ["480", "720", "1080", "2160", "4k"]
+            .iter()
+            .any(|q| label0.contains(q))
+    {
+        return false;
+    }
+    hops.iter()
+        .filter(|(h, l)| host_of(h) == host0 && norm(l) == label0)
+        .count()
+        >= 5
+}
+
 fn extract_host_page_links(
     html: &str,
     parsed: &Url,
@@ -925,6 +1117,13 @@ fn extract_host_page_links(
         let label = text_of(Some(node)).unwrap_or_else(|| "Source".into());
         let host = abs.host_str().unwrap_or_default().to_ascii_lowercase();
         let abs_s = abs.to_string();
+        // Nav hops (dead-Best fix): provider homepage/category/
+        // login/telegram links on a folder page are not episode
+        // hops, however download-ish their label reads. Following
+        // one resolved the homepage as a "mirror".
+        if is_nav_hop(&host, abs.path(), &label) {
+            continue;
+        }
         if is_media_url(&abs_s)
             && let Ok(valid) = hubcloud::validate_playback_url(&abs_s)
         {
@@ -1000,9 +1199,7 @@ impl WpClient {
                 })
                 .collect();
             if out.is_empty() && ungated.is_empty() {
-                return Err(WpError::NoPlayableMirror(
-                    "captcha-gated host page".into(),
-                ));
+                return Err(WpError::NoPlayableMirror("captcha-gated host page".into()));
             }
             (out, ungated)
         } else {
@@ -1015,9 +1212,22 @@ impl WpClient {
         let (out, hops) = match (release.season, release.episode) {
             (Some(season), Some(episode)) => {
                 let se_of = |text: &str| parse_season_episode(text);
+                // Exact = SxxExx marker, or an episode-only label
+                // ("Episode 5"/"EP05") with no contradicting
+                // season marker — folder pages name episodes that
+                // way while hrefs stay opaque.
+                let exact_of = |label: &str, url: &str| {
+                    let hay = format!("{label} {url}");
+                    se_of(&hay) == Some((season, episode))
+                        || (se_of(&hay).is_none() && parse_episode_label(label) == Some(episode))
+                };
+                let saw_of = |label: &str, url: &str| {
+                    se_of(&format!("{label} {url}")).is_some()
+                        || parse_episode_label(label).is_some()
+                };
                 let exact_out: Vec<(String, String)> = out
                     .iter()
-                    .filter(|(u, l)| se_of(&format!("{l} {u}")) == Some((season, episode)))
+                    .filter(|(u, l)| exact_of(l, u))
                     .cloned()
                     .collect();
                 if !exact_out.is_empty() {
@@ -1025,18 +1235,23 @@ impl WpClient {
                 }
                 let exact_hops: Vec<(String, String)> = hops
                     .iter()
-                    .filter(|(h, l)| se_of(&format!("{l} {h}")) == Some((season, episode)))
+                    .filter(|(h, l)| exact_of(l, h))
                     .cloned()
                     .collect();
-                let saw_episode = out
-                    .iter()
-                    .any(|(u, l)| se_of(&format!("{l} {u}")).is_some())
-                    || hops
-                        .iter()
-                        .any(|(h, l)| se_of(&format!("{l} {h}")).is_some());
+                let saw_episode =
+                    out.iter().any(|(u, l)| saw_of(l, u)) || hops.iter().any(|(h, l)| saw_of(l, h));
                 if saw_episode && exact_hops.is_empty() {
                     return Err(WpError::NoPlayableMirror(format!(
                         "episode S{season:02}E{episode:02} not in folder"
+                    )));
+                }
+                // Opaque episode hops (dead-Best fix): many
+                // identical generic hops, ep>1, no exact marker —
+                // the first hop is episode 1, not the requested
+                // episode (AoT S2E5 -> E01). Fail this mirror.
+                if episode > 1 && exact_hops.is_empty() && opaque_episode_hops(&hops) {
+                    return Err(WpError::NoPlayableMirror(format!(
+                        "episode S{season:02}E{episode:02} not identifiable in folder"
                     )));
                 }
                 if require_exact_episode && exact_hops.is_empty() {
@@ -1119,7 +1334,12 @@ impl WpClient {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if content_type.contains("text/html") || content_type.contains("application/zip") || content_type.contains("application/x-tar") || content_type.contains("application/x-rar") || content_type.contains("application/x-7z") {
+            if content_type.contains("text/html")
+                || content_type.contains("application/zip")
+                || content_type.contains("application/x-tar")
+                || content_type.contains("application/x-rar")
+                || content_type.contains("application/x-7z")
+            {
                 return Err(WpError::NoPlayableMirror(format!(
                     "invalid media content type: {content_type}"
                 )));
@@ -1332,7 +1552,10 @@ fn attach_single_season(base_title: String, raw_title: &str) -> String {
     };
     if let Some(pos) = decoded.find("season") {
         let after_kw = decoded[pos + 6..].trim_start_matches([' ', ':', '-']);
-        let digits: String = after_kw.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = after_kw
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
         if !digits.is_empty() && has_range(&after_kw[digits.len()..]) {
             return base_title;
         }
@@ -1453,7 +1676,7 @@ fn is_post_html(base: &Url, html: &str) -> bool {
         >= 2
 }
 
-fn parse_pingora_search(text: &str) -> Result<Vec<CatalogItem>, WpError> {
+fn parse_pingora_search(base: &Url, text: &str) -> Result<Vec<CatalogItem>, WpError> {
     let json: serde_json::Value =
         serde_json::from_str(text).map_err(|e| WpError::Parse(e.to_string()))?;
     let Some(hits) = json.get("hits").and_then(|v| v.as_array()) else {
@@ -1461,17 +1684,26 @@ fn parse_pingora_search(text: &str) -> Result<Vec<CatalogItem>, WpError> {
     };
     let mut items = Vec::new();
     for hit in hits {
-        let Some(doc) = hit.get("document") else { continue };
+        let Some(doc) = hit.get("document") else {
+            continue;
+        };
         let (Some(raw_title), Some(permalink)) = (
             doc.get("post_title").and_then(|v| v.as_str()),
             doc.get("permalink").and_then(|v| v.as_str()),
         ) else {
             continue;
         };
-        let Ok(url) = Url::parse(permalink) else { continue };
+        // Absolute permalink, protocol-relative, or bare path:
+        // join against the base instead of dropping relative hits.
+        let Ok(url) = base.join(permalink.trim()) else {
+            continue;
+        };
         // Permalink host rotates (new17/new18/...); id is path only,
         // fetch_post re-bases onto the current working base.
         if !url.host_str().is_some_and(|h| h.contains("hdhub4u")) {
+            continue;
+        }
+        if url.path() == "/" {
             continue;
         }
         let (base_title, year, episodic) = clean_post_title(raw_title);
@@ -1490,7 +1722,11 @@ fn parse_pingora_search(text: &str) -> Result<Vec<CatalogItem>, WpError> {
                 value: url.path().to_string(),
             },
             title: attach_single_season(base_title, raw_title),
-            media_type: if episodic { MediaType::Series } else { MediaType::Movie },
+            media_type: if episodic {
+                MediaType::Series
+            } else {
+                MediaType::Movie
+            },
             year,
             poster_url: doc
                 .get("post_thumbnail")
@@ -1820,6 +2056,13 @@ fn info_field(text: &str, label: &str) -> Option<String> {
 fn context_signal(text: &str) -> bool {
     detect_quality(text).is_some()
         || parse_season_episode(text).is_some()
+        // HDHub4U series headings are bare "EPiSODE 5" lines:
+        // without this the heading was dropped as prose and the
+        // Drive/Instant/WATCH mirrors under it never matched the
+        // exact episode (dead-Best fix).
+        || (text.split_whitespace().count() <= 8
+            && (parse_episode_label(text).is_some()
+                || parse_season_number(text).is_some()))
         || detect_language(text).is_some()
         || parse_size_in(text).is_some()
         || detect_codec(text).is_some()
@@ -1854,6 +2097,25 @@ fn merge_context(old: &str, new: &str) -> String {
         && a != b
     {
         return new.to_string();
+    }
+    // A new EPiSODE heading replaces the old episode context:
+    // accumulating "EPiSODE 4 EPiSODE 5" would keep matching ep4
+    // mirrors for an ep5 request via the first label found.
+    if let (Some(a), Some(b)) = (parse_episode_label(old), parse_episode_label(new))
+        && a != b
+    {
+        // Keep quality/language signal from the old context when
+        // the new heading is a bare episode line.
+        let mut kept = String::new();
+        if let Some(q) = detect_quality(old) {
+            kept.push_str(&q);
+            kept.push(' ');
+        }
+        if let Some(l) = detect_language(old) {
+            kept.push_str(&l);
+            kept.push(' ');
+        }
+        return format!("{kept}{new}");
     }
     format!("{old} {new}")
 }
@@ -1930,8 +2192,21 @@ pub fn parse_releases(
             // (hubcloud/gdflix/driveseed): the exact episode is
             // extracted at resolve, else that mirror fails
             // (phase 5). A pack for a movie request is useless.
-            let pack =
-                hubcloud::is_season_pack_label(label) || hubcloud::is_season_pack_label(&context);
+            // BollyFlix fxlinks folder under a season heading:
+            // the folder holds the season's episodes, so keep it
+            // as a pack mirror — resolve proves the exact episode
+            // inside or fails that mirror (never first file).
+            let fxlinks_season_folder = season > 0
+                && Url::parse(href)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                    .is_some_and(|h| h.contains("fxlinks."))
+                && parse_season_number(&context) == Some(season)
+                && parse_season_episode(label).is_none()
+                && parse_episode_label(label).is_none();
+            let pack = hubcloud::is_season_pack_label(label)
+                || hubcloud::is_season_pack_label(&context)
+                || fxlinks_season_folder;
             if label_lower.contains("zip")
                 || href
                     .to_ascii_lowercase()
@@ -2674,13 +2949,133 @@ mod tests {
     #[test]
     fn pingora_search_parses_hits_and_fxlinks_is_mirror() {
         let json = r#"{"found":1,"hits":[{"document":{"post_title":"Dune (2021) BluRay Hindi 1080p","permalink":"https://new17.hdhub4u.cl/dune-2021-bluray-hindi/","post_thumbnail":"https://image.tmdb.org/t/p/w400/x.jpg","imdb_id":"tt1160419"}}]}"#;
-        let items = parse_pingora_search(json).unwrap();
+        let base = Url::parse("https://new19.hdhub4u.cl/").unwrap();
+        let items = parse_pingora_search(&base, json).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id.value, "/dune-2021-bluray-hindi/");
         assert_eq!(items[0].ids.imdb.as_deref(), Some("tt1160419"));
         assert!(items[0].poster_url.is_some());
-        assert!(parse_pingora_search("{}").is_err());
+        assert!(parse_pingora_search(&base, "{}").is_err());
+        // Relative + protocol-relative permalinks join the base
+        // instead of being dropped (live-proven dead hits).
+        let rel = r#"{"hits":[
+          {"document":{"post_title":"Dune (2021) Hindi 1080p","permalink":"/dune-2021-hindi/"}},
+          {"document":{"post_title":"King (2026) Hindi 480p","permalink":"//new18.hdhub4u.cl/king-2026/"}},
+          {"document":{"post_title":"Evil (2026) Hindi","permalink":"https://evil.example/x/"}}
+        ]}"#;
+        let items = parse_pingora_search(&base, rel).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id.value, "/dune-2021-hindi/");
+        assert_eq!(items[1].id.value, "/king-2026/");
         assert!(is_mirror_link("https://fxlinks.fit/file/abc", "Download"));
+    }
+
+    #[test]
+    fn hdhub_episode_heading_context_keeps_mirrors() {
+        // HDHub4U series shape: quality heading, then bare
+        // EPiSODE n headings with Drive/Instant/WATCH mirrors.
+        let html = r#"<html><body>
+        <h1>Download Show (2024) Season 1 Hindi 1080p WEB-DL</h1>
+        <h4>Show Season 1 Hindi 1080p WEB-DL [1GB/E]</h4>
+        <h5>EPiSODE 4</h5>
+        <h5><a href="https://hubcloud.ist/drive/e4">Drive</a></h5>
+        <h5>EPiSODE 5</h5>
+        <h5><a href="https://hubcloud.ist/drive/e5">Drive</a>
+            <a href="https://gdflix.io/file/e5">Instant</a>
+            <a href="https://driveseed.example/file/e5">WATCH</a></h5>
+        <h5>EPiSODE 6</h5>
+        <h5><a href="https://hubcloud.ist/drive/e6">Drive</a></h5>
+        </body></html>"#;
+        let rels = parse_releases(ProviderKind::HdHub4u, html, 1, 5);
+        let urls: Vec<&str> = rels
+            .iter()
+            .flat_map(|r| r.mirrors.iter().map(|m| m.resolver_url.as_str()))
+            .collect();
+        assert!(urls.contains(&"https://hubcloud.ist/drive/e5"), "{urls:?}");
+        assert!(urls.contains(&"https://gdflix.io/file/e5"), "{urls:?}");
+        assert!(
+            urls.contains(&"https://driveseed.example/file/e5"),
+            "{urls:?}"
+        );
+        assert!(
+            !urls
+                .iter()
+                .any(|u| u.ends_with("/e4") || u.ends_with("/e6")),
+            "{urls:?}"
+        );
+    }
+
+    #[test]
+    fn bollyflix_fxlinks_season_folder_kept_as_pack() {
+        let html = r#"<html><body>
+        <h1>Download Show (2024) Season 1 Hindi 1080p</h1>
+        <h4>Season 1 Hindi 1080p WEB-DL</h4>
+        <h5><a href="https://fxlinks.fit/folder/s1">Download</a></h5>
+        <h4>Season 2 Hindi 1080p WEB-DL</h4>
+        <h5><a href="https://fxlinks.fit/folder/s2">Download</a></h5>
+        </body></html>"#;
+        let rels = parse_releases(ProviderKind::BollyFlix, html, 1, 3);
+        let urls: Vec<&str> = rels
+            .iter()
+            .flat_map(|r| r.mirrors.iter().map(|m| m.resolver_url.as_str()))
+            .collect();
+        assert_eq!(urls, vec!["https://fxlinks.fit/folder/s1"], "{rels:?}");
+        assert!(rels[0].mirrors[0].label.contains("Complete Season"));
+        assert_eq!(rels[0].size_bytes, None);
+    }
+
+    #[test]
+    fn nav_hops_filtered_and_opaque_episode_hops_detected() {
+        assert!(is_nav_hop("new8.moviesdrive.cyou", "/", "Home"));
+        assert!(is_nav_hop(
+            "new8.moviesdrive.cyou",
+            "/category/anime/",
+            "Download"
+        ));
+        assert!(is_nav_hop("t.me", "/channel", "Join Telegram"));
+        assert!(is_nav_hop("gdflix.io", "/login", "Login"));
+        assert!(!is_nav_hop("gdflix.io", "/file/abc", "Download"));
+        assert!(!is_nav_hop("hubcloud.ist", "/drive/abc", "Drive"));
+        let hops: Vec<(String, String)> = (0..6)
+            .map(|i| {
+                (
+                    format!("https://gdflix.io/file/{i}"),
+                    "Download".to_string(),
+                )
+            })
+            .collect();
+        assert!(opaque_episode_hops(&hops));
+        let mirrors = vec![
+            ("https://gdflix.io/file/a".into(), "GDFlix".into()),
+            (
+                "https://driveseed.example/file/b".into(),
+                "DriveSeed".into(),
+            ),
+            ("https://hubcloud.ist/drive/c".into(), "HubCloud".into()),
+            ("https://pixeldrain.com/u/d".into(), "PixelDrain".into()),
+            ("https://fxlinks.fit/file/e".into(), "FxLinks".into()),
+        ];
+        assert!(!opaque_episode_hops(&mirrors));
+        // Folder page extraction drops nav, keeps real hops.
+        let parsed = Url::parse("https://gdflix.io/folder/x").unwrap();
+        let html = r#"<a href="https://new8.moviesdrive.cyou/">Home</a>
+        <a href="https://t.me/chan">Join Telegram</a>
+        <a href="https://hubcloud.ist/drive/e5">Show S02E05</a>"#;
+        let (_out, hops) = extract_host_page_links(html, &parsed, "https://gdflix.io/folder/x");
+        assert_eq!(hops.len(), 1, "{hops:?}");
+        assert!(hops[0].0.contains("hubcloud"));
+    }
+
+    #[test]
+    fn probe_verdict_classification() {
+        let html_err = WpError::NoPlayableMirror("invalid media content type: text/html".into());
+        assert!(probe_proven_dead(&html_err));
+        assert!(!probe_inconclusive(&html_err));
+        let timeout = WpError::NoPlayableMirror("mirror preflight timed out".into());
+        assert!(probe_inconclusive(&timeout));
+        assert!(!probe_proven_dead(&timeout));
+        assert!(probe_proven_dead(&WpError::Blocked("HTTP 403".into())));
+        assert!(probe_proven_dead(&WpError::InvalidUrl("x.zip".into())));
     }
 
     #[test]
@@ -2739,13 +3134,25 @@ mod tests {
         assert_eq!(items[0].title, "JUJUTSU KAISEN Season 3");
         assert!(!items[1].title.to_ascii_lowercase().contains("season 3"));
         let s3 = crate::providers::matcher::score_candidate_for_season(
-            "Jujutsu Kaisen", Some(2020), MediaType::Anime, &items[0], Some(1),
+            "Jujutsu Kaisen",
+            Some(2020),
+            MediaType::Anime,
+            &items[0],
+            Some(1),
         );
         let s12 = crate::providers::matcher::score_candidate_for_season(
-            "Jujutsu Kaisen", Some(2020), MediaType::Anime, &items[1], Some(1),
+            "Jujutsu Kaisen",
+            Some(2020),
+            MediaType::Anime,
+            &items[1],
+            Some(1),
         );
         assert_eq!(s3, 0.0, "Season 3 post must not match Season 1");
-        assert!(s12 >= 0.85, "Season 1-2 post should match Season 1, got {s12} for title={:?}", items[1].title);
+        assert!(
+            s12 >= 0.85,
+            "Season 1-2 post should match Season 1, got {s12} for title={:?}",
+            items[1].title
+        );
 
         let html = r#"<html><body>
         <h1 class="post-title">Download Jujutsu Kaisen (Season 1 – 2) Complete Multi Audio {Hindi-English-Japanese} Anime Series 720p | 1080p WEB-DL</h1>
@@ -2756,6 +3163,9 @@ mod tests {
         let rels = parse_releases(ProviderKind::MoviesDrive, html, 1, 1);
         assert_eq!(rels.len(), 1, "expected 1 release for S1E1, got {:?}", rels);
         assert_eq!(rels[0].quality.as_deref(), Some("1080p"));
-        assert_eq!(rels[0].language.as_deref(), Some("Hindi, English, Japanese"));
+        assert_eq!(
+            rels[0].language.as_deref(),
+            Some("Hindi, English, Japanese")
+        );
     }
 }
