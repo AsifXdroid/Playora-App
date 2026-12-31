@@ -75,6 +75,8 @@ pub struct WpSpec {
     pub env_var: &'static str,
     pub brand: &'static str,
     pub bases: &'static [&'static str],
+    pub rest_search: bool,
+    pub path_search: bool,
 }
 
 pub const MOVIESDRIVE: WpSpec = WpSpec {
@@ -88,6 +90,8 @@ pub const MOVIESDRIVE: WpSpec = WpSpec {
     // win the race and parse as search results). Only the
     // verified base stays; domains.json supplies rotation.
     bases: &["https://new8.moviesdrive.cyou/"],
+    rest_search: true,
+    path_search: false,
 };
 
 pub const HDHUB4U: WpSpec = WpSpec {
@@ -96,12 +100,13 @@ pub const HDHUB4U: WpSpec = WpSpec {
     domains_key: "HDHUB4u",
     env_var: "MOVIEBOX_HDHUB4U_URL",
     brand: "hdhub4u",
-    // Live probe 2026-12-31: .md/.fans serve an SEO parked page
-    // (200, no catalog), .eco NXDOMAIN. .cl is the real catalog
-    // (custom HTML, no wp-content — see is_catalog_html); it may
-    // 403 some IPs, which parks the provider briefly instead of
-    // burning a slot on every walk.
+    // Live probe 2026-12-31: wp-json returns 403 rest_disabled
+    // (which wrongly parked the whole provider for 180s), and
+    // /?s= 302-redirects to /?t=1 dropping the query. /search/<q>/
+    // serves the real WordPress catalog HTML (200 OK).
     bases: &["https://new19.hdhub4u.cl/"],
+    rest_search: false,
+    path_search: true,
 };
 
 pub const UHDMOVIES: WpSpec = WpSpec {
@@ -111,9 +116,11 @@ pub const UHDMOVIES: WpSpec = WpSpec {
     env_var: "MOVIEBOX_UHDMOVIES_URL",
     brand: "uhdmovies",
     // Live probe 2026-12-31: .ceo/.my/.beauty/.autos NXDOMAIN,
-    // .email SSL error, .forum 403. Provider kept (domains.json
-    // may revive it) with only .forum; all-blocked parks it.
+    // .email SSL error, .forum 403 (Cloudflare challenge).
+    // Provider kept (domains.json may revive it) with only .forum.
     bases: &["https://uhdmovies.forum/"],
+    rest_search: true,
+    path_search: false,
 };
 
 pub const BOLLYFLIX: WpSpec = WpSpec {
@@ -123,8 +130,10 @@ pub const BOLLYFLIX: WpSpec = WpSpec {
     env_var: "MOVIEBOX_BOLLYFLIX_URL",
     brand: "bollyflix",
     // Live-verified 2026-12-31: WP-REST search 200 JSON with
-    // Hindi/Dual posts, gdflix/fastdl mirrors in post HTML.
+    // Hindi/Dual posts, gdflix/fastdlserver/linksmod mirrors.
     bases: &["https://new.bollyflix.ng/"],
+    rest_search: true,
+    path_search: false,
 };
 
 #[derive(thiserror::Error, Debug)]
@@ -358,7 +367,7 @@ impl WpClient {
             .client
             .get(url)
             .header(reqwest::header::REFERER, self.referer())
-            .timeout(std::time::Duration::from_millis(4500))
+            .timeout(std::time::Duration::from_millis(8000))
             .send()
             .await?;
         let retry_after = response
@@ -473,11 +482,12 @@ impl WpClient {
                             saw_dead = true;
                         }
                         if matches!(&e, WpError::Network(n) if n.is_connect()) {
-                            // Transient connect/DNS hiccup on slow
-                            // 4G must not exile a single-base
-                            // provider 15 min (2026-12-31 audit).
-                            cool_down_domain_secs(&base, 90);
-                            saw_dead = true;
+                            // Only cool down after the final retry attempt so
+                            // attempt 1 isn't blocked by attempt 0's cooldown.
+                            if attempt == 1 || !allow_retry {
+                                cool_down_domain_secs(&base, 90);
+                                saw_dead = true;
+                            }
                         }
                         any_transient |= e.is_transient();
                         last_err = Some(e);
@@ -501,53 +511,69 @@ impl WpClient {
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<CatalogItem>, WpError> {
-        // WP REST first (fast, structured); HTML search fallback.
-        // A valid-but-empty REST list is proven-none only if the
-        // HTML catalog also answers empty; a gateway/parked page
-        // is couldn't-check, never "no sources" (2026-12-30).
+        // WP REST first when enabled (fast, structured); HTML search fallback.
+        // Sites like HDHub4U disable wp-json (403 rest_disabled) and redirect
+        // /?s= to /?t=1, serving real results on /search/<query>/.
         let q = query.to_string();
-        let rest = self
-            .fetch_via_bases_validated(
-                |base| {
-                    let mut url = base.join("wp-json/wp/v2/search").ok()?;
-                    url.query_pairs_mut()
-                        .append_pair("search", &q)
-                        .append_pair("per_page", "20")
-                        .append_pair("_fields", "title,url,id");
-                    Some(url)
-                },
-                |_base, text| {
-                    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_array())
-                },
-            )
-            .await;
         let mut rest_proven_empty = false;
-        if let Ok((base, text)) = rest
-            && let Ok(items) = parse_wp_search(self.spec.kind, &base, &text)
-        {
-            if !items.is_empty() {
-                return Ok(items);
+        if self.spec.rest_search {
+            let rest = self
+                .fetch_via_bases_validated(
+                    |base| {
+                        let mut url = base.join("wp-json/wp/v2/search").ok()?;
+                        url.query_pairs_mut()
+                            .append_pair("search", &q)
+                            .append_pair("per_page", "20")
+                            .append_pair("_fields", "title,url,id");
+                        Some(url)
+                    },
+                    |_base, text| {
+                        serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_array())
+                    },
+                )
+                .await;
+            if let Ok((base, text)) = rest
+                && let Ok(items) = parse_wp_search(self.spec.kind, &base, &text)
+            {
+                if !items.is_empty() {
+                    return Ok(items);
+                }
+                rest_proven_empty = true;
             }
-            rest_proven_empty = true;
         }
+        // HDHub4U Typesense backend (search.pingora.fyi, live-verified
+        // 2026-12-31): small JSON vs 248KB HTML search page on slow
+        // 4G. Primary only; ANY failure/empty falls through to the
+        // /search/<q>/ HTML route — never fake none from pingora.
+        if self.spec.kind == ProviderKind::HdHub4u
+            && let Ok(items) = self.search_pingora(&q).await
+            && !items.is_empty()
+        {
+            return Ok(items);
+        }
+        let path_search = self.spec.path_search;
+        let encoded_q = percent_encoding::utf8_percent_encode(
+            q.trim(),
+            percent_encoding::NON_ALPHANUMERIC,
+        )
+        .to_string();
         let html_res = self
-            .fetch_via_bases_validated_retry(!rest_proven_empty,
+            .fetch_via_bases_validated_retry(
+                !rest_proven_empty,
                 |base| {
-                    let mut url = base.clone();
-                    url.query_pairs_mut().append_pair("s", &q);
-                    Some(url)
+                    if path_search {
+                        base.join(&format!("search/{encoded_q}/")).ok()
+                    } else {
+                        let mut url = base.clone();
+                        url.query_pairs_mut().append_pair("s", &q);
+                        Some(url)
+                    }
                 },
                 |base, html| is_catalog_html(base, html),
             )
             .await;
         match html_res {
             Ok((base, html)) => Ok(parse_html_search(self.spec.kind, &base, &html)),
-            // REST answered a valid empty list: the catalog was
-            // checked. A slow HTML fallback timing out must not
-            // flip an unreleased title to couldn't-check
-            // (2026-12-31). REST-error + HTML-error stays
-            // couldn't-check. Negative-cache/dead gates are
-            // handled by the caller, not here.
             Err(e) => {
                 if rest_proven_empty {
                     Ok(Vec::new())
@@ -556,6 +582,37 @@ impl WpClient {
                 }
             }
         }
+    }
+
+    async fn search_pingora(&self, query: &str) -> Result<Vec<CatalogItem>, WpError> {
+        let mut url = Url::parse(
+            "https://search.pingora.fyi/collections/post/documents/search",
+        )
+        .map_err(|e| WpError::InvalidUrl(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("q", query)
+            .append_pair("query_by", "post_title,category,stars,director,imdb_id")
+            .append_pair("query_by_weights", "4,2,2,2,4")
+            .append_pair("sort_by", "sort_by_date:desc")
+            .append_pair("limit", "15")
+            .append_pair("highlight_fields", "none")
+            .append_pair("use_cache", "true")
+            .append_pair("page", "1");
+        let resp = self
+            .client
+            .get(url)
+            .header(
+                reqwest::header::REFERER,
+                format!("{}/search.html", self.referer()),
+            )
+            .timeout(std::time::Duration::from_secs(4))
+            .send()
+            .await?;
+        if let Some(err) = classify_status(resp.status(), None) {
+            return Err(err);
+        }
+        let text = read_limited_text(resp, 1024 * 1024).await?;
+        parse_pingora_search(&text)
     }
 
     /// Latest posts (browse feed) via WP REST posts endpoint.
@@ -881,6 +938,7 @@ fn extract_host_page_links(
             || host.contains("gdflix.")
             || host.contains("driveseed.")
             || host.contains("driveleech.")
+            || host.contains("fxlinks.")
             || host.contains("pixeldrain.")
             || host.contains("drive.google.")
             || label.to_ascii_lowercase().contains("download")
@@ -919,6 +977,37 @@ impl WpClient {
         // Sync extraction into owned strings; Html dropped before
         // any await below (non-Send across await broke preview #139).
         let (out, hops) = extract_host_page_links(&html, &parsed, url);
+        // Captcha-gated host (Turnstile/reCAPTCHA): never bypass,
+        // drop gated hops, keep only ungated mirrors/direct files.
+        let lower_html = html.to_ascii_lowercase();
+        let captcha_gated = lower_html.contains("challenges.cloudflare.com/turnstile")
+            || lower_html.contains("cf-turnstile")
+            || lower_html.contains("g-recaptcha")
+            || lower_html.contains("recaptcha/api.js");
+        let (out, hops) = if captcha_gated {
+            let ungated: Vec<(String, String)> = hops
+                .into_iter()
+                .filter(|(h, _)| {
+                    let host = Url::parse(h)
+                        .ok()
+                        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+                        .unwrap_or_default();
+                    host.contains("gofile.")
+                        || host.contains("pixeldrain.")
+                        || host.contains("drive.google.")
+                        || host.contains("hubcloud.")
+                        || host.contains("hubdrive.")
+                })
+                .collect();
+            if out.is_empty() && ungated.is_empty() {
+                return Err(WpError::NoPlayableMirror(
+                    "captcha-gated host page".into(),
+                ));
+            }
+            (out, ungated)
+        } else {
+            (out, hops)
+        };
         // Exact-episode gate (phase 5): when this page lists
         // episode files, only the requested SxxExx may be taken —
         // never the first file. A season pack must prove the exact
@@ -1030,7 +1119,7 @@ impl WpClient {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if content_type.contains("text/html") || content_type.contains("application/zip") {
+            if content_type.contains("text/html") || content_type.contains("application/zip") || content_type.contains("application/x-tar") || content_type.contains("application/x-rar") || content_type.contains("application/x-7z") {
                 return Err(WpError::NoPlayableMirror(format!(
                     "invalid media content type: {content_type}"
                 )));
@@ -1146,12 +1235,19 @@ pub fn clean_post_title(raw: &str) -> (String, Option<String>, bool) {
         || lower.contains("episode")
         || lower.contains("web series")
         || lower.contains("web-series")
-        || parse_season_episode(&title).is_some();
+        || parse_season_episode(&title).is_some()
+        || parse_season_number(&title).is_some();
     // Cut at first tag boundary.
     let mut cut = title.len();
     for marker in [
         " (19",
         " (20",
+        " (Season",
+        " (season",
+        " (S0",
+        " (S1",
+        " (S2",
+        " (S3",
         " [",
         " {",
         " –",
@@ -1161,6 +1257,8 @@ pub fn clean_post_title(raw: &str) -> (String, Option<String>, bool) {
         " season",
         " S0",
         " S1",
+        " S2",
+        " S3",
         " 480p",
         " 720p",
         " 1080p",
@@ -1185,7 +1283,7 @@ pub fn clean_post_title(raw: &str) -> (String, Option<String>, bool) {
     }
     let mut clean = title[..cut]
         .trim()
-        .trim_end_matches(['-', '–', ':', ' '])
+        .trim_end_matches(['-', '–', ':', '(', ' '])
         .to_string();
     // Keep Part identity when the cut removed it after the year.
     if !clean.to_ascii_lowercase().contains("part")
@@ -1197,6 +1295,67 @@ pub fn clean_post_title(raw: &str) -> (String, Option<String>, bool) {
         clean = title.clone();
     }
     (clean, year, episodic)
+}
+
+/// Keep `"Season N"` on a WP search result's CatalogItem title when the
+/// post clearly covers ONE season (no multi-season range like "Season 1 – 2"
+/// or "S01-S02" or "All Seasons"). Prevents a Season 3 post from matching
+/// a Season 1 query when clean_post_title stripped "Season 3".
+fn attach_single_season(base_title: String, raw_title: &str) -> String {
+    if parse_season_number(&base_title).is_some() {
+        return base_title;
+    }
+    let decoded = decode_entities(raw_title).to_ascii_lowercase();
+    if decoded.contains("all seasons")
+        || decoded.contains("complete seasons")
+        || decoded.contains("seasons ")
+    {
+        return base_title;
+    }
+    let Some(sn) = parse_season_number(&decoded) else {
+        return base_title;
+    };
+    // Detect season range right after "season N" or "sNN" (e.g. 1-2, 1 – 2,
+    // 1 to 2, 1 & 2, 1, 2, s01-s02, s01-02).
+    let has_range = |rest: &str| -> bool {
+        let trimmed = rest.trim_start();
+        for sep in ["-", "–", "—", "to ", "&", ","] {
+            if let Some(after) = trimmed.strip_prefix(sep) {
+                let a = after.trim_start();
+                let a = a.strip_prefix('s').unwrap_or(a);
+                if a.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    if let Some(pos) = decoded.find("season") {
+        let after_kw = decoded[pos + 6..].trim_start_matches([' ', ':', '-']);
+        let digits: String = after_kw.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() && has_range(&after_kw[digits.len()..]) {
+            return base_title;
+        }
+    }
+    let bytes = decoded.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i] == b's'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && bytes[i + 1].is_ascii_digit()
+        {
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end - (i + 1) <= 2
+                && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric())
+                && has_range(&decoded[end..])
+            {
+                return base_title;
+            }
+        }
+    }
+    format!("{base_title} Season {sn}")
 }
 
 fn find_part(title: &str) -> Option<u32> {
@@ -1294,6 +1453,57 @@ fn is_post_html(base: &Url, html: &str) -> bool {
         >= 2
 }
 
+fn parse_pingora_search(text: &str) -> Result<Vec<CatalogItem>, WpError> {
+    let json: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| WpError::Parse(e.to_string()))?;
+    let Some(hits) = json.get("hits").and_then(|v| v.as_array()) else {
+        return Err(WpError::Parse("pingora search: no hits".into()));
+    };
+    let mut items = Vec::new();
+    for hit in hits {
+        let Some(doc) = hit.get("document") else { continue };
+        let (Some(raw_title), Some(permalink)) = (
+            doc.get("post_title").and_then(|v| v.as_str()),
+            doc.get("permalink").and_then(|v| v.as_str()),
+        ) else {
+            continue;
+        };
+        let Ok(url) = Url::parse(permalink) else { continue };
+        // Permalink host rotates (new17/new18/...); id is path only,
+        // fetch_post re-bases onto the current working base.
+        if !url.host_str().is_some_and(|h| h.contains("hdhub4u")) {
+            continue;
+        }
+        let (base_title, year, episodic) = clean_post_title(raw_title);
+        if base_title.is_empty() || items.iter().any(|i: &CatalogItem| i.id.value == url.path()) {
+            continue;
+        }
+        let mut ids = crate::crosswalk::CanonicalIds::default();
+        if let Some(imdb) = doc.get("imdb_id").and_then(|v| v.as_str())
+            && imdb.starts_with("tt")
+        {
+            ids.imdb = Some(imdb.to_string());
+        }
+        items.push(CatalogItem {
+            id: ProviderMediaId {
+                provider: ProviderKind::HdHub4u,
+                value: url.path().to_string(),
+            },
+            title: attach_single_season(base_title, raw_title),
+            media_type: if episodic { MediaType::Series } else { MediaType::Movie },
+            year,
+            poster_url: doc
+                .get("post_thumbnail")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            season_count: parse_season_number(raw_title),
+            alt_titles: Vec::new(),
+            ids,
+        });
+    }
+    Ok(items)
+}
+
 fn parse_wp_search(
     kind: ProviderKind,
     base: &Url,
@@ -1316,10 +1526,11 @@ fn parse_wp_search(
             continue;
         };
         let _ = base;
-        let (title, year, episodic) = clean_post_title(raw_title);
-        if title.is_empty() {
+        let (base_title, year, episodic) = clean_post_title(raw_title);
+        if base_title.is_empty() {
             continue;
         }
+        let title = attach_single_season(base_title, raw_title);
         items.push(CatalogItem {
             id: ProviderMediaId {
                 provider: kind,
@@ -1359,10 +1570,11 @@ fn parse_wp_posts(kind: ProviderKind, base: &Url, text: &str) -> Result<Vec<Cata
         let Ok(url) = Url::parse(raw_url) else {
             continue;
         };
-        let (title, year, episodic) = clean_post_title(raw_title);
-        if title.is_empty() {
+        let (base_title, year, episodic) = clean_post_title(raw_title);
+        if base_title.is_empty() {
             continue;
         }
+        let title = attach_single_season(base_title, raw_title);
         items.push(CatalogItem {
             id: ProviderMediaId {
                 provider: kind,
@@ -1385,55 +1597,86 @@ fn parse_wp_posts(kind: ProviderKind, base: &Url, text: &str) -> Result<Vec<Cata
 }
 
 fn parse_html_search(kind: ProviderKind, base: &Url, html: &str) -> Vec<CatalogItem> {
+    static SEL_CARD_LINKS: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse("li.thumb a[href], article a[href], main a[href], .recent-movies a[href]")
+            .unwrap()
+    });
+    static SEL_IMG: LazyLock<Selector> = LazyLock::new(|| Selector::parse("img").unwrap());
+
     let doc = Html::parse_document(html);
     let mut items: Vec<CatalogItem> = Vec::new();
-    for node in doc.select(&SEL_LINKS) {
-        let Some(href) = node.value().attr("href") else {
-            continue;
-        };
-        let Ok(url) = base.join(href) else { continue };
-        if url.host_str() != base.host_str() {
-            continue;
+    let collect_from = |sel: &Selector, out: &mut Vec<CatalogItem>| {
+        for node in doc.select(sel) {
+            let Some(href) = node.value().attr("href") else {
+                continue;
+            };
+            let Ok(url) = base.join(href) else { continue };
+            if url.host_str() != base.host_str() {
+                continue;
+            }
+            let path = url.path();
+            if path == "/"
+                || path.contains("/category/")
+                || path.contains("/tag/")
+                || path.contains("/page/")
+                || path.contains("/search/")
+                || path.contains("/feed/")
+                || path.contains("wp-")
+            {
+                continue;
+            }
+            let raw_opt = text_of(Some(node))
+                .filter(|t| t.len() > 8)
+                .or_else(|| {
+                    node.value()
+                        .attr("aria-label")
+                        .or_else(|| node.value().attr("title"))
+                        .map(|s| decode_entities(s).trim().to_string())
+                        .filter(|t| t.len() > 8)
+                })
+                .or_else(|| {
+                    node.select(&SEL_IMG)
+                        .next()
+                        .and_then(|img| img.value().attr("alt"))
+                        .map(|s| decode_entities(s).trim().to_string())
+                        .filter(|t| t.len() > 8)
+                });
+            let Some(raw) = raw_opt else {
+                continue;
+            };
+            if out.iter().any(|i: &CatalogItem| i.id.value == path) {
+                continue;
+            }
+            let (base_title, year, episodic) = clean_post_title(&raw);
+            if base_title.is_empty() {
+                continue;
+            }
+            let title = attach_single_season(base_title, &raw);
+            out.push(CatalogItem {
+                id: ProviderMediaId {
+                    provider: kind,
+                    value: path.to_string(),
+                },
+                title,
+                media_type: if episodic {
+                    MediaType::Series
+                } else {
+                    MediaType::Movie
+                },
+                year,
+                poster_url: None,
+                season_count: parse_season_number(&raw),
+                alt_titles: Vec::new(),
+                ids: Default::default(),
+            });
+            if out.len() >= 20 {
+                break;
+            }
         }
-        let path = url.path();
-        if path == "/"
-            || path.contains("/category/")
-            || path.contains("/tag/")
-            || path.contains("/page/")
-            || path.contains("wp-")
-        {
-            continue;
-        }
-        let Some(raw) = text_of(Some(node)).filter(|t| t.len() > 8) else {
-            continue;
-        };
-        if items.iter().any(|i: &CatalogItem| i.id.value == path) {
-            continue;
-        }
-        let (title, year, episodic) = clean_post_title(&raw);
-        if title.is_empty() {
-            continue;
-        }
-        items.push(CatalogItem {
-            id: ProviderMediaId {
-                provider: kind,
-                value: path.to_string(),
-            },
-            title,
-            media_type: if episodic {
-                MediaType::Series
-            } else {
-                MediaType::Movie
-            },
-            year,
-            poster_url: None,
-            season_count: parse_season_number(&raw),
-            alt_titles: Vec::new(),
-            ids: Default::default(),
-        });
-        if items.len() >= 20 {
-            break;
-        }
+    };
+    collect_from(&SEL_CARD_LINKS, &mut items);
+    if items.is_empty() {
+        collect_from(&SEL_LINKS, &mut items);
     }
     items
 }
@@ -1458,6 +1701,12 @@ fn parse_details(kind: ProviderKind, id: &str, html: &str) -> Result<MediaDetail
         .and_then(|n| n.value().attr("content"))
         .map(str::to_string);
     let page_text = doc.root_element().text().collect::<Vec<_>>().join(" ");
+    let year = year.or_else(|| {
+        info_field(&page_text, "Released Year:")
+            .or_else(|| info_field(&page_text, "Release Year:"))
+            .map(|v| crate::providers::models::extract_4digit_year(&v))
+            .filter(|y| !y.is_empty())
+    });
     let genres = info_field(&page_text, "Genres:")
         .map(|g| {
             g.split(['|', ','])
@@ -1828,6 +2077,8 @@ fn is_mirror_link(href: &str, label: &str) -> bool {
         "mediafire.",
         "filepress.",
         "fastdl.",
+        "fastdlserver.",
+        "fxlinks.",
         "gdtot.",
         "sharer.",
         "vcloud.",
@@ -1945,14 +2196,41 @@ fn parse_episode_label(value: &str) -> Option<usize> {
 
 fn parse_season_number(value: &str) -> Option<usize> {
     let lower = value.to_ascii_lowercase();
-    let pos = lower.find("season")?;
-    lower[pos + 6..]
-        .trim_start_matches([' ', ':', '-'])
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .ok()
+    if let Some(pos) = lower.find("season") {
+        if let Ok(n) = lower[pos + 6..]
+            .trim_start_matches([' ', ':', '-'])
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<usize>()
+        {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i] == b's'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && bytes[i + 1].is_ascii_digit()
+        {
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            let digits = end - (i + 1);
+            let next_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if digits <= 2 && next_ok {
+                if let Ok(n) = lower[i + 1..end].parse::<usize>() {
+                    if n > 0 && n <= 30 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_episode_range(value: &str) -> Option<(usize, usize)> {
@@ -1983,11 +2261,25 @@ fn parse_episode_range(value: &str) -> Option<(usize, usize)> {
 fn detect_quality(value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
     for (tokens, label) in [
-        (&["2160p", "2160", "4k", "uhd"][..], "2160p"),
-        (&["1080p", "1080", "fhd"][..], "1080p"),
-        (&["720p", "720"][..], "720p"),
-        (&["480p", "480"][..], "480p"),
-        (&["360p", "360"][..], "360p"),
+        (&["4320p", "8k"][..], "4320p"),
+        (&["2160p"][..], "2160p"),
+        (&["1440p"][..], "1440p"),
+        (&["1080p", "fhd"][..], "1080p"),
+        (&["720p"][..], "720p"),
+        (&["576p"][..], "576p"),
+        (&["480p"][..], "480p"),
+        (&["360p"][..], "360p"),
+    ] {
+        if tokens.iter().any(|t| token_present(&lower, t)) {
+            return Some(label.to_string());
+        }
+    }
+    for (tokens, label) in [
+        (&["2160", "4k", "uhd"][..], "2160p"),
+        (&["1080"][..], "1080p"),
+        (&["720"][..], "720p"),
+        (&["480"][..], "480p"),
+        (&["360"][..], "360p"),
     ] {
         if tokens.iter().any(|t| token_present(&lower, t)) {
             return Some(label.to_string());
@@ -2004,7 +2296,7 @@ fn detect_codec(value: &str) -> Option<String> {
         (&["h264", "h.264", "x264"][..], "H.264"),
         (&["remux"][..], "REMUX"),
     ] {
-        if tokens.iter().any(|t| lower.contains(t)) {
+        if tokens.iter().any(|t| token_present(&lower, t)) {
             return Some(label.to_string());
         }
     }
@@ -2028,17 +2320,17 @@ fn token_present(lower: &str, token: &str) -> bool {
             || lower[..at]
                 .chars()
                 .last()
-                .is_none_or(|c| !c.is_alphabetic());
+                .is_none_or(|c| !c.is_alphanumeric());
         let end = at + token.len();
         let next_ok = end >= lower.len()
             || lower[end..]
                 .chars()
                 .next()
-                .is_none_or(|c| !c.is_alphabetic());
+                .is_none_or(|c| !c.is_alphanumeric());
         if prev_ok && next_ok {
             return true;
         }
-        start = at + 1;
+        start = at + token.len().max(1);
     }
     false
 }
@@ -2380,6 +2672,18 @@ mod tests {
     }
 
     #[test]
+    fn pingora_search_parses_hits_and_fxlinks_is_mirror() {
+        let json = r#"{"found":1,"hits":[{"document":{"post_title":"Dune (2021) BluRay Hindi 1080p","permalink":"https://new17.hdhub4u.cl/dune-2021-bluray-hindi/","post_thumbnail":"https://image.tmdb.org/t/p/w400/x.jpg","imdb_id":"tt1160419"}}]}"#;
+        let items = parse_pingora_search(json).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id.value, "/dune-2021-bluray-hindi/");
+        assert_eq!(items[0].ids.imdb.as_deref(), Some("tt1160419"));
+        assert!(items[0].poster_url.is_some());
+        assert!(parse_pingora_search("{}").is_err());
+        assert!(is_mirror_link("https://fxlinks.fit/file/abc", "Download"));
+    }
+
+    #[test]
     fn catalog_validator_accepts_custom_html_rejects_parked() {
         let base = Url::parse("https://new19.hdhub4u.cl/").unwrap();
         let catalog = r#"<html><body><h1>Latest Releases</h1>
@@ -2421,5 +2725,37 @@ mod tests {
         assert_eq!(d.title, "Dune: Part Two");
         assert_eq!(d.year.as_deref(), Some("2024"));
         assert_eq!(d.audios.as_deref(), Some("Hindi, English"));
+    }
+
+    #[test]
+    fn attach_single_season_and_jjk_7065() {
+        let base = Url::parse("https://new8.moviesdrive.cyou/").unwrap();
+        let json = r#"[
+            {"title":"JUJUTSU KAISEN (2020) Season 3 [Hindi &#8211; English &#8211; Japanese] Anime Series 720p | 1080p WEB-DL","url":"https://new8.moviesdrive.cyou/jjk-s3/"},
+            {"title":"Download Jujutsu Kaisen (Season 1 – 2) Complete Multi Audio {Hindi-English-Japanese} Anime Series 720p | 1080p WEB-DL","url":"https://new8.moviesdrive.cyou/jujutsu-kaisen-season-1-2/"}
+        ]"#;
+        let items = parse_wp_search(ProviderKind::MoviesDrive, &base, json).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "JUJUTSU KAISEN Season 3");
+        assert!(!items[1].title.to_ascii_lowercase().contains("season 3"));
+        let s3 = crate::providers::matcher::score_candidate_for_season(
+            "Jujutsu Kaisen", Some(2020), MediaType::Anime, &items[0], Some(1),
+        );
+        let s12 = crate::providers::matcher::score_candidate_for_season(
+            "Jujutsu Kaisen", Some(2020), MediaType::Anime, &items[1], Some(1),
+        );
+        assert_eq!(s3, 0.0, "Season 3 post must not match Season 1");
+        assert!(s12 >= 0.85, "Season 1-2 post should match Season 1, got {s12} for title={:?}", items[1].title);
+
+        let html = r#"<html><body>
+        <h1 class="post-title">Download Jujutsu Kaisen (Season 1 – 2) Complete Multi Audio {Hindi-English-Japanese} Anime Series 720p | 1080p WEB-DL</h1>
+        <p><strong>Released Year:</strong> 2020-2023</p>
+        <h5><strong><span>Jujutsu Kaisen [Season 1]</span> Single-Episodes <span>1080p WEB-DL 10bit HEVC x265 [290MB/E]</span></strong></h5>
+        <h5><a href="https://mdrive.lol/archive/2336/">1080p Single Episode</a></h5>
+        </body></html>"#;
+        let rels = parse_releases(ProviderKind::MoviesDrive, html, 1, 1);
+        assert_eq!(rels.len(), 1, "expected 1 release for S1E1, got {:?}", rels);
+        assert_eq!(rels[0].quality.as_deref(), Some("1080p"));
+        assert_eq!(rels[0].language.as_deref(), Some("Hindi, English, Japanese"));
     }
 }

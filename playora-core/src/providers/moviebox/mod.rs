@@ -21,7 +21,11 @@ impl From<ScraperError> for ProviderError {
             ScraperError::HostsExhausted => {
                 ProviderError::Unavailable("All hosts exhausted".to_string())
             }
+            ScraperError::HostError(msg) => ProviderError::Network(msg),
             ScraperError::Json(e) => ProviderError::Parsing(e.to_string()),
+            ScraperError::RegionBlocked => ProviderError::Unavailable(
+                "Blocked (Service not available in current region)".to_string(),
+            ),
             ScraperError::MissingToken => ProviderError::Unavailable("Missing token".to_string()),
         }
     }
@@ -115,10 +119,10 @@ fn select_sibling_dubs(
         if let Some(d) = hindi {
             out.push(d);
         }
-        if !has_english {
-            if let Some(d) = english {
-                out.push(d);
-            }
+    }
+    if !has_english {
+        if let Some(d) = english {
+            out.push(d);
         }
     }
     out.truncate(2); // primary + at most 2 siblings = cap 3
@@ -720,8 +724,10 @@ mod tests {
         let picked = select_sibling_dubs(&dubs, "502", false, true);
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].language, "Hindi");
-        // Hindi primary pool: no fan-out at all.
-        assert!(select_sibling_dubs(&dubs, "501", true, false).is_empty());
+        // Hindi primary pool: English sibling still fetched (show both).
+        let picked = select_sibling_dubs(&dubs, "501", true, false);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].language, "English");
     }
 
     #[test]

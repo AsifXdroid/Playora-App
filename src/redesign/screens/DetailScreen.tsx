@@ -15,7 +15,7 @@ import {
   Subtitles,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   formatBytes,
   type CatalogItem,
@@ -28,7 +28,8 @@ import {
 } from '../../api/moviebox'
 import { WatchlistMorphButton } from '../../components/WatchlistMorphButton'
 import { extractPosterTint, getCachedPosterTint } from '../../utils/posterTint'
-import { isTorrentRelease, languageTier, rankReleases, runtimeScoreOpts, withoutPreviews } from '../smartPick'
+import { dedupeReleaseList, releaseIdentityKey } from '../releaseIdentity'
+import { bestRelease as pickBestRelease, runtimeScoreOpts, withoutPreviews } from '../smartPick'
 import { SourceFolding, type ProviderGroup } from '../components/SourceFolding'
 import { isSeriesMedia, providerLabel } from '../types'
 
@@ -49,6 +50,8 @@ interface DetailScreenProps {
   /** Providers that errored/timed out — shown as couldn't-check. */
   alternativesUnreachable: string[]
   alternativesChecked?: string[]
+  alternativesErrors?: Record<string, string>
+  providerToggles?: Record<string, boolean>
   selectedSubtitleUrl: string | null
   torrentStatus: TorrentStreamStatus | null
   /** Instant Play feedback: label + source-row key while preparing. */
@@ -90,6 +93,8 @@ export function DetailScreen({
   alternativesLoading,
   alternativesUnreachable,
   alternativesChecked = [],
+  alternativesErrors = {},
+  providerToggles,
   selectedSubtitleUrl,
   torrentStatus,
   playPreparing,
@@ -143,7 +148,8 @@ export function DetailScreen({
   const providerGroups: ProviderGroup[] = useMemo(() => {
     const serving = streams?.served_by
     const all = ['moviebox', 'fourkhdhub', 'moviesdrive', 'hdhub4u', 'bollyflix', 'uhdmovies', 'dramachi', 'addons'] as const
-    return all.map((provider) => {
+    const enabled = all.filter((p) => providerToggles?.[p] !== false || p === serving || alternatives.some((a) => a.provider === p))
+    return enabled.map((provider) => {
       if (provider === serving) {
         const servingUnreachable =
           releases.length === 0 &&
@@ -154,6 +160,7 @@ export function DetailScreen({
           provider,
           releases,
           state: streamsLoading && releases.length === 0 ? 'checking' : releases.length ? 'found' : servingUnreachable ? 'unreachable' : 'none',
+          error: servingUnreachable ? alternativesErrors[provider] : undefined,
         } as ProviderGroup
       }
       const alt = alternatives.find((a) => a.provider === provider)
@@ -161,24 +168,29 @@ export function DetailScreen({
         const clean = withoutPreviews(alt.releases)
         return { provider, releases: clean, state: clean.length ? 'found' : 'none' } as ProviderGroup
       }
+      const isUnreachable =
+        !(alternativesChecked.includes(provider) && !alternativesUnreachable.includes(provider)) &&
+        (alternativesUnreachable.includes(provider) ||
+          (streams?.no_provider?.unreachable ?? []).includes(provider) ||
+          // Unchecked = never actually asked; showing it as
+          // "No sources found" is a fake none (2026-12-30).
+          (streams?.no_provider?.unchecked ?? []).includes(provider))
       return {
         provider,
         releases: [],
         state:
           alternativesLoading || streamsLoading
             ? 'checking'
-            : (!(alternativesChecked.includes(provider) && !alternativesUnreachable.includes(provider)) &&
-                (alternativesUnreachable.includes(provider) ||
-                (streams?.no_provider?.unreachable ?? []).includes(provider) ||
-                // Unchecked = never actually asked; showing it as
-                // "No sources found" is a fake none (2026-12-30).
-                (streams?.no_provider?.unchecked ?? []).includes(provider)))
+            : isUnreachable
               ? 'unreachable'
               : 'none',
+        error: isUnreachable
+          ? (alternativesErrors[provider] ?? ((streams?.no_provider?.unchecked ?? []).includes(provider) ? 'not checked yet' : undefined))
+          : undefined,
       } as ProviderGroup
     })
-  }, [streams, releases, alternatives, alternativesLoading, streamsLoading, alternativesUnreachable, alternativesChecked])
-  // Clean unavailable state: every provider answered, none has a
+  }, [streams, releases, alternatives, alternativesLoading, streamsLoading, alternativesUnreachable, alternativesChecked, alternativesErrors, providerToggles])
+  // Clean unavailable state: every enabled provider answered, none has a
   // full-length copy. Not shown on timeouts (unreachable groups) —
   // those keep Play retryable.
   const unavailable =
@@ -188,39 +200,15 @@ export function DetailScreen({
     releases.length === 0 &&
     alternatives.every((a) => withoutPreviews(a.releases).length === 0) &&
     providerGroups.every((g) => g.state === 'none')
-  // Best hysteresis (race, 2026-12-30): fast providers paint first;
-  // a late provider replaces Best only when clearly better (better
-  // language tier, or score +15) — never flip-flops as results land.
-  const bestRef = useRef<Release | null>(null)
+  // Single Best parity: exact same deduped pool and score options as Play
+  // (App.tsx playInternal), so Displayed Best always equals Best Play starts.
   const bestRelease = useMemo(() => {
-    const ranked = rankReleases(providerGroups.flatMap((g) => g.releases), {
+    const pooled = dedupeReleaseList(providerGroups.flatMap((g) => g.releases), title)
+    return pickBestRelease(pooled, {
       hasCaptions: subtitles.length > 0,
       title,
       ...runtimeScoreOpts(details?.duration, mediaType !== 'movie'),
-    })
-    const candidate = ranked[0]?.release
-    if (!candidate) { bestRef.current = null; return undefined }
-    const prev = bestRef.current
-    const key = (r: Release) => `${r.provider}:${r.filename}:${r.size_bytes ?? 0}`
-    if (prev && key(prev) !== key(candidate)) {
-      const prevRanked = ranked.find((r) => key(r.release) === key(prev))
-      if (prevRanked) {
-        // Torrentio is a later option (user, 2026-12-30 12:59): a
-        // late direct copy in the same language tier always
-        // replaces an early torrent Best — near-equal quality/size
-        // must not stay torrent just because it arrived first and
-        // its seeder bonus kept the score gap under 15.
-        const clearlyBetter =
-          languageTier(candidate, title) < languageTier(prev, title) ||
-          (languageTier(candidate, title) === languageTier(prev, title) &&
-            isTorrentRelease(prev) &&
-            !isTorrentRelease(candidate)) ||
-          (ranked[0]?.score ?? 0) >= prevRanked.score + 15
-        if (!clearlyBetter) return prev
-      }
-    }
-    bestRef.current = candidate
-    return candidate
+    }) ?? undefined
   }, [providerGroups, subtitles.length, details?.duration, mediaType, title])
 
   const metaChips = useMemo(() => {
@@ -672,8 +660,7 @@ export function DetailScreen({
                   onPickSource(
                     rel,
                     bestRelease != null &&
-                      rel.provider === bestRelease.provider &&
-                      rel.filename === bestRelease.filename,
+                      releaseIdentityKey(rel) === releaseIdentityKey(bestRelease),
                   )
                 }}
                 onDownloadRelease={(rel) => {

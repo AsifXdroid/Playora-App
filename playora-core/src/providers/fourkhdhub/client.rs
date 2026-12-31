@@ -188,10 +188,19 @@ impl FourKHdHubClient {
         V: Fn(&str) -> bool,
     {
         self.refresh_remote_base().await;
-        let mut last_err: Option<FourKHdHubError> = None;
+        use futures::stream::{FuturesUnordered, StreamExt};
+        let mut futs = FuturesUnordered::new();
         for base in self.candidate_bases() {
             let Some(url) = make_url(&base) else { continue };
-            match self.fetch_text(url).await {
+            let client = self.clone();
+            futs.push(async move {
+                let res = client.fetch_text(url).await;
+                (base, res)
+            });
+        }
+        let mut last_err: Option<FourKHdHubError> = None;
+        while let Some((base, res)) = futs.next().await {
+            match res {
                 Ok(html) if validate(&html) => {
                     if let Ok(mut lock) = self.working_base.lock() {
                         *lock = Some(base);
@@ -663,8 +672,12 @@ impl FourKHdHubClient {
         let url = base
             .join(id.trim_start_matches('/'))
             .map_err(|_| FourKHdHubError::InvalidUrl(id.to_string()))?;
-        // Absolute ids must point at a known rotation host.
-        if !self.bases.iter().any(|b| b.host_str() == url.host_str()) {
+        // Absolute ids must point at a known rotation host (including working/remote base).
+        if !self
+            .candidate_bases()
+            .iter()
+            .any(|b| b.host_str() == url.host_str())
+        {
             return Err(FourKHdHubError::InvalidUrl(id.to_string()));
         }
         Ok(url)

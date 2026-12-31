@@ -26,6 +26,7 @@ import {
   getAddons,
   getDownloadedLibrary,
   getDownloads,
+  fetchSubtitles,
   getEpisodeStreams,
   getFavorites,
   getHistory,
@@ -39,7 +40,6 @@ import {
   installAppUpdate,
   isTauriRuntime,
   getNetworkType,
-  isWifiConnected,
   pauseDownload,
   playMedia,
   removeAddon,
@@ -110,7 +110,7 @@ import {
   poolHasReleases,
 } from './redesign/sourcePoolCache'
 import { dedupeReleaseList, mergeReleaseCopy, releaseIdentityKey } from './redesign/releaseIdentity'
-import { upgradeAllowed } from './redesign/qualityLadder'
+import { buildQualityLadders, nextDropRung, upgradeAllowed } from './redesign/qualityLadder'
 import { providerLabel } from './redesign/types'
 import {
   ANIME_SNAPSHOT_KEY,
@@ -416,8 +416,8 @@ function dedupeHistory(items: UiHistoryItem[]): UiHistoryItem[] {
 /** Release dedupe (phase 3): same file from two providers is one
  *  row, but the duplicate's mirrors/seeders/Hindi label merge into
  *  the kept copy — fallback must be able to try that mirror. */
-function dedupeReleases(releases: Release[]): Release[] {
-  return dedupeReleaseList(releases)
+function dedupeReleases(releases: Release[], title?: string | null): Release[] {
+  return dedupeReleaseList(releases, title)
 }
 
 /** Alternatives dedupe: the same release offered by two providers
@@ -699,6 +699,7 @@ export default function App() {
   const [alternativesLoading, setAlternativesLoading] = useState(false)
   const [alternativesUnreachable, setAlternativesUnreachable] = useState<string[]>([])
   const [alternativesChecked, setAlternativesChecked] = useState<string[]>([])
+  const [alternativesErrors, setAlternativesErrors] = useState<Record<string, string>>({})
   const streamsRef = useRef<StreamsResponse | null>(null)
   const alternativesRef = useRef<SwitchCandidate[]>([])
   const unreachableRef = useRef<string[]>([])
@@ -1391,7 +1392,7 @@ export default function App() {
             if (seq !== streamSeqRef.current) return
             applyUnreachable(result.unreachable as string[])
             setAlternativesChecked(result.checked as string[])
-            setAlternativesChecked(result.checked as string[])
+            setAlternativesErrors(result.provider_errors ?? {})
             firstUnreachable = result.unreachable as string[]
             const alts = result.candidates
             altsVerdict =
@@ -1468,8 +1469,8 @@ export default function App() {
             .then((result) => {
               if (seq !== streamSeqRef.current) return
               applyUnreachable(result.unreachable as string[])
-            setAlternativesChecked(result.checked as string[])
-            setAlternativesChecked(result.checked as string[])
+              setAlternativesChecked(result.checked as string[])
+              setAlternativesErrors(result.provider_errors ?? {})
               {
                 const merged = [...alternativesRef.current]
                 for (const a of result.candidates) {
@@ -1544,6 +1545,17 @@ export default function App() {
               : 'unknown'
         evaluateDead()
         applyStreams(cleanRes)
+        // Captions off critical path: merge when they arrive.
+        void fetchSubtitles(
+          cleanRes.served_by,
+          cleanRes.served_id ?? det?.id.value ?? target.id.value,
+          se, ep, siblings,
+          { title: det?.title ?? target.title, year: det?.year ?? target.year, mediaType: det?.media_type ?? target.media_type },
+        ).then((subs) => {
+          if (seq !== streamSeqRef.current || subs.length === 0) return
+          applyStreams({ ...cleanRes, subtitles: subs })
+          setSelectedSubtitleUrl((cur) => cur ?? subs[0].url)
+        }).catch(() => {})
         if (res.alternatives?.length) {
           const merged = [...alternativesRef.current]
           for (const a of res.alternatives) {
@@ -1643,10 +1655,15 @@ export default function App() {
       let activeStreams =
         opts.streamsOverride !== undefined ? opts.streamsOverride : streams
       const activeAlternatives = opts.alternativesOverride ?? alternatives
-      const allReleases = () => [
-        ...(activeStreams?.releases ?? []),
-        ...activeAlternatives.flatMap((a) => a.releases),
-      ]
+      const scoreTitle = details?.title ?? selectedItem.title
+      const allReleases = () =>
+        dedupeReleases(
+          [
+            ...(activeStreams?.releases ?? []),
+            ...activeAlternatives.flatMap((a) => a.releases),
+          ],
+          scoreTitle,
+        )
       let preferred = pickedRelease
         ? null
         : preferredFor(allReleases(), opts.season ?? selectedSeason, opts.episode ?? selectedEpisode)
@@ -1656,6 +1673,7 @@ export default function App() {
         (activeStreams
           ? (bestRelease(allReleases(), {
               hasCaptions: activeStreams.subtitles.length > 0,
+              title: scoreTitle,
               ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)),
             }) ?? undefined)
           : undefined)
@@ -1677,6 +1695,7 @@ export default function App() {
           (activeStreams
             ? (bestRelease(allReleases(), {
                 hasCaptions: activeStreams.subtitles.length > 0,
+                title: scoreTitle,
                 ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, selectedItem)),
               }) ?? undefined)
             : undefined)
@@ -1766,8 +1785,15 @@ export default function App() {
           return false
         const magnetUrl = rawUrl
         const bestQ = qualityRank(release.quality)
-        const instant = rankReleases(allReleases(), {
+        // Ladder-adjacent instant: one rung below Best, same language.
+        const ladderOpts = { title: scoreTitle, ...runtimeScoreOpts(details?.duration, isSeries) }
+        const ladders = buildQualityLadders(allReleases(), ladderOpts)
+        const myLadder = ladders.find((l) => l.language === preferredLanguageLabel(release, details?.title ?? selectedItem.title))
+        const dropRung = myLadder ? nextDropRung(myLadder, release, ladderOpts) : null
+        const ladderInstant = dropRung && !dropRung.torrent && !playTriedRef.current.has(releaseIdentityKey(dropRung.release)) ? dropRung.release : null
+        const instant = ladderInstant ?? rankReleases(allReleases(), {
           hasCaptions: (activeStreams?.subtitles.length ?? 0) > 0,
+          title: scoreTitle,
           ...runtimeScoreOpts(details?.duration, isSeries),
         })
           .map((r) => r.release)
@@ -1786,7 +1812,7 @@ export default function App() {
         // Unmetered only: Wi-Fi or 5G (unlimited, user
         // 2026-12-31); metered 4G never double-streams.
         const netKind = await getNetworkType().catch(() => 'unknown' as const)
-        if (!upgradeAllowed(netKind)) return false
+        if (!upgradeAllowed(netKind, settings?.treat_5g_as_unlimited ?? true)) return false
         const gen = ++upgradeGenRef.current
         const instantAlt = activeAlternatives.find((a) => a.provider === instant.provider)
         await playMedia({
@@ -1917,8 +1943,8 @@ export default function App() {
           // 2026-12-29): tapping a torrent source must never dump
           // him into an external torrent app. A large file on
           // mobile data gets a plain warning, then plays here.
-          const onWifi = await isWifiConnected().catch(() => true)
-          if (!onWifi && (release.size_bytes ?? 0) > 3 * 1024 * 1024 * 1024) {
+          const netKind2 = await getNetworkType().catch(() => 'unknown' as const)
+          if (!upgradeAllowed(netKind2, settings?.treat_5g_as_unlimited ?? true) && (release.size_bytes ?? 0) > 3 * 1024 * 1024 * 1024) {
             showToast('Large file on mobile data — playing in Playora')
           }
           // Move torrent startup into background pill immediately so user can keep browsing!
@@ -2275,11 +2301,19 @@ export default function App() {
       // manual pick waits ~2.5s for a late Hindi alternative;
       // Hindi Best or a resolved manual pick starts immediately;
       // an unresolved manual preference keeps its longer wait.
-      const poolSoFar = dedupeReleases([
-        ...(res?.releases ?? []),
-        ...(res?.alternatives ?? []).flatMap((a) => withoutPreviews(a.releases)),
-      ])
-      const bestSoFar = bestRelease(poolSoFar)
+      const graceTitle = details?.title ?? item?.title
+      const poolSoFar = dedupeReleases(
+        [
+          ...(res?.releases ?? []),
+          ...(res?.alternatives ?? []).flatMap((a) => withoutPreviews(a.releases)),
+        ],
+        graceTitle,
+      )
+      const bestSoFar = bestRelease(poolSoFar, {
+        hasCaptions: (res?.subtitles.length ?? 0) > 0,
+        title: graceTitle,
+        ...runtimeScoreOpts(details?.duration, isSeriesMedia(details, item)),
+      })
       const graceMs = hindiGraceMs({
         hasPlayable: poolSoFar.length > 0,
         manualResolved: Boolean(preferredFor(poolSoFar, se, ep)),
@@ -3094,13 +3128,16 @@ export default function App() {
             alternatives={alternatives}
             alternativesLoading={alternativesLoading}
             alternativesUnreachable={alternativesUnreachable}
-          alternativesChecked={alternativesChecked}
+            alternativesChecked={alternativesChecked}
+            alternativesErrors={alternativesErrors}
+            providerToggles={settings?.provider_toggles}
             selectedSubtitleUrl={selectedSubtitleUrl}
             torrentStatus={torrentStatus}
             playPreparing={playPreparing}
             onSelectEpisode={(se, ep) => {
               playTriedRef.current = new Set()
               applyUnreachable([])
+              setAlternativesErrors({})
               setSelectedSeason(se)
               setSelectedEpisode(ep)
               // Cached pool for this episode paints instantly;
@@ -3255,13 +3292,14 @@ export default function App() {
             activePerfTier={activePerfTier}
             onPerfPrefChange={handlePerfChange}
             settings={settings}
-            onSaveSettings={(activeProvider, autoSwitch, providerToggles) => {
+            onSaveSettings={(activeProvider, autoSwitch, providerToggles, treat5g) => {
               if (!settings) return
               const updated = {
                 ...settings,
                 active_provider: activeProvider,
                 auto_switch: autoSwitch,
                 provider_toggles: providerToggles ?? settings.provider_toggles,
+                treat_5g_as_unlimited: treat5g ?? settings.treat_5g_as_unlimited,
               }
               setSettings(updated)
               // Provider toggles change the pool: cached results
@@ -3273,6 +3311,7 @@ export default function App() {
                 settings.download_dir,
                 autoSwitch,
                 providerToggles,
+                treat5g,
               )
                 .then(() => showToast('Saved'))
                 .catch((e) => showToast(String(e)))

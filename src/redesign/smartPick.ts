@@ -11,19 +11,25 @@ import { isMagnetUrl, releaseBestUrl } from './types'
 const GB = 1024 * 1024 * 1024
 
 export function qualityRank(quality: string | null | undefined): number {
-  const q = (quality ?? '').toLowerCase()
-  if (q.includes('2160') || q.includes('4k')) return 4
-  if (q.includes('1080')) return 3
-  if (q.includes('720')) return 2
-  if (q.includes('480') || q.includes('360')) return 1
+  const toks = new Set(rawTokens(quality ?? ''))
+  const has = (t: string) => toks.has(t)
+  if (has('4320p') || has('4320') || has('2160p') || has('2160')) return 4
+  if (has('1440p') || has('1440') || has('1080p') || has('1080')) return 3
+  if (has('720p') || has('720')) return 2
+  if (has('576p') || has('576') || has('480p') || has('480') || has('360p') || has('360')) return 1
+  if (has('4k') || has('uhd')) return 4
   return 0
 }
 
 /** CAM/HDTC/TS theatre capture: same resolution label, far worse
  *  picture. Token-boundary only ("Camp" / "Wednesday" never match). */
 export function isCamRelease(release: Release): boolean {
-  const toks = new Set(rawTokens(`${release.filename} ${release.quality ?? ''}`))
-  return ['cam', 'hdcam', 'hdtc', 'hdts'].some((t) => toks.has(t)) &&
+  const baseName = release.filename.replace(/\.(mkv|mp4|avi|mov|webm|m3u8|mpd|ts)$/i, '')
+  const toks = new Set(rawTokens(`${baseName} ${release.quality ?? ''}`))
+  return [
+    'cam', 'hdcam', 'camrip', 'hdcamrip', 'hdtc', 'hdts',
+    'telesync', 'telecine', 'ts', 'tc', 'dvdscr', 'screener', 'scr', 'prehd', 'predvd',
+  ].some((t) => toks.has(t)) &&
     !toks.has('web') && !toks.has('webdl') && !toks.has('bluray')
 }
 
@@ -230,10 +236,28 @@ export function isEnglish(release: Release, title?: string | null): boolean {
 export function preferredLanguageLabel(
   release: Release,
   title?: string | null,
+  preferredLanguage?: string | null,
 ): 'Hindi' | 'English' | 'Original' {
+  const prefEn = /^(en|english)$/i.test((preferredLanguage ?? '').trim())
+  if (prefEn && isEnglish(release, title)) return 'English'
   if (isHindi(release, title)) return 'Hindi'
   if (isEnglish(release, title)) return 'English'
   return 'Original'
+}
+
+/** All audio languages present, preferred first — dropdown chips.
+ *  Never a multi/dual label. */
+export function audioLanguages(
+  release: Release,
+  title?: string | null,
+  preferredLanguage?: string | null,
+): Array<'Hindi' | 'English' | 'Original'> {
+  const langs: Array<'Hindi' | 'English'> = []
+  if (isHindi(release, title)) langs.push('Hindi')
+  if (isEnglish(release, title)) langs.push('English')
+  if (langs.length === 0) return ['Original']
+  const prefEn = /^(en|english)$/i.test((preferredLanguage ?? '').trim())
+  return prefEn ? langs.reverse() : langs
 }
 
 /** Conditional Hindi grace for Next/prefetch (phase 6): how long
@@ -260,12 +284,23 @@ export function hindiGraceMs(opts: {
   return 2500
 }
 
-/** Language preference tier: Hindi > English > original. A dead
- *  torrent (0 seeders) sinks below every playable tier — a Hindi
- *  label on a dead torrent must not become Best. */
-export function languageTier(release: Release, title?: string | null): number {
-  const tier = isHindi(release, title) ? 0 : isEnglish(release, title) ? 1 : 2
-  const deadTorrent = isTorrentRelease(release) && (release.seeders ?? 0) <= 0
+/** Language preference tier: default Hindi > English > Original;
+ *  when preferredLanguage is English, English > Hindi > Original.
+ *  A dead torrent (0 seeders) sinks below every playable tier —
+ *  a preferred-language label on a dead torrent must not become Best. */
+export function languageTier(
+  release: Release,
+  title?: string | null,
+  preferredLanguage?: string | null,
+): number {
+  const prefEn = /^(en|english)$/i.test((preferredLanguage ?? '').trim())
+  const hindi = isHindi(release, title)
+  const english = isEnglish(release, title)
+  const tier = prefEn
+    ? (english ? 0 : hindi ? 1 : 2)
+    : (hindi ? 0 : english ? 1 : 2)
+  // Unknown seed count is unverified, not proof of a dead torrent.
+  const deadTorrent = isTorrentRelease(release) && release.seeders === 0
   return deadTorrent ? tier + 3 : tier
 }
 
@@ -354,12 +389,17 @@ export function scoreRelease(release: Release, opts: ScoreOptions = {}): number 
   let score = 0
   const torrent = isTorrentRelease(release)
 
-  // Language order Hindi > English > original (user, 2026-12-30)
-  // is enforced as a tier in rankReleases; bonuses keep the same
-  // order inside fallback scoring.
-  if (isHindi(release, opts.title)) score += 40
-  else if (isEnglish(release, opts.title)) score += 15
-  else if (
+  // Language order defaults to Hindi > English > Original; when
+  // preferredLanguage is English, English > Hindi > Original.
+  const prefEn = /^(en|english)$/i.test((opts.preferredLanguage ?? '').trim())
+  if (prefEn) {
+    if (isEnglish(release, opts.title)) score += 40
+    else if (isHindi(release, opts.title)) score += 15
+  } else if (isHindi(release, opts.title)) {
+    score += 40
+  } else if (isEnglish(release, opts.title)) {
+    score += 15
+  } else if (
     opts.preferredLanguage &&
     (release.language ?? '').toLowerCase().includes(opts.preferredLanguage.toLowerCase())
   ) {
@@ -410,13 +450,14 @@ export function scoreRelease(release: Release, opts: ScoreOptions = {}): number 
   if (torrent) {
     // Smooth seeder scale (B, user 2026-12-29): few-seeder reasonable
     // files are no longer buried by a cliff.
-    const seeders = release.seeders ?? 0
+    const seeders = release.seeders ?? -1 // unknown != dead
     if (seeders >= 100) score += 18
     else if (seeders >= 30) score += 14
     else if (seeders >= 10) score += 10
     else if (seeders >= 5) score += 4
     else if (seeders > 0) score -= 18 // weak torrent: stalls, never Best over direct
-    else score -= 14 // dead torrent — never the smart pick
+    else if (seeders === 0) score -= 25 // dead torrent
+    else score -= 8 // unknown seeders: unverified, not dead
     if (opts.forDownload) score -= 45 // direct files win downloads
   } else {
     score += 6 // direct stream: starts instantly
@@ -480,25 +521,41 @@ export function rankReleases(releases: Release[], opts: ScoreOptions = {}): Rank
   // class when it is clearly better: >=2 quality ranks above the
   // best direct copy in its language tier, healthy seeders, sane
   // size-per-hour — or when it is the only option in the tier.
+  const tierOf = (r: Release) => languageTier(r, opts.title, opts.preferredLanguage)
   const bestDirectQ = new Map<number, number>()
   for (const r of pool) {
     if (isTorrentRelease(r)) continue
-    const t = languageTier(r, opts.title)
+    const t = tierOf(r)
     bestDirectQ.set(t, Math.max(bestDirectQ.get(t) ?? 0, qualityRank(r.quality)))
   }
+  const healthyTorrentTier = new Set<number>()
+  for (const r of pool) {
+    if (isTorrentRelease(r) && (r.seeders ?? 0) >= 20) healthyTorrentTier.add(tierOf(r))
+  }
   const playClass = (r: Release): number => {
-    if (!isTorrentRelease(r)) return 0
-    const seeders = r.seeders ?? 0
-    if (seeders <= 0) return 3
-    const directQ = bestDirectQ.get(languageTier(r, opts.title))
+    if (!isTorrentRelease(r)) {
+      // Bloated direct (>4 GB/h) loses class to healthy torrent same tier.
+      return gbPerHour(r, opts) > 4 && healthyTorrentTier.has(tierOf(r)) ? 1 : 0
+    }
+    if (r.seeders === 0) return 3
+    const seeders = r.seeders ?? -1
+    if (seeders < 0) return 2 // unknown seeders
+    const directQ = bestDirectQ.get(tierOf(r))
+    const gph = gbPerHour(r, opts)
     const clearlyBetter =
       directQ !== undefined &&
       qualityRank(r.quality) >= directQ + 2 &&
       seeders >= 30 &&
-      gbPerHour(r, opts) <= 3
+      gph > 0 &&
+      gph <= 3
     if (clearlyBetter) return 0
     return seeders >= 10 ? 1 : 2
   }
+  const tieGph = (r: Release): number => {
+    const g = gbPerHour(r, opts)
+    return g > 0 ? g : Number.POSITIVE_INFINITY
+  }
+  const tieKey = (r: Release): string => `${r.provider}:${r.filename}:${r.size_bytes ?? 0}`
   const ranked = pool
     .map((release) => ({
       release,
@@ -509,9 +566,12 @@ export function rankReleases(releases: Release[], opts: ScoreOptions = {}): Rank
     }))
     .sort(
       (a, b) =>
-        languageTier(a.release, opts.title) - languageTier(b.release, opts.title) ||
+        tierOf(a.release) - tierOf(b.release) ||
         a.playClass - b.playClass ||
-        b.score - a.score,
+        Number(isCamRelease(a.release)) - Number(isCamRelease(b.release)) ||
+        b.score - a.score ||
+        tieGph(a.release) - tieGph(b.release) ||
+        tieKey(a.release).localeCompare(tieKey(b.release)),
     )
   if (ranked.length > 0) ranked[0].isBest = true
   return ranked
@@ -522,25 +582,22 @@ export function bestRelease(releases: Release[], opts: ScoreOptions = {}): Relea
 }
 
 /**
- * Fallback order after a source fails (user, 2026-12-30): Hindi >
- * English > original, and inside each language tier direct copies
- * before Torrentio (later option — delay/problems), same provider
- * first among equals (fresh mirror / another copy from the
- * provider he picked). Never silently drop from Hindi to a
- * Japanese torrent while a Hindi copy exists, and a failed
- * torrent never falls back to another torrent while a near-equal
- * direct copy exists. Backend already re-probes every mirror of
- * the failed release before this chain runs.
+ * Fallback order after a source fails (user, 2026-12-30): preferred
+ * language tier first (default Hindi > English > Original), and
+ * inside each language tier direct copies before Torrentio (later
+ * option — delay/problems), same provider first among equals.
  */
 export function fallbackCandidates(
   releases: Release[],
   failed: Release,
   opts: ScoreOptions = {},
 ): RankedRelease[] {
+  const tierOf = (r: Release) => languageTier(r, opts.title, opts.preferredLanguage)
   const sorted = rankReleases(releases, opts).sort(
     (a, b) =>
-      languageTier(a.release, opts.title) - languageTier(b.release, opts.title) ||
+      tierOf(a.release) - tierOf(b.release) ||
       a.playClass - b.playClass ||
+      Number(isCamRelease(a.release)) - Number(isCamRelease(b.release)) ||
       Number(b.release.provider === failed.provider) -
         Number(a.release.provider === failed.provider) ||
       b.score - a.score,
@@ -551,16 +608,13 @@ export function fallbackCandidates(
   const same = sorted.filter((r) => r.release.provider === failed.provider)
   const others = sorted.filter((r) => r.release.provider !== failed.provider)
   if (same.length <= 2 || others.length === 0) return sorted
-  const head = sorted.filter(
-    (r) => languageTier(r.release, opts.title) === languageTier(sorted[0].release, opts.title),
-  )
+  const headTier = tierOf(sorted[0].release)
+  const head = sorted.filter((r) => tierOf(r.release) === headTier)
   const headSame = head.filter((r) => r.release.provider === failed.provider)
   if (headSame.length <= 2) return sorted
   const deferred = headSame.slice(2)
   const kept = sorted.filter((r) => !deferred.includes(r))
-  const insertAt = kept.findIndex(
-    (r) => languageTier(r.release, opts.title) > languageTier(sorted[0].release, opts.title),
-  )
+  const insertAt = kept.findIndex((r) => tierOf(r.release) > headTier)
   if (insertAt === -1) return [...kept, ...deferred]
   return [...kept.slice(0, insertAt), ...deferred, ...kept.slice(insertAt)]
 }

@@ -77,6 +77,8 @@ pub struct Config {
     /// preview-only / no-streams title is retried on the next provider in
     /// the §2 order instead of dead-ending. Default ON.
     pub auto_switch: bool,
+    #[serde(default = "default_true")]
+    pub treat_5g_as_unlimited: bool,
     /// Per-title provider pins ("Always use X for this title"), keyed by
     /// normalised title + year + type — see `providers::matcher::pin_key`.
     /// A pin is a preference, not a lock: if the pinned provider has no
@@ -143,6 +145,7 @@ impl Default for Config {
             volume_boost_pct: 100,
             builtin_player_custom: String::new(),
             auto_switch: true,
+            treat_5g_as_unlimited: true,
             provider_pins: HashMap::new(),
             tmdb_api_key: None,
             wyzie_api_key: None,
@@ -433,7 +436,13 @@ pub fn update<F: FnOnce(&mut Config)>(f: F) -> Config {
     cfg
 }
 
+// Seeding reads, mutates and rewrites addons_config.json. Concurrent
+// first-run source walks must not overwrite another walk's seeded entries.
+static ADDONS_IO_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
 pub fn load_addons() -> Vec<InstalledAddon> {
+    let _guard = ADDONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = if let Some(path) = addons_path() {
         if path.exists() {
             match std::fs::read_to_string(&path) {
@@ -461,7 +470,7 @@ pub fn load_addons() -> Vec<InstalledAddon> {
 
     if !list.iter().any(|a| a.is_core()) {
         list.insert(0, InstalledAddon::cinemeta_default());
-        save_addons(&list);
+        save_addons_unlocked(&list);
     } else {
         for a in &mut list {
             if a.is_core() {
@@ -558,7 +567,7 @@ pub fn load_addons() -> Vec<InstalledAddon> {
         });
     }
     if changed {
-        save_addons(&list);
+        save_addons_unlocked(&list);
     }
     list
 }
@@ -573,6 +582,11 @@ fn addon_url_key(manifest_url: &str) -> String {
 }
 
 pub fn save_addons(addons: &[InstalledAddon]) {
+    let _guard = ADDONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_addons_unlocked(addons);
+}
+
+fn save_addons_unlocked(addons: &[InstalledAddon]) {
     let Some(path) = addons_path() else {
         return;
     };

@@ -160,8 +160,8 @@ pub fn parse_releases(
     episode: usize,
 ) -> Result<Vec<Release>, FourKHdHubError> {
     let document = Html::parse_document(html);
-    let page_language =
-        find_metadata(&document, "Audios:").and_then(|value| normalize_language_label(&value));
+    // Page-level "Audios:" spans multiple variants and is not evidence
+    // that *this file* contains every listed dub.
     let mut grouped: HashMap<String, Release> = HashMap::new();
 
     // Episode items carry exact SxxExx files; season-pack folders
@@ -253,7 +253,7 @@ pub fn parse_releases(
                 provider: ProviderKind::FourKHdHub,
                 quality: detect_quality(&filename),
                 codec: detect_codec(&filename),
-                language: detect_language(&filename).or_else(|| page_language.clone()),
+                language: detect_language(&filename),
                 // Pack size is the whole season, never episode size.
                 size_bytes: if pack {
                     None
@@ -454,36 +454,72 @@ fn parse_season_episode(value: &str) -> Option<(usize, usize)> {
     None
 }
 
+fn has_token(lower: &str, token: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(token) {
+        let at = start + pos;
+        let prev_ok = at == 0
+            || lower[..at]
+                .chars()
+                .last()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let end = at + token.len();
+        let next_ok = end >= lower.len()
+            || lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = at + token.len().max(1);
+    }
+    false
+}
+
 fn detect_quality(value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
-    if lower.contains("2160p")
-        || lower.contains("2160")
-        || lower.contains("4k")
-        || lower.contains("uhd")
-    {
-        Some("2160p".to_string())
-    } else if lower.contains("1080p") || lower.contains("1080") || lower.contains("fhd") {
-        Some("1080p".to_string())
-    } else if lower.contains("720p") || lower.contains("720") || lower.contains("hd") {
-        Some("720p".to_string())
-    } else if lower.contains("480p") || lower.contains("480") || lower.contains("sd") {
-        Some("480p".to_string())
-    } else {
-        None
+    // Explicit pixel heights first: "1080p UHD ... (PSA-4kHDHub).mkv"
+    // must be 1080p, never falsely promoted to 2160p by "4k" in the
+    // release-group tag or "UHD" describing the master source.
+    for (tokens, label) in [
+        (&["4320p", "8k"][..], "4320p"),
+        (&["2160p"][..], "2160p"),
+        (&["1440p"][..], "1440p"),
+        (&["1080p", "fhd", "fullhd"][..], "1080p"),
+        (&["720p"][..], "720p"),
+        (&["576p"][..], "576p"),
+        (&["480p"][..], "480p"),
+        (&["360p"][..], "360p"),
+    ] {
+        if tokens.iter().any(|t| has_token(&lower, t)) {
+            return Some(label.to_string());
+        }
     }
+    for (tokens, label) in [
+        (&["2160", "4k", "uhd"][..], "2160p"),
+        (&["1080"][..], "1080p"),
+        (&["720", "hd"][..], "720p"),
+        (&["480", "sd"][..], "480p"),
+    ] {
+        if tokens.iter().any(|t| has_token(&lower, t)) {
+            return Some(label.to_string());
+        }
+    }
+    None
 }
 
 fn detect_codec(value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
-    if lower.contains("av1") {
+    if has_token(&lower, "av1") {
         Some("AV1".into())
-    } else if lower.contains("h.265") || lower.contains("h265") || lower.contains("x265") {
+    } else if has_token(&lower, "h.265") || has_token(&lower, "h265") || has_token(&lower, "x265") {
         Some("H.265".into())
-    } else if lower.contains("hevc") {
+    } else if has_token(&lower, "hevc") {
         Some("HEVC".into())
-    } else if lower.contains("h.264") || lower.contains("h264") || lower.contains("x264") {
+    } else if has_token(&lower, "h.264") || has_token(&lower, "h264") || has_token(&lower, "x264") {
         Some("H.264".into())
-    } else if lower.contains("remux") {
+    } else if has_token(&lower, "remux") {
         Some("REMUX".into())
     } else {
         None
@@ -497,6 +533,7 @@ fn detect_language(value: &str) -> Option<String> {
     crate::providers::language::detect_language_label(value, false, ", ")
 }
 
+#[cfg(test)]
 fn normalize_language_label(value: &str) -> Option<String> {
     if let Some(detected) = detect_language(value) {
         return Some(detected);
@@ -673,4 +710,13 @@ mod tests {
         assert_eq!(detect_quality("Old.Show.480p.SD").as_deref(), Some("480p"));
         assert_eq!(detect_quality("Unknown.Release.Title"), None);
     }
+    #[test]
+    fn page_audio_is_not_a_track_on_every_file() {
+        let html = r#"<div class="metadata-item"><span class="metadata-label">Audios:</span><span class="metadata-value">Hindi, Japanese</span></div>
+        <div class="download-item"><div class="file-title">Show 1080p WEB-DL.mkv</div><a href="https://example.com/file">Direct</a></div>"#;
+        let releases = super::parse_releases(html, 0, 0).unwrap();
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].language, None);
+    }
+
 }

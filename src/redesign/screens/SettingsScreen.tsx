@@ -40,6 +40,7 @@ interface SettingsScreenProps {
     activeProvider: string,
     autoSwitch: boolean,
     providerToggles?: Record<string, boolean>,
+    treat5gAsUnlimited?: boolean,
   ) => void
   playerPrefs: PlayerPrefs | null
   onSavePlayerPrefs: (prefs: PlayerPrefs) => void
@@ -325,7 +326,7 @@ export function SettingsScreen({
                     )
                   })}
                 </div>
-                {(['moviesdrive', 'hdhub4u', 'bollyflix', 'uhdmovies'] as const).map((p) => (
+                {(['moviebox', 'fourkhdhub', 'dramachi', 'moviesdrive', 'hdhub4u', 'bollyflix', 'uhdmovies', 'addons'] as const).map((p) => (
                   <label
                     key={p}
                     className="flex items-center justify-between gap-3 pt-2 border-t border-white/[0.06]"
@@ -356,6 +357,18 @@ export function SettingsScreen({
                     type="checkbox"
                     checked={settings.auto_switch}
                     onChange={(e) => onSaveSettings(settings.active_provider, e.target.checked)}
+                    className="w-5 h-5 accent-white"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-3 pt-2 border-t border-white/[0.06]">
+                  <div>
+                    <p className="text-sm text-zinc-100">Treat 5G as unlimited</p>
+                    <p className="text-xs text-zinc-400">5G works like Wi-Fi for upgrades & warnings</p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.treat_5g_as_unlimited ?? true}
+                    onChange={(e) => onSaveSettings(settings.active_provider, settings.auto_switch, settings.provider_toggles, e.target.checked)}
                     className="w-5 h-5 accent-white"
                   />
                 </label>

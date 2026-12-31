@@ -111,6 +111,10 @@ export interface AlternativesResult {
   checked: ProviderKind[]
   /** Providers that errored/timed out — "couldn't check", not "none". */
   unreachable: ProviderKind[]
+  /** Verbatim error reasons keyed by provider cache key. */
+  provider_errors?: Record<string, string>
+  /** Partial errors from individual Stremio addons when another addon answered. */
+  addon_errors?: string[]
 }
 
 export interface SwitchCandidate {
@@ -212,6 +216,7 @@ export interface UiSettings {
   /** Automatic provider switching (design Part 3 §5). Defaults to true. */
   auto_switch: boolean
   provider_toggles?: Record<string, boolean>
+  treat_5g_as_unlimited?: boolean
 }
 
 // --- In-app updates (Android first) -------------------------------------
@@ -306,6 +311,17 @@ export async function getEpisodeStreams(
     year: opts.year ?? null,
     mediaType: opts.mediaType ?? null,
     autoSwitch: opts.autoSwitch ?? null,
+  })
+}
+
+export async function fetchSubtitles(
+  provider: string, id: string, season: number, episode: number,
+  siblingIds: string[] = [],
+  opts: { title?: string | null; year?: string | null; mediaType?: string | null } = {},
+): Promise<SubtitleOption[]> {
+  return invoke<SubtitleOption[]>('fetch_subtitles', {
+    provider, id, season, episode, siblingIds,
+    title: opts.title ?? null, year: opts.year ?? null, mediaType: opts.mediaType ?? null,
   })
 }
 
@@ -613,6 +629,7 @@ export async function saveSettings(
   downloadDir?: string,
   autoSwitch?: boolean,
   providerToggles?: Record<string, boolean>,
+  treat5gAsUnlimited?: boolean,
 ): Promise<void> {
   return invoke<void>('save_settings', {
     defaultPlayer,
@@ -620,6 +637,7 @@ export async function saveSettings(
     downloadDir,
     autoSwitch: autoSwitch ?? null,
     providerToggles: providerToggles ?? null,
+    treat5gAsUnlimited: treat5gAsUnlimited ?? null,
   })
 }
 

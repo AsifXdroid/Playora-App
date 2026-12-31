@@ -98,6 +98,10 @@ check('infohash duplicate merges to one row', merged.length === 1)
 check('duplicate mirror survives', merged[0].mirrors.length === 2)
 check('seeders take max', merged[0].seeders === 42)
 check('Hindi label survives dedupe', merged[0].language === 'Hindi')
+check(
+  'direct HTTP mirror promoted ahead of magnet',
+  merged[0].mirrors[0].resolver_url.startsWith('https://'),
+)
 
 const distinct = dedupeReleaseList([
   rel('moviesdrive', 'Show S01E01.mkv', {
