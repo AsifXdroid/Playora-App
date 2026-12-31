@@ -709,10 +709,12 @@ fn empty_streams_response(served_by: ProviderKind, served_id: String) -> Streams
     }
 }
 
-/// Turn a `SwitchOutcome` into the frontend's `StreamsResponse`, fetching
-/// MovieBox subtitles only when MovieBox is still the serving provider.
-/// A switched title gets no subtitles in v1 — the drawer discloses that
-/// instead of hiding it (design §7b).
+/// Turn a `SwitchOutcome` into the frontend's `StreamsResponse`.
+/// MovieBox external captions are fetched whenever the preferred
+/// subject is MovieBox — including after a provider switch, so
+/// subtitles survive the switch (signal-truth phase 1). Same
+/// title/season/episode; a different-cut risk is handled by the
+/// player's duration guard on swap, not by dropping captions.
 async fn streams_response_from_outcome(
     state: &AppState,
     outcome: SwitchOutcome,
@@ -756,13 +758,24 @@ async fn streams_response_from_outcome(
             candidate,
             reason,
             alternatives,
-        } => StreamsResponse {
+        } => {
+            let mut subtitles = Vec::new();
+            if preferred == ProviderKind::MovieBox {
+                if let Ok(caps) = state
+                    .service
+                    .get_ext_captions(preferred_id, "", sibling_ids, season, episode)
+                    .await
+                {
+                    subtitles = caps;
+                }
+            }
+            StreamsResponse {
             releases: candidate
                 .releases
                 .into_iter()
                 .filter(|r| !r.is_preview())
                 .collect(),
-            subtitles: Vec::new(),
+            subtitles,
             served_by: candidate.provider.cache_key().to_string(),
             served_id: Some(candidate.details.id.value),
             switched_from: Some(preferred.cache_key().to_string()),
@@ -770,7 +783,8 @@ async fn streams_response_from_outcome(
             alternatives,
             pending_candidate: None,
             no_provider: None,
-        },
+            }
+        }
         SwitchOutcome::NeedsConfirmation {
             candidate,
             alternatives,
@@ -1234,9 +1248,18 @@ async fn play_media(
             headers = resolved.headers;
             resolved.url
         } else {
+            // Mirror loop (signal-truth phase 1): merged alternate
+            // mirrors are tried in order — first playable http(s)/
+            // local mirror wins, magnets/empties skipped. A dead
+            // first mirror no longer dooms the release at launch;
+            // playback failure still falls back through the pool.
             let mirror = release
                 .mirrors
-                .first()
+                .iter()
+                .find(|m| {
+                    let u = m.resolver_url.trim();
+                    u.starts_with("https://") || u.starts_with("http://") || u.starts_with('/')
+                })
                 .ok_or_else(|| "No playable mirror found for release".to_string())?;
             headers = mirror.headers.clone();
             mirror.resolver_url.clone()
@@ -1290,20 +1313,127 @@ async fn play_media(
         let mut quality_opts: Vec<serde_json::Value> = Vec::new();
         let mut seen_labels: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        // WP/4KHDHub quality rungs (signal-truth phase 1): these
+        // were skipped entirely, so most direct Hindi copies had
+        // no in-player quality menu. Direct-file mirrors enter
+        // as-is; resolver-page mirrors are resolved here, capped
+        // (max 3 missing labels, parallel, 2.5s each) so launch
+        // never waits on a dead host — failures just omit the rung.
+        let mut resolved_rungs: std::collections::HashMap<String, (String, Vec<(String, String)>)> =
+            std::collections::HashMap::new();
         if let Some(all_rels) = req.all_releases.as_ref() {
+            let label_of = |rel: &Release| -> String {
+                rel.quality
+                    .clone()
+                    .filter(|q| !q.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        let h = rel.resolution_u64();
+                        if h > 0 { format!("{h}p") } else { "Auto".to_string() }
+                    })
+            };
+            let direct_labels: std::collections::HashSet<String> = all_rels
+                .iter()
+                .filter(|r| {
+                    !r.is_torrent()
+                        && r.mirrors.iter().any(|m| {
+                            m.direct_file
+                                && (m.resolver_url.starts_with("https://")
+                                    || m.resolver_url.starts_with("http://"))
+                        })
+                })
+                .map(|r| label_of(r))
+                .collect();
+            let mut to_resolve: Vec<Release> = Vec::new();
+            let mut queued: std::collections::HashSet<String> = std::collections::HashSet::new();
             for rel in all_rels {
-                if rel.provider == ProviderKind::FourKHdHub || rel.provider.is_wp_index() {
+                if !(rel.provider == ProviderKind::FourKHdHub || rel.provider.is_wp_index())
+                    || rel.is_torrent()
+                    || rel.is_preview()
+                {
                     continue;
                 }
+                let label = label_of(rel);
+                if direct_labels.contains(&label) || !queued.insert(label) {
+                    continue;
+                }
+                to_resolve.push(rel.clone());
+                if to_resolve.len() >= 3 {
+                    break;
+                }
+            }
+            let futs = to_resolve.into_iter().map(|rel| {
+                let label = label_of(&rel);
+                let fourk = state.service.fourk_client.clone();
+                let wp = state.service.wp_client(rel.provider).cloned();
+                async move {
+                    let resolved = tokio::time::timeout(
+                        std::time::Duration::from_millis(2500),
+                        async {
+                            if rel.provider == ProviderKind::FourKHdHub {
+                                match fourk {
+                                    Some(c) => c
+                                        .resolve_release(&rel, ResolutionIntent::Playback)
+                                        .await
+                                        .ok(),
+                                    None => None,
+                                }
+                            } else {
+                                match wp {
+                                    Some(c) => c
+                                        .resolve_release(&rel, ResolutionIntent::Playback)
+                                        .await
+                                        .ok(),
+                                    None => None,
+                                }
+                            }
+                        },
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    resolved.map(|r| (label, r.url, r.headers))
+                }
+            });
+            for item in futures::future::join_all(futs).await.into_iter().flatten() {
+                resolved_rungs.insert(item.0, (item.1, item.2));
+            }
+        }
+        if let Some(all_rels) = req.all_releases.as_ref() {
+            for rel in all_rels {
                 // Magnets must never reach ExoPlayer — not as the played
                 // stream and not as a quality option either.
                 if rel.is_torrent() {
                     continue;
                 }
-                let Some(mirror) = rel.mirrors.first() else {
-                    continue;
-                };
-                let r_url = mirror.resolver_url.clone();
+                let needs_resolve =
+                    rel.provider == ProviderKind::FourKHdHub || rel.provider.is_wp_index();
+                let direct_mirror = rel.mirrors.iter().find(|m| {
+                    let u = m.resolver_url.trim();
+                    (u.starts_with("https://") || u.starts_with("http://") || u.starts_with('/'))
+                        && (!needs_resolve || m.direct_file)
+                });
+                let (r_url, r_headers_owned): (String, Vec<(String, String)>) =
+                    match direct_mirror {
+                        Some(mirror) => (mirror.resolver_url.clone(), mirror.headers.clone()),
+                        None => {
+                            let label = rel
+                                .quality
+                                .clone()
+                                .filter(|q| !q.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    let h = rel.resolution_u64();
+                                    if h > 0 {
+                                        format!("{h}p")
+                                    } else {
+                                        "Auto".to_string()
+                                    }
+                                });
+                            match resolved_rungs.get(&label) {
+                                Some((url, hdrs)) => (url.clone(), hdrs.clone()),
+                                None => continue,
+                            }
+                        }
+                    };
                 let base_label = rel
                     .quality
                     .clone()
@@ -1329,7 +1459,7 @@ async fn play_media(
                 if !seen_labels.insert(label.clone()) {
                     continue;
                 }
-                let r_headers = &mirror.headers;
+                let r_headers = &r_headers_owned;
                 let r_local = r_url.starts_with('/');
                 let r_proxy_url = if !r_local && !r_headers.is_empty() {
                     let proxy = {
