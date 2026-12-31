@@ -491,6 +491,7 @@ function preparingLabel(rel: Release | null | undefined): string {
   if (rel.provider === 'fourkhdhub') return 'Checking 4KHDHub mirrors…'
   if (rel.provider === 'moviesdrive') return 'Checking MoviesDrive mirrors…'
   if (rel.provider === 'hdhub4u') return 'Checking HDHub4U mirrors…'
+  if (rel.provider === 'bollyflix') return 'Checking BollyFlix mirrors…'
   if (rel.provider === 'uhdmovies') return 'Checking UHDMovies mirrors…'
   if (isMagnetUrl(releaseBestUrl(rel))) return 'Finding peers…'
   return 'Preparing…'
@@ -3484,7 +3485,7 @@ function dedupeCatalog(items: CatalogItem[]): CatalogItem[] {
   return out
 }
 
-type SearchSource = 'all' | 'moviebox' | 'fourkhdhub' | 'moviesdrive' | 'hdhub4u' | 'uhdmovies' | 'dramachi' | 'addons'
+type SearchSource = 'all' | 'moviebox' | 'fourkhdhub' | 'moviesdrive' | 'hdhub4u' | 'bollyflix' | 'uhdmovies' | 'dramachi' | 'addons'
 
 const SEARCH_SOURCES: { id: SearchSource; label: string }[] = [
   { id: 'all', label: 'All sources' },
@@ -3492,6 +3493,7 @@ const SEARCH_SOURCES: { id: SearchSource; label: string }[] = [
   { id: 'fourkhdhub', label: '4KHDHub' },
   { id: 'moviesdrive', label: 'MoviesDrive' },
   { id: 'hdhub4u', label: 'HDHub4U' },
+  { id: 'bollyflix', label: 'BollyFlix' },
   { id: 'uhdmovies', label: 'UHDMovies' },
   { id: 'dramachi', label: 'Dramachi' },
   { id: 'addons', label: 'Torrentio / Addons' },
