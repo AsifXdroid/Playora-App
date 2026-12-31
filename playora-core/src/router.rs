@@ -120,6 +120,18 @@ impl SourceRouter {
         }
     }
 
+    /// Release a half-open probe claim without recording an
+    /// outcome: the claiming walk settled (proven-none, preview,
+    /// or an outcome recorded elsewhere). A leaked claim refused
+    /// later walks as unreachable for PROBE_CLAIM_SECS.
+    pub fn release_probe(&self, provider: ProviderKind) {
+        if let Ok(mut guard) = self.stats.lock()
+            && let Some(st) = guard.get_mut(&provider)
+        {
+            st.probe_claimed_until = None;
+        }
+    }
+
     pub fn record_success(&self, provider: ProviderKind, elapsed: Duration) {
         let ms = (elapsed.as_millis() as f64).clamp(25.0, 20_000.0);
         if let Ok(mut guard) = self.stats.lock() {
@@ -440,5 +452,23 @@ mod tests {
         assert!(!router.try_admit(ProviderKind::MoviesDrive));
         router.record_success(ProviderKind::MoviesDrive, Duration::from_millis(200));
         assert!(router.try_admit(ProviderKind::MoviesDrive));
+    }
+
+    #[test]
+    fn release_probe_frees_half_open_claim() {
+        let router = SourceRouter::new();
+        router.record_failure(
+            ProviderKind::BollyFlix,
+            &ProviderError::RateLimited(Some(60)),
+        );
+        {
+            let mut guard = router.stats.lock().unwrap();
+            guard.get_mut(&ProviderKind::BollyFlix).unwrap().open_until =
+                Some(Instant::now() - Duration::from_secs(1));
+        }
+        assert!(router.try_admit(ProviderKind::BollyFlix));
+        assert!(!router.try_admit(ProviderKind::BollyFlix));
+        router.release_probe(ProviderKind::BollyFlix);
+        assert!(router.try_admit(ProviderKind::BollyFlix));
     }
 }
