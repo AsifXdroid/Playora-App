@@ -321,7 +321,7 @@ export function SettingsScreen({
                     )
                   })}
                 </div>
-                {(['moviesdrive', 'hdhub4u', 'uhdmovies'] as const).map((p) => (
+                {(['moviesdrive', 'hdhub4u', 'bollyflix', 'uhdmovies'] as const).map((p) => (
                   <label
                     key={p}
                     className="flex items-center justify-between gap-3 pt-2 border-t border-white/[0.06]"
