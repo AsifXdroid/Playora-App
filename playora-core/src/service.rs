@@ -315,7 +315,7 @@ struct MatchCacheEntry {
 }
 
 /// Per-provider timeouts (design §7d) and the overall switch budget.
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(6);
 const DETAILS_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAMS_TIMEOUT: Duration = Duration::from_secs(8);
 const SWITCH_BUDGET: Duration = Duration::from_secs(12);
@@ -339,10 +339,10 @@ const ALIAS_REFRESH_TIMEOUT: Duration = Duration::from_secs(7);
 /// Longest `find_alternatives` waits for late aliases to retry
 /// providers that missed with the known names. Providers start
 /// immediately; this only bounds the retry decision.
-const ALIAS_WAIT_CAP: Duration = Duration::from_secs(5);
+const ALIAS_WAIT_CAP: Duration = Duration::from_millis(3500);
 /// Longest the addons path waits for alias/ID resolution before
 /// falling back to a plain provider search with known names.
-const ADDON_ALIAS_GRACE: Duration = Duration::from_secs(4);
+const ADDON_ALIAS_GRACE: Duration = Duration::from_millis(2500);
 
 fn alias_ttl(name_count: usize) -> Duration {
     if name_count > 1 {
@@ -400,7 +400,12 @@ fn variant_batches(base: &[String], season_variants: &[String]) -> (Vec<String>,
     let mut first: Vec<String> = Vec::new();
     let mut rest: Vec<String> = Vec::new();
     for (i, variant) in base.iter().enumerate() {
-        if i == 0 || (season_variants.is_empty() && i == 1) {
+        // Mobile contention (2026-12-31): 8 providers x 2-3
+        // variant searches in parallel saturated slow 4G and
+        // every search timed out together. Batch 1 is the title
+        // only (+ one season-pack name); aliases are batch 2,
+        // searched only while the pool lacks a Hindi auto hit.
+        if i == 0 {
             first.push(variant.clone());
         } else {
             rest.push(variant.clone());
@@ -413,7 +418,7 @@ fn variant_batches(base: &[String], season_variants: &[String]) -> (Vec<String>,
         if first.contains(variant) || rest.contains(variant) {
             continue;
         }
-        if i < 2 {
+        if i < 1 {
             first.push(variant.clone());
         } else {
             rest.push(variant.clone());
@@ -2730,6 +2735,16 @@ impl PlayoraService {
             if batch.is_empty() || (batch_idx == 1 && !needs_batch2(&candidates)) {
                 continue;
             }
+            // Reserve budget for details+streams trials: batch 2
+            // alias hunting must not starve a known listing into
+            // couldn't-check (2026-12-31).
+            if batch_idx == 1
+                && !candidates.is_empty()
+                && deadline.checked_duration_since(Instant::now())
+                    .is_none_or(|r| r < Duration::from_secs(9))
+            {
+                break;
+            }
             let Some(cap) = capped_timeout(SEARCH_TIMEOUT, deadline) else {
                 if first_err.is_none() {
                     first_err = Some(budget_err());
@@ -2821,14 +2836,20 @@ impl PlayoraService {
                     ProviderError::Network(format!("{} search failed", provider.label()))
                 }));
             }
-            if !any_search_ok || first_err.is_some() {
-                // Any variant failed/timed out: the provider was not
-                // fully checked, so this is unreachable, NOT absent.
-                // Partial failure must never negative-cache as none —
-                // that made sources flap for 15 minutes.
+            if !any_search_ok {
                 return Err(first_err.unwrap_or_else(|| {
                     ProviderError::Network(format!("{} search failed", provider.label()))
                 }));
+            }
+            if first_err.is_some() {
+                // One variant answered empty, another timed out on
+                // slow mobile data: the provider WAS checked with
+                // the known names. Proven-none for the sheet, but
+                // never negative-cached (partial check) and never
+                // dead-marking (alias/dead gates handle that).
+                // One poisoned variant used to flip every provider
+                // to couldn't-check (2026-12-31).
+                return Ok(ProviderAttempt::ProvenNone);
             }
             // Title-level no-match — the one case the negative
             // cache records, and only when the name set is final.
@@ -2862,6 +2883,16 @@ impl PlayoraService {
         let mut saw_mapping_unknown = false;
         let mut first_trial_err: Option<ProviderError> = None;
         for (confidence, hit) in candidates.into_iter().take(3) {
+            // A playable/preview pool already in hand beats one
+            // more trial that would eat the remaining budget and
+            // turn a found copy into couldn't-check.
+            if (base_candidate.is_some() || preview_candidate.is_some())
+                && deadline
+                    .checked_duration_since(Instant::now())
+                    .is_none_or(|r| r < Duration::from_secs(6))
+            {
+                break;
+            }
             // The learned subject was already stream-fetched
             // above; re-trying it wastes the bounded trial slots
             // that should go to sibling listings.
@@ -3454,7 +3485,15 @@ impl PlayoraService {
         enabled: &[ProviderKind],
         allow_dead_verdict: bool,
     ) -> AlternativesResult {
-        let deadline = Instant::now() + ALTERNATIVES_BUDGET;
+        // Retry subsets get a shorter budget: a full 20 s per
+        // retry round left the sheet in couldn't-check for a
+        // minute on mobile data (2026-12-31).
+        let budget = if enabled.len() <= 3 {
+            Duration::from_secs(14)
+        } else {
+            ALTERNATIVES_BUDGET
+        };
+        let deadline = Instant::now() + budget;
         let is_series = media_type == MediaType::Series || season > 0 || episode > 0;
         let alias_key = match_cache_key(title, year, media_type);
         let fresh_aliases = match self.alias_cached(&alias_key) {
@@ -3528,10 +3567,18 @@ impl PlayoraService {
                       provider: ProviderKind,
                       alt: Vec<String>,
                       is_retry: bool,
-                      store_negative: bool| {
+                      store_negative: bool,
+                      delay: Duration| {
             let svc = self.clone();
             let title_owned = title.to_string();
             futs.push(async move {
+                // Stagger (2026-12-31): priority providers get the
+                // slow link first; the rest start 2.5 s later
+                // instead of 8 providers x variants all timing
+                // out together. Deadline still binds the sleep.
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 // Addons always via crosswalk-ID path (§2): the
                 // plain title search missed Torrentio streams for
                 // known IMDb/Kitsu IDs in the sheet.
@@ -3573,12 +3620,21 @@ impl PlayoraService {
         let mut pending: Vec<ProviderKind> = Vec::new();
         for provider in &providers {
             pending.push(*provider);
+            let priority = matches!(
+                provider,
+                ProviderKind::MovieBox | ProviderKind::MoviesDrive | ProviderKind::BollyFlix
+            ) || (media_type == MediaType::Anime && *provider == ProviderKind::Dramachi);
             launch(
                 &mut futs,
                 *provider,
                 first_alt.clone(),
                 false,
                 alias_completed,
+                if priority {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(2500)
+                },
             );
         }
         // Alias enrichment in parallel; only awaited while some
@@ -3627,6 +3683,18 @@ impl PlayoraService {
                     if let Some(pos) = pending.iter().position(|p| *p == provider) {
                         pending.remove(pos);
                     }
+                    // Health: a final error records once per walk
+                    // (search failures recorded nowhere before, so
+                    // breakers never learned); the half-open probe
+                    // claim is always released on settle — a leaked
+                    // claim refused the next walks as unreachable
+                    // for 25 s (2026-12-31).
+                    if is_retry || alias_final {
+                        if let Ok(Err(e)) = &res {
+                            self.router.record_failure(provider, e);
+                        }
+                    }
+                    self.router.release_probe(provider);
                     match res {
                         Ok(Ok(ProviderAttempt::Candidate(mut cand))) => {
                             cand.releases.retain(|r| !r.is_preview());
@@ -3641,7 +3709,7 @@ impl PlayoraService {
                                 // retry too: proven no full copy.
                             } else if let Some(alt) = &retry_alt {
                                 pending.push(provider);
-                                launch(&mut futs, provider, alt.clone(), true, true);
+                                launch(&mut futs, provider, alt.clone(), true, true, Duration::ZERO);
                             } else if alias_final {
                                 // Preview-only with final names.
                             } else {
@@ -3653,7 +3721,7 @@ impl PlayoraService {
                                 // Proven no-match with final names.
                             } else if let Some(alt) = &retry_alt {
                                 pending.push(provider);
-                                launch(&mut futs, provider, alt.clone(), true, true);
+                                launch(&mut futs, provider, alt.clone(), true, true, Duration::ZERO);
                             } else if alias_final {
                                 // Proven no-match with final names.
                             } else {
@@ -3668,7 +3736,7 @@ impl PlayoraService {
                                 unreachable.push(provider);
                             } else if let Some(alt) = &retry_alt {
                                 pending.push(provider);
-                                launch(&mut futs, provider, alt.clone(), true, true);
+                                launch(&mut futs, provider, alt.clone(), true, true, Duration::ZERO);
                             } else if alias_final {
                                 unreachable.push(provider);
                             } else {
@@ -3694,7 +3762,7 @@ impl PlayoraService {
                                 .chain(missed_preview.drain(..))
                             {
                                 pending.push(provider);
-                                launch(&mut futs, provider, alt.clone(), true, true);
+                                launch(&mut futs, provider, alt.clone(), true, true, Duration::ZERO);
                             }
                         } else if has_new {
                             // New names exist but no budget to retry:
@@ -3730,11 +3798,13 @@ impl PlayoraService {
             }
         }
         if !alias_final {
-            for provider in missed_none
-                .into_iter()
-                .chain(missed_err)
-                .chain(missed_preview)
-            {
+            // Providers that ANSWERED none/preview with the known
+            // names were checked: sheet shows no-source, but no
+            // negative cache and no dead verdict (both gated on
+            // alias_final above). Only errors are couldn't-check.
+            // Slow metadata used to flip every answered provider
+            // to unreachable (2026-12-31, unreleased 2026 titles).
+            for provider in missed_err {
                 if !unreachable.contains(&provider) {
                     unreachable.push(provider);
                 }
@@ -4864,10 +4934,10 @@ mod tests {
         let (first, rest) = variant_batches(&base, &season);
         assert_eq!(first, vec!["black clover", "black clover season 2"]);
         assert_eq!(rest, vec!["burakku kuroba", "bc"]);
-        // Movies: title + first alt first, rest after.
+        // Movies: title only first (mobile contention), alts after.
         let (first, rest) = variant_batches(&base, &[]);
-        assert_eq!(first, vec!["black clover", "burakku kuroba"]);
-        assert_eq!(rest, vec!["bc"]);
+        assert_eq!(first, vec!["black clover"]);
+        assert_eq!(rest, vec!["burakku kuroba", "bc"]);
     }
 
     #[test]
@@ -5234,14 +5304,7 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         let (first, rest) = variant_batches(&base, &season);
-        assert_eq!(
-            first,
-            vec![
-                "black clover",
-                "black clover season 2",
-                "burakku kuroba season 2"
-            ]
-        );
+        assert_eq!(first, vec!["black clover", "black clover season 2"]);
         assert!(rest.iter().any(|v| v == "bc season 2"));
         assert!(rest.iter().any(|v| v == "burakku kuroba"));
     }
