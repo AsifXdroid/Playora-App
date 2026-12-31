@@ -15,13 +15,14 @@ import { Captions, Check, ChevronDown, Download, Loader2, Star, Users } from 'lu
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { formatBytes, type ProviderKind, type Release } from '../../api/moviebox'
 import { dedupeReleaseList } from '../releaseIdentity'
-import { preferredLanguageLabel, rankReleases, type RankedRelease, type ScoreOptions } from '../smartPick'
+import { audioLanguages, preferredLanguageLabel, rankReleases, type RankedRelease, type ScoreOptions } from '../smartPick'
 import { providerLabel } from '../types'
 
 export interface ProviderGroup {
   provider: ProviderKind
   releases: Release[]
   state: 'checking' | 'found' | 'none' | 'unreachable'
+  error?: string
 }
 
 const FOLD_AT = 6
@@ -41,8 +42,11 @@ function qualityLabel(rel: Release): string {
 
 /** The one language shown (user rule, 2026-12-30): Hindi if
  *  present, else English, else Original. No multi/dual labels. */
-function languagesOf(rel: Release, title?: string | null): string[] {
-  return [preferredLanguageLabel(rel, title)]
+function languagesOf(rel: Release, title?: string | null, pinned = false): string[] {
+  // Pinned/simple row: selected language only. Dropdown rows: both chips.
+  return pinned
+    ? [preferredLanguageLabel(rel, title)]
+    : audioLanguages(rel, title)
 }
 
 /** Best language present in the group, one chip only. */
@@ -193,7 +197,7 @@ export function SourceFolding({
         : best !== null && rowKey(best) === rowKey(rel)
     const isBestRow = pinned || (best !== null && rowKey(rel) === rowKey(best))
     const quality = qualityLabel(rel)
-    const languages = languagesOf(rel, scoreOpts?.title)
+    const languages = languagesOf(rel, scoreOpts?.title, pinned)
     const size = rel.size_bytes ? formatBytes(rel.size_bytes) : null
     // Inside an unfolded group the header already names the provider
     // (and Torrentio = torrent), so rows don't repeat it — the space
@@ -271,12 +275,6 @@ export function SourceFolding({
               {languages.length > 2 && (
                 <span className="text-[11px] font-semibold text-zinc-300">
                   +{languages.length - 2}
-                </span>
-              )}
-              {captionsAvailable && (
-                <span className="h-6 px-2 rounded-full border border-white/25 text-zinc-100 text-[11px] font-semibold flex items-center gap-1 shrink-0">
-                  <Captions className="w-3.5 h-3.5" />
-                  CC
                 </span>
               )}
               {isSel && !isBestRow && (
@@ -359,8 +357,10 @@ export function SourceFolding({
               className="rounded-xl border border-white/[0.05] px-3.5 py-2 flex items-center gap-2 text-[12px]"
             >
               <span className="font-medium text-zinc-400">{providerLabel(g.provider)}</span>
-              <span className="text-zinc-500">
-                {g.state === 'unreachable' ? "Couldn't check" : 'No sources found'}
+              <span className="text-zinc-500 truncate">
+                {g.state === 'unreachable'
+                  ? (g.error ? `Couldn't check · ${g.error}` : "Couldn't check")
+                  : 'No sources found'}
               </span>
             </div>
           )
@@ -390,8 +390,8 @@ export function SourceFolding({
                     <Loader2 className="w-3 h-3 animate-spin" /> Checking…
                   </span>
                 ) : g.state === 'unreachable' && g.ranked.length === 0 ? (
-                  <span className="block text-[11px] text-zinc-400 mt-1">
-                    Couldn't check — try again
+                  <span className="block text-[11px] text-zinc-400 mt-1 truncate">
+                    {g.error ? `Couldn't check · ${g.error}` : "Couldn't check — try again"}
                   </span>
                 ) : g.ranked.length === 0 ? (
                   <span className="block text-[11px] text-zinc-400 mt-1">
@@ -434,8 +434,8 @@ export function SourceFolding({
                 )}
                 {g.state === 'unreachable' && g.ranked.length === 0 && (
                   <p className="py-3 text-center text-xs text-zinc-500">
-                    Couldn't reach {providerLabel(g.provider)} just now. This doesn't mean
-                    it has no source — try again in a bit.
+                    Couldn't reach {providerLabel(g.provider)} just now
+                    {g.error ? ` (${g.error})` : ''}. This doesn't mean it has no source — try again in a bit.
                   </p>
                 )}
                 {g.state === 'none' && g.ranked.length === 0 && (
