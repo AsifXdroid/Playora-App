@@ -42,11 +42,17 @@ function sameRelease(a: Release, b: Release): boolean {
 
 const LANG_RANK = { Hindi: 0, English: 1, Original: 2 } as const
 
+function isHttpMirror(m: SourceMirror): boolean {
+  const u = m.resolver_url.trim().toLowerCase()
+  return m.direct_file !== false && (u.startsWith('http://') || u.startsWith('https://'))
+}
+
 /** Merge a duplicate copy into the kept row: mirrors unioned by
- *  URL, seeders max, better language wins (Hindi > English >
- *  Original, strict — a duplicate's Hindi must survive), missing
- *  fields filled. Provider/filename of the first copy stay. */
-export function mergeReleaseCopy(kept: Release, dup: Release): Release {
+ *  URL (direct HTTP mirrors promoted ahead of magnets so a merged
+ *  direct+torrent copy is treated as direct), seeders max, better
+ *  language wins (Hindi > English > Original, strict — a
+ *  duplicate's Hindi must survive), missing fields filled. */
+export function mergeReleaseCopy(kept: Release, dup: Release, title?: string | null): Release {
   const mirrors: SourceMirror[] = [...(kept.mirrors ?? [])]
   for (const mirror of dup.mirrors ?? []) {
     const i = mirrors.findIndex((m) => m.resolver_url === mirror.resolver_url)
@@ -54,15 +60,19 @@ export function mergeReleaseCopy(kept: Release, dup: Release): Release {
     else if (mirrors[i].headers.length === 0 && mirror.headers.length > 0)
       mirrors[i] = mirror
   }
-  const keptLang = preferredLanguageLabel(kept)
-  const dupLang = preferredLanguageLabel(dup)
+  const directMirrors = mirrors.filter(isHttpMirror)
+  const otherMirrors = mirrors.filter((m) => !isHttpMirror(m))
+  const orderedMirrors = directMirrors.length > 0 ? [...directMirrors, ...otherMirrors] : mirrors
+
+  const keptLang = preferredLanguageLabel(kept, title)
+  const dupLang = preferredLanguageLabel(dup, title)
   const language =
     LANG_RANK[dupLang] < LANG_RANK[keptLang]
       ? (dup.language ?? dupLang)
       : kept.language
   return {
     ...kept,
-    mirrors,
+    mirrors: orderedMirrors,
     language,
     seeders:
       kept.seeders == null
@@ -81,11 +91,11 @@ export function mergeReleaseCopy(kept: Release, dup: Release): Release {
 }
 
 /** Dedupe a release list, merging duplicates into the first copy. */
-export function dedupeReleaseList(releases: Release[]): Release[] {
+export function dedupeReleaseList(releases: Release[], title?: string | null): Release[] {
   const out: Release[] = []
   for (const rel of releases) {
     const i = out.findIndex((x) => sameRelease(x, rel))
-    if (i >= 0) out[i] = mergeReleaseCopy(out[i], rel)
+    if (i >= 0) out[i] = mergeReleaseCopy(out[i], rel, title)
     else out.push(rel)
   }
   return out

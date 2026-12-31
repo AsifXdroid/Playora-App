@@ -59,7 +59,7 @@ export function buildQualityLadders(
     (r) =>
       !isJunkRelease(r, opts) &&
       Boolean(releaseBestUrl(r)?.trim()) &&
-      !(isTorrentRelease(r) && (r.seeders ?? 0) <= 0),
+      !(isTorrentRelease(r) && r.seeders === 0),
   )
   const byLang = new Map<LanguageLabel, LadderRung[]>()
   for (const release of pool) {
