@@ -48,6 +48,7 @@ interface DetailScreenProps {
   alternativesLoading: boolean
   /** Providers that errored/timed out — shown as couldn't-check. */
   alternativesUnreachable: string[]
+  alternativesChecked?: string[]
   selectedSubtitleUrl: string | null
   torrentStatus: TorrentStreamStatus | null
   /** Instant Play feedback: label + source-row key while preparing. */
@@ -88,6 +89,7 @@ export function DetailScreen({
   alternatives,
   alternativesLoading,
   alternativesUnreachable,
+  alternativesChecked = [],
   selectedSubtitleUrl,
   torrentStatus,
   playPreparing,
@@ -143,10 +145,15 @@ export function DetailScreen({
     const all = ['moviebox', 'fourkhdhub', 'moviesdrive', 'hdhub4u', 'bollyflix', 'uhdmovies', 'dramachi', 'addons'] as const
     return all.map((provider) => {
       if (provider === serving) {
+        const servingUnreachable =
+          releases.length === 0 &&
+          !(alternativesChecked.includes(provider) && !alternativesUnreachable.includes(provider)) &&
+          (alternativesUnreachable.includes(provider) ||
+            (streams?.no_provider?.unreachable ?? []).includes(provider))
         return {
           provider,
           releases,
-          state: streamsLoading && releases.length === 0 ? 'checking' : releases.length ? 'found' : 'none',
+          state: streamsLoading && releases.length === 0 ? 'checking' : releases.length ? 'found' : servingUnreachable ? 'unreachable' : 'none',
         } as ProviderGroup
       }
       const alt = alternatives.find((a) => a.provider === provider)
@@ -160,16 +167,17 @@ export function DetailScreen({
         state:
           alternativesLoading || streamsLoading
             ? 'checking'
-            : alternativesUnreachable.includes(provider) ||
+            : (!(alternativesChecked.includes(provider) && !alternativesUnreachable.includes(provider)) &&
+                (alternativesUnreachable.includes(provider) ||
                 (streams?.no_provider?.unreachable ?? []).includes(provider) ||
                 // Unchecked = never actually asked; showing it as
                 // "No sources found" is a fake none (2026-12-30).
-                (streams?.no_provider?.unchecked ?? []).includes(provider)
+                (streams?.no_provider?.unchecked ?? []).includes(provider)))
               ? 'unreachable'
               : 'none',
       } as ProviderGroup
     })
-  }, [streams, releases, alternatives, alternativesLoading, streamsLoading, alternativesUnreachable])
+  }, [streams, releases, alternatives, alternativesLoading, streamsLoading, alternativesUnreachable, alternativesChecked])
   // Clean unavailable state: every provider answered, none has a
   // full-length copy. Not shown on timeouts (unreachable groups) —
   // those keep Play retryable.
@@ -538,7 +546,7 @@ export function DetailScreen({
                 ? switchNote
                 : streamsLoading
                   ? 'Searching…'
-                  : releases.length > 0
+                  : bestRelease
                     ? selectedRelease
                       ? `Your pick ${selectedRelease.quality ?? 'Auto'} · ${providerLabel(selectedRelease.provider)}`
                       : `Best ${bestRelease?.quality ?? 'Auto'} · ${providerLabel(bestRelease?.provider ?? streams?.served_by ?? item.id.provider)}`

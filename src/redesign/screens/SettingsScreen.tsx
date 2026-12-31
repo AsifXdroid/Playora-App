@@ -25,7 +25,9 @@ import type {
   UiAddon,
   UiSettings,
 } from '../../api/moviebox'
+import { IS_PREVIEW_BUILD } from '../../api/moviebox'
 import type { RefreshRateInfo, RefreshRateMode } from '../../api/refreshRate'
+import { PreviewUpdater } from '../components/PreviewUpdater'
 import type { PerfModePref } from '../../utils/perfMode'
 import { providerLabel } from '../types'
 
@@ -53,6 +55,7 @@ interface SettingsScreenProps {
   checkingUpdate: boolean
   onCheckUpdate: () => void
   onInstallUpdate: () => void
+  showToast: (msg: string) => void
 }
 
 type SettingsSection = 'main' | 'playback' | 'sources' | 'display'
@@ -106,6 +109,7 @@ export function SettingsScreen({
   checkingUpdate,
   onCheckUpdate,
   onInstallUpdate,
+  showToast,
 }: SettingsScreenProps) {
   const [section, setSection] = useState<SettingsSection>('main')
   const [busyAddon, setBusyAddon] = useState(false)
@@ -438,7 +442,7 @@ export function SettingsScreen({
                         <span className="text-zinc-200 truncate">{h.label}</span>
                       </div>
                       <span className="text-zinc-400 tabular-nums shrink-0">
-                        {h.ewma_latency_ms}ms · {h.success_count} ok
+                        {h.ewma_latency_ms}ms · {h.success_count} ok · {h.failure_count} fail{h.consecutive_failures > 0 ? ` · ${h.consecutive_failures} in a row` : ''}{h.cooldown_remaining_secs > 0 ? ` · cooling ${h.cooldown_remaining_secs}s` : ''}{h.last_error ? <span className="block text-rose-300/80 max-w-[180px] truncate">{h.last_error}</span> : null}
                       </span>
                     </div>
                   ))}
@@ -534,6 +538,9 @@ export function SettingsScreen({
       {/* Updates & About */}
       <div className="space-y-2">
         <SectionHeader icon={Download} title="App" />
+        {IS_PREVIEW_BUILD ? (
+          <PreviewUpdater showToast={showToast} />
+        ) : (
         <div className="bc-surface rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3">
           <div className="min-w-0">
             <p className="text-sm font-medium text-white">Updates</p>
@@ -564,6 +571,7 @@ export function SettingsScreen({
             </button>
           )}
         </div>
+        )}
         <p className="text-center text-xs text-zinc-500 pt-1">
           Playora Mobile · playora-core · Wyzie requires an API key (sub.wyzie.io/redeem)
         </p>
