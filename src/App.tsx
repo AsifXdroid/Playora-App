@@ -1338,12 +1338,27 @@ export default function App() {
       }
       setStreamsError(null)
       setSwitchNote(null)
-      // Alternatives run IN PARALLEL with streams (not after), so every
-      // provider is accounted for in the folding without extra waiting.
+      // Alternatives stagger behind streams (2026-12-31): both
+      // walks blasting 8 providers at once saturated slow 4G and
+      // everything timed out together. Streams (Play) get the
+      // link first; alternatives start when streams settle or
+      // after 3 s, whichever is first. Sheet shows Checking…
+      let startAlternatives: (() => void) | null = null
+      let altTimer: number | undefined
       if (withAlternatives) {
         let firstUnreachable: string[] = []
+        let altLaunched = false
         setAlternativesLoading(true)
-        findAlternatives(
+        const settleAlts = () => {
+          altsSettled = true
+          if (seq === streamSeqRef.current) setAlternativesLoading(false)
+          savePool()
+        }
+        startAlternatives = () => {
+          if (altLaunched || seq !== streamSeqRef.current) return
+          altLaunched = true
+          if (altTimer !== undefined) window.clearTimeout(altTimer)
+          findAlternatives(
           det?.title ?? target.title,
           det?.year ?? target.year,
           det?.media_type ?? target.media_type,
@@ -1387,24 +1402,34 @@ export default function App() {
               })
             }
           })
-          .catch(() => {
-            altsVerdict = 'unknown'
-          })
-          .finally(() => {
-            if (seq === streamSeqRef.current) {
-              setAlternativesLoading(false)
-              if (firstUnreachable.length > 0) retryUnreachable(0)
-              else {
-                altsSettled = true
-                savePool()
+            .catch(() => {
+              altsVerdict = 'unknown'
+            })
+            .finally(() => {
+              if (seq !== streamSeqRef.current) return
+              // Retry is VISIBLE: alternativesLoading stays true
+              // (sheet shows Checking…) until the retry settles.
+              // Before, loading dropped instantly and the retry
+              // ran invisibly behind a settled couldn't-check
+              // label (2026-12-31).
+              if (firstUnreachable.length > 0) {
+                window.setTimeout(() => {
+                  if (seq === streamSeqRef.current) retryUnreachable(firstUnreachable)
+                }, 3000)
+              } else {
+                settleAlts()
               }
-            }
-          })
+            })
+        }
+        altTimer = window.setTimeout(() => startAlternatives?.(), 3000)
         // Couldn't-check providers get one automatic extended retry
         // (race, 2026-12-30) — never left decorative. Late results
         // merge; Best hysteresis keeps the sheet stable.
-        const retryUnreachable = (attempt: number, only: string[] = firstUnreachable) => {
-          if (only.length === 0) return
+        const retryUnreachable = (only: string[]) => {
+          if (only.length === 0) {
+            settleAlts()
+            return
+          }
           findAlternatives(
             det?.title ?? target.title,
             det?.year ?? target.year,
@@ -1438,17 +1463,22 @@ export default function App() {
                   complete: result.unreachable.length === 0,
                 })
               }
-              if (result.unreachable.length === 0) {
-                altsSettled = true
-                savePool()
-              }
-              if (result.unreachable.length > 0 && attempt < 1) {
-                setTimeout(() => {
-                  if (seq === streamSeqRef.current) retryUnreachable(attempt + 1, result.unreachable)
-                }, 4000)
-              }
+              altsVerdict =
+                alternativesRef.current.some(
+                  (a) => withoutPreviews(a.releases).length > 0,
+                )
+                  ? 'alive'
+                  : result.checked.length > 0 && result.unreachable.length === 0
+                    ? 'dead'
+                    : 'unknown'
+              evaluateDead()
             })
             .catch(() => {})
+            .finally(() => {
+              // One retry round only: a second full walk on slow
+              // mobile data just re-saturates the link.
+              if (seq === streamSeqRef.current) settleAlts()
+            })
         }
       }
       try {
@@ -1517,6 +1547,7 @@ export default function App() {
         return null
       } finally {
         if (seq === streamSeqRef.current) setStreamsLoading(false)
+        startAlternatives?.()
       }
     },
     [
