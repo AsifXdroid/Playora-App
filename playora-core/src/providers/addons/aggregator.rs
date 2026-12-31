@@ -34,7 +34,7 @@ pub async fn aggregate_streams(
 
 /// Query enabled stream addons concurrently (using `FuturesUnordered`) across one or more
 /// canonical IDs (e.g. `["tt22248376:1:5", "kitsu:46474:5"]`), picking the right ID per addon
-/// based on its `id_prefixes` (`tt` vs `kitsu:`).
+/// based on its `id_prefixes` (`tt` vs `kitsu`/`anilist`/…).
 pub async fn aggregate_streams_for_ids(
     client: &AddonClient,
     addons: &[InstalledAddon],
@@ -56,20 +56,43 @@ pub async fn aggregate_streams_for_ids(
 }
 
 /// IDs one addon is asked for: every namespace it declares,
-/// bounded. The bound is 4, not 3 (phase 4): candidate IDs are
-/// [imdb, kitsu:episode, tmdb, kitsu:absolute] and take(3) cut
-/// the absolute-episode kitsu ID — the one numbering many anime
-/// addons actually answer for later seasons.
+/// bounded at 5. Prefixes normalize ("kitsu" == "kitsu:").
+/// Candidate order is [imdb, kitsu:episode, tmdb, anilist, mal,
+/// anidb, tvdb, kitsu:absolute]; the absolute kitsu ID (later-
+/// season numbering) is kept even when the cap would cut it.
 fn pick_addon_ids(candidate_ids: &[String], id_prefixes: &[String]) -> Vec<String> {
     if id_prefixes.is_empty() {
         return vec![candidate_ids[0].clone()];
     }
-    let matching: Vec<String> = candidate_ids
+    let matches_prefix = |cid: &str| {
+        id_prefixes.iter().any(|p| {
+            let p = p.trim_end_matches(':');
+            cid == p
+                || cid.starts_with(&format!("{p}:"))
+                // IMDb IDs carry no colon: "tt1234567:1:5".
+                || (p == "tt"
+                    && cid.starts_with("tt")
+                    && cid[2..].chars().next().is_some_and(|c| c.is_ascii_digit()))
+        })
+    };
+    let mut matching: Vec<String> = candidate_ids
         .iter()
-        .filter(|cid| id_prefixes.iter().any(|p| cid.starts_with(p.as_str())))
-        .take(4)
+        .filter(|cid| matches_prefix(cid))
+        .take(5)
         .cloned()
         .collect();
+    // Absolute-episode kitsu is last; never let the cap drop it.
+    if let Some(abs) = candidate_ids
+        .iter()
+        .rev()
+        .find(|cid| cid.starts_with("kitsu:") && matches_prefix(cid))
+        && !matching.contains(abs)
+    {
+        if matching.len() >= 5 {
+            matching.pop();
+        }
+        matching.push(abs.clone());
+    }
     if matching.is_empty() {
         vec![candidate_ids[0].clone()]
     } else {
@@ -109,55 +132,56 @@ pub async fn aggregate_streams_for_ids_mapped(
         // identity-verified upstream and releases dedupe by
         // hash/URL below, so asking both is safe. Bounded (see pick_addon_ids).
         let picked_ids = pick_addon_ids(candidate_ids, &addon.id_prefixes);
-      for picked_id in picked_ids {
-        let base_url = AddonClient::base_addon_url(&addon.manifest_url);
-        let addon_name = addon.name.clone();
-        let client_clone = client.clone();
-        let m_type = media_type.to_string();
+        for picked_id in picked_ids {
+            let base_url = AddonClient::base_addon_url(&addon.manifest_url);
+            let addon_name = addon.name.clone();
+            let client_clone = client.clone();
+            let m_type = media_type.to_string();
 
-        tasks.push(async move {
-            let streams_res = tokio::time::timeout(
-                std::time::Duration::from_millis(5000),
-                client_clone.fetch_streams(&base_url, &m_type, &picked_id),
-            )
-            .await;
-            match streams_res {
-                Ok(Ok(items)) => {
-                    let mut releases = Vec::new();
-                    for item in &items {
-                        if let Some(rel) =
-                            stream_item_to_release_mapped(
+            tasks.push(async move {
+                let streams_res = tokio::time::timeout(
+                    // 8s: Meteor/Torrentio return 500-1000+ streams
+                    // (~200KB JSON); 5s timed out on mobile data
+                    // mid-body (2026-12-31).
+                    std::time::Duration::from_millis(8000),
+                    client_clone.fetch_streams(&base_url, &m_type, &picked_id),
+                )
+                .await;
+                match streams_res {
+                    Ok(Ok(items)) => {
+                        let mut releases = Vec::new();
+                        for item in &items {
+                            if let Some(rel) = stream_item_to_release_mapped(
                                 &addon_name,
                                 item,
                                 season,
                                 episode,
                                 absolute,
-                            )
-                        {
-                            releases.push(rel);
+                            ) {
+                                releases.push(rel);
+                            }
                         }
-                    }
-                    if !items.is_empty() && releases.is_empty() {
-                        (releases, Some(addon_name))
-                    } else {
+                        // Items returned but none matched this
+                        // episode = answered, not blocked. Calling it
+                        // blocked fed couldn't-check/dead-marking for
+                        // a healthy addon (2026-12-31).
                         (releases, None)
                     }
+                    // Typed verdict: an addon error/timeout is
+                    // CouldntCheck, never proven-none (reliability
+                    // §1, 2026-12-30). Returning empty here fed the
+                    // negative cache and dead-marking.
+                    Ok(Err(err)) => {
+                        log::warn!("addon {addon_name} failed to fetch streams: {err}");
+                        (Vec::new(), Some(format!("{addon_name}: {err}")))
+                    }
+                    Err(_) => {
+                        log::warn!("addon {addon_name} timed out fetching streams");
+                        (Vec::new(), Some(format!("{addon_name}: timed out")))
+                    }
                 }
-                // Typed verdict: an addon error/timeout is
-                // CouldntCheck, never proven-none (reliability
-                // §1, 2026-12-30). Returning empty here fed the
-                // negative cache and dead-marking.
-                Ok(Err(err)) => {
-                    log::warn!("addon {addon_name} failed to fetch streams: {err}");
-                    (Vec::new(), Some(format!("{addon_name}: {err}")))
-                }
-                Err(_) => {
-                    log::warn!("addon {addon_name} timed out fetching streams");
-                    (Vec::new(), Some(format!("{addon_name}: timed out")))
-                }
-            }
-        });
-      }
+            });
+        }
     }
 
     let mut all_releases = Vec::new();
@@ -216,10 +240,7 @@ pub async fn aggregate_streams_for_ids_mapped(
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             };
-            crate::providers::language::merge_language_label(
-                &mut existing.language,
-                rel.language,
-            );
+            crate::providers::language::merge_language_label(&mut existing.language, rel.language);
         } else {
             deduplicated.push(rel);
         }
@@ -369,9 +390,11 @@ mod tests {
             .iter()
             .find(|r| r.is_torrent())
             .expect("torrent-only addon kept as a magnet release");
-        assert!(magnet
-            .direct_url()
-            .is_some_and(|u| u.starts_with("magnet:?xt=urn:btih:")));
+        assert!(
+            magnet
+                .direct_url()
+                .is_some_and(|u| u.starts_with("magnet:?xt=urn:btih:"))
+        );
     }
 
     #[test]

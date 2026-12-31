@@ -28,7 +28,10 @@ pub struct CatalogExtra {
     pub name: String,
     #[serde(rename = "isRequired", default)]
     pub is_required: bool,
-    #[serde(default, deserialize_with = "crate::providers::serde_helpers::opt_vec_items_tolerant")]
+    #[serde(
+        default,
+        deserialize_with = "crate::providers::serde_helpers::opt_vec_items_tolerant"
+    )]
     pub options: Option<Vec<String>>,
 }
 
@@ -104,6 +107,35 @@ impl AddonManifest {
 
     pub fn provides_catalog(&self) -> bool {
         self.provides_resource("catalog") || !self.catalogs.is_empty()
+    }
+
+    /// All ID prefixes: top-level plus resources[].idPrefixes.
+    /// Torrentio declares them ONLY at resource level (top-level
+    /// is null), so reading top-level alone dropped "kitsu" and
+    /// anime IDs were never asked (2026-12-31).
+    pub fn all_id_prefixes(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |p: &str| {
+            let p = p.trim().to_string();
+            if !p.is_empty() && !out.contains(&p) {
+                out.push(p);
+            }
+        };
+        for p in &self.id_prefixes {
+            push(p);
+        }
+        for r in &self.resources {
+            if let AddonResource::Detailed {
+                id_prefixes: Some(prefixes),
+                ..
+            } = r
+            {
+                for p in prefixes {
+                    push(p);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -570,8 +602,16 @@ impl InstalledAddon {
     /// One-tap stream-addon preset (Chunk 3). Torrentio is the default
     /// and the only preset: free, no key, live-verified (manifest
     /// v0.0.15). Paid/debrid addons (MediaFusion, Comet) were removed.
-    pub const TORRENTIO_MANIFEST: &'static str = "https://torrentio.strem.fun/manifest.json";
+    /// Hindi-first Torrentio: same streams, Hindi sorted front
+    /// (live-verified 2026-12-31: 36/36 Hindi first on Dune).
+    pub const TORRENTIO_MANIFEST: &'static str =
+        "https://torrentio.strem.fun/language=hindi/manifest.json";
     pub const PEERFLIX_MANIFEST: &'static str = "https://peerflix.mov/manifest.json";
+    /// Meteor: tt/kitsu/anilist/mal/anidb/tvdb, live-verified
+    /// 2026-12-31 (1,022 Dune streams, 73 Hindi — 2x Torrentio).
+    pub const METEOR_MANIFEST: &'static str =
+        "https://meteorfortheweebs.midnightignite.me/manifest.json";
+    pub const TORRENTSDB_MANIFEST: &'static str = "https://torrentsdb.com/manifest.json";
 
     pub fn cinemeta_default() -> Self {
         Self {
@@ -605,7 +645,44 @@ impl InstalledAddon {
             provides_catalog: false,
             provides_meta: false,
             provides_stream: true,
-            id_prefixes: vec!["tt".to_string()],
+            id_prefixes: vec!["tt".to_string(), "kitsu".to_string()],
+            types: vec!["movie".to_string(), "series".to_string()],
+        }
+    }
+
+    pub fn meteor_default() -> Self {
+        Self {
+            manifest_url: Self::METEOR_MANIFEST.to_string(),
+            name: "Meteor".to_string(),
+            version: None,
+            description: Some("Anime + Hindi torrent streams, no key needed.".to_string()),
+            enabled: true,
+            provides_catalog: false,
+            provides_meta: false,
+            provides_stream: true,
+            id_prefixes: ["tt", "kitsu", "anilist", "mal", "anidb", "tvdb"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            types: vec![
+                "movie".to_string(),
+                "series".to_string(),
+                "anime".to_string(),
+            ],
+        }
+    }
+
+    pub fn torrentsdb_default() -> Self {
+        Self {
+            manifest_url: Self::TORRENTSDB_MANIFEST.to_string(),
+            name: "TorrentsDB".to_string(),
+            version: None,
+            description: Some("Torrent backup streams, no key needed.".to_string()),
+            enabled: true,
+            provides_catalog: false,
+            provides_meta: false,
+            provides_stream: true,
+            id_prefixes: vec!["tt".to_string(), "kitsu".to_string()],
             types: vec!["movie".to_string(), "series".to_string()],
         }
     }
@@ -643,7 +720,7 @@ impl InstalledAddon {
             provides_catalog: manifest.provides_catalog(),
             provides_meta: manifest.provides_meta(),
             provides_stream: manifest.provides_stream(),
-            id_prefixes: manifest.id_prefixes.clone(),
+            id_prefixes: manifest.all_id_prefixes(),
             types: manifest.types.clone(),
         }
     }
@@ -784,11 +861,18 @@ pub const ADDON_PRESETS: &[AddonPreset] = &[
         blurb: "Full-length torrent streams.",
     },
     AddonPreset {
-        id: "peerflix",
-        name: "Peerflix",
-        manifest_url: InstalledAddon::PEERFLIX_MANIFEST,
+        id: "meteor",
+        name: "Meteor",
+        manifest_url: InstalledAddon::METEOR_MANIFEST,
         needs_setup: false,
-        blurb: "Fast torrent backup.",
+        blurb: "Anime + Hindi torrent streams.",
+    },
+    AddonPreset {
+        id: "torrentsdb",
+        name: "TorrentsDB",
+        manifest_url: InstalledAddon::TORRENTSDB_MANIFEST,
+        needs_setup: false,
+        blurb: "Torrent backup streams.",
     },
 ];
 
@@ -875,6 +959,30 @@ mod tests {
         let item: StreamItem = serde_json::from_str(raw).expect("false url/hints parse");
         assert_eq!(item.url, None);
         assert_eq!(item.behavior_hints, None);
+    }
+
+    #[test]
+    fn resource_level_id_prefixes_are_merged() {
+        // Torrentio shape: top-level idPrefixes null, resource-level set.
+        let raw = r#"{"id":"x","name":"Torrentio","resources":[
+            {"name":"stream","types":["movie","series"],"idPrefixes":["tt","kitsu"]}],
+            "types":["movie","series"],"catalogs":[],"idPrefixes":null}"#;
+        let manifest: AddonManifest = serde_json::from_str(raw).unwrap();
+        assert_eq!(manifest.all_id_prefixes(), vec!["tt", "kitsu"]);
+        let installed = InstalledAddon::from_manifest(
+            InstalledAddon::TORRENTIO_MANIFEST.to_string(),
+            &manifest,
+        );
+        assert_eq!(installed.id_prefixes, vec!["tt", "kitsu"]);
+        assert_eq!(
+            InstalledAddon::torrentio_default().id_prefixes,
+            vec!["tt", "kitsu"]
+        );
+        assert!(
+            InstalledAddon::meteor_default()
+                .id_prefixes
+                .contains(&"anilist".to_string())
+        );
     }
 
     #[test]
