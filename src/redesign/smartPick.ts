@@ -485,8 +485,17 @@ export interface RankedRelease {
  *  else exists. */
 export function isJunkRelease(release: Release, opts: ScoreOptions = {}): boolean {
   const name = release.filename.toLowerCase()
-  if (/\b(sample|trailer|teaser)\b/.test(name)) return true
+  if (/\b(sample|trailer|teaser|preview)\b/.test(name)) return true
   if (/\b(complete|season)\s*pack\b|\bpack\b.*\bs\d{1,2}\b/.test(name)) return true
+  // Archive/.m2ts filename is never a playable Best.
+  const namePath = name.split(/[?#]/)[0].trim()
+  if (/\.(zip|tar|rar|7z|tgz|m2ts|iso)$/.test(namePath)) return true
+  // Mirror junk: every mirror is an archive/search/login page.
+  // One good mirror among junk mirrors keeps the release alive.
+  const mirrors = release.mirrors ?? []
+  if (mirrors.length > 0 && mirrors.every((m) => isJunkMirror(m.resolver_url, m.label))) {
+    return true
+  }
   const size = release.size_bytes ?? 0
   if (size > 0) {
     const floor = (opts.isEpisode ? 50 : 100) * 1024 * 1024
@@ -494,6 +503,39 @@ export function isJunkRelease(release: Release, opts: ScoreOptions = {}): boolea
     if (size > 30 * GB) return true // pack/REMUX bundle, never Best on phone
   }
   return false
+}
+
+/** Archive/search/login mirror: a page, not a file. Magnets and
+ *  media URLs are never junk mirrors. */
+function isJunkMirror(url: string, label: string): boolean {
+  const u = (url ?? '').trim().toLowerCase()
+  if (!u || u.startsWith('magnet:')) return false
+  const path = u.split(/[?#]/)[0]
+  if (/\.(zip|tar|rar|7z|tgz|m2ts|iso)$/.test(path)) return true
+  if (path.includes('search-recover') || /\/search(\/|$)/.test(path)) return true
+  if (path.includes('/login') || path.includes('login.php') || path.includes('/register')) return true
+  const l = (label ?? '').toLowerCase()
+  if (/\b(zip|archive|login|register)\b/.test(l) && !/\.(mkv|mp4|m3u8|mpd|avi|mov|webm)$/.test(path)) {
+    return true
+  }
+  return false
+}
+
+/** Effective language tier for ranking: an unknown-size +
+ *  unknown-seeder torrent is unverified on both axes, so it
+ *  sinks below a known direct copy in the adjacent language
+ *  tier (Hindi unknown torrent < English known direct). Known
+ *  size or seeders keep the torrent in its own tier. */
+function effectiveTier(release: Release, opts: ScoreOptions): number {
+  const tier = languageTier(release, opts.title, opts.preferredLanguage)
+  if (
+    isTorrentRelease(release) &&
+    (release.seeders === null || release.seeders === undefined) &&
+    !(release.size_bytes && release.size_bytes > 0)
+  ) {
+    return tier + 1
+  }
+  return tier
 }
 
 function gbPerHour(release: Release, opts: ScoreOptions): number {
@@ -511,8 +553,10 @@ export function rankReleases(releases: Release[], opts: ScoreOptions = {}): Rank
   const clean = base.filter((r) => !isJunkRelease(r, opts))
   // A release with no playable URL/mirror can never be Best —
   // ranking is metadata-only and Play would discover it by failing.
-  const playable = clean.filter((r) => Boolean(releaseBestUrl(r)?.trim()))
-  const pool = playable.length > 0 ? playable : clean.length > 0 ? clean : base
+  // No junk Best fallback (dead-Best fix): when only junk/no-URL
+  // releases exist, there is no Best at all — returning the junk
+  // as Best made Play start a sample/archive/search page.
+  const pool = clean.filter((r) => Boolean(releaseBestUrl(r)?.trim()))
   // Direct playable copy beats torrent (2026-12-30 screenshots:
   // 4-seeder 2160p torrent and 4.3 GB torrent were Best over direct
   // Hindi 1080p). Torrentio is a later option (user, 2026-12-30
@@ -521,7 +565,7 @@ export function rankReleases(releases: Release[], opts: ScoreOptions = {}): Rank
   // class when it is clearly better: >=2 quality ranks above the
   // best direct copy in its language tier, healthy seeders, sane
   // size-per-hour — or when it is the only option in the tier.
-  const tierOf = (r: Release) => languageTier(r, opts.title, opts.preferredLanguage)
+  const tierOf = (r: Release) => effectiveTier(r, opts)
   const bestDirectQ = new Map<number, number>()
   for (const r of pool) {
     if (isTorrentRelease(r)) continue
@@ -592,7 +636,7 @@ export function fallbackCandidates(
   failed: Release,
   opts: ScoreOptions = {},
 ): RankedRelease[] {
-  const tierOf = (r: Release) => languageTier(r, opts.title, opts.preferredLanguage)
+  const tierOf = (r: Release) => effectiveTier(r, opts)
   const sorted = rankReleases(releases, opts).sort(
     (a, b) =>
       tierOf(a.release) - tierOf(b.release) ||

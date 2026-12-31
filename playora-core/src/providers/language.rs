@@ -182,6 +182,104 @@ pub fn scrub_subtitle_phrases(text: &str) -> String {
     out
 }
 
+/// Remove subtitle-flag segments before any language matching:
+/// Torrentio-style descriptions carry "💬 🇮🇳 🇬🇧" or
+/// "Subs: 🇮🇳 Hindi" lists naming SUBTITLE languages. A flag or
+/// language word inside such a segment is not audio, and the
+/// adjacent-word scrub alone missed the list shape (the flag
+/// after 💬 has no SUB word next to it). A segment runs from
+/// 💬 / a subs-label to the end of its line or `|`-segment.
+fn strip_subtitle_segments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split('\n') {
+        let mut kept = String::with_capacity(line.len());
+        for segment in line.split('|') {
+            let lower = segment.to_ascii_lowercase();
+            let cut = [
+                segment.find('💬'),
+                // "Subs:" / "Subtitles:" / "Subtitle -" label.
+                ["subs:", "subs -", "subtitles:", "subtitle:", "subtitles -"]
+                    .iter()
+                    .filter_map(|m| lower.find(m))
+                    .min(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            match cut {
+                Some(at) => {
+                    kept.push_str(&segment[..at]);
+                    // Drop only the subtitle list itself (flags /
+                    // language words); an audio tag after it
+                    // ("Subtitles: English Hindi Dub") survives.
+                    let rest = &segment[at..];
+                    let rest = rest.trim_start_matches('💬').trim_start();
+                    let rest = ["subs:", "subs -", "subtitles:", "subtitle:", "subtitles -"]
+                        .iter()
+                        .find_map(|m| {
+                            rest.to_ascii_lowercase()
+                                .starts_with(m)
+                                .then(|| &rest[m.len()..])
+                        })
+                        .unwrap_or(rest);
+                    kept.push_str(drop_subtitle_list(rest));
+                }
+                None => kept.push_str(segment),
+            }
+            kept.push('|');
+        }
+        out.push_str(kept.trim_end_matches('|'));
+        out.push('\n');
+    }
+    out
+}
+
+/// Remainder after a subtitle marker with its leading flag /
+/// language-word list removed. Stops at the first word that is
+/// not a subtitle-language entry, and never eats a language word
+/// that heads an audio tag ("Hindi Dub").
+fn drop_subtitle_list(rest: &str) -> &str {
+    let mut s = rest;
+    loop {
+        s = s.trim_start_matches([' ', ',', '/', '+', ':', '-', '💬']);
+        // Flag emoji: pairs of regional indicators.
+        let mut chars = s.char_indices();
+        if let Some((_, c)) = chars.next()
+            && ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+        {
+            let end = chars
+                .take_while(|(_, c)| ('\u{1F1E6}'..='\u{1F1FF}').contains(c))
+                .last()
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(c.len_utf8());
+            s = &s[end..];
+            continue;
+        }
+        let word_end = s
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(s.len());
+        if word_end == 0 {
+            return s;
+        }
+        let word = s[..word_end].to_ascii_uppercase();
+        if !is_language_token(&word) {
+            return s;
+        }
+        // "Hindi Dub/Audio" is an audio tag, not a subs entry.
+        let after = s[word_end..].trim_start_matches([' ', '-', ':']);
+        let next_end = after
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(after.len());
+        if matches!(
+            after[..next_end].to_ascii_uppercase().as_str(),
+            "DUB" | "DUBBED" | "AUDIO"
+        ) {
+            return s;
+        }
+        s = &s[word_end..];
+    }
+}
+
 fn flag_language(text: &str, flag: &str) -> bool {
     // A flag directly tied to a subtitle mention ("🇮🇳 SUB",
     // "SUB 🇮🇳") names subtitle language, not audio.
@@ -215,6 +313,9 @@ fn flag_language(text: &str, flag: &str) -> bool {
 /// and displays "Hindi"; JAP counts as Japanese. Flags only when
 /// `flags` is set (addons only).
 pub fn detect_named_languages(text: &str, flags: bool) -> Vec<&'static str> {
+    // Subtitle-flag segments (💬/subs lists) never name audio.
+    let stripped = strip_subtitle_segments(text);
+    let text = stripped.as_str();
     let toks = surviving_tokens(text);
     let has = |needle: &str| toks.iter().any(|t| t.upper == needle);
     let upper = text.to_ascii_uppercase();
@@ -438,6 +539,32 @@ mod tests {
             Some("Hindi")
         );
         assert!(!scrub_subtitle_phrases("ENG SUB Hindi").contains("ENG"));
+    }
+
+    #[test]
+    fn subtitle_flag_segments_are_not_audio() {
+        // 💬 segment: flags after it name subtitle languages.
+        assert_eq!(
+            detect_language_label("Show S01E01 1080p\n💬 🇮🇳 🇬🇧", true, ", "),
+            None
+        );
+        assert_eq!(
+            detect_language_label("Show S01E01 🇯🇵 1080p | 💬 🇮🇳", true, ", ").as_deref(),
+            Some("Japanese")
+        );
+        assert_eq!(
+            detect_language_label("Show Subs: 🇮🇳 Hindi", true, ", "),
+            None
+        );
+        assert_eq!(
+            detect_language_label("Show Hindi Dub\nSubtitles: English", true, ", ").as_deref(),
+            Some("Hindi")
+        );
+        // Real audio flag before the segment survives.
+        assert_eq!(
+            detect_language_label("Show 🇮🇳 1080p 💬 🇬🇧", true, ", ").as_deref(),
+            Some("Hindi")
+        );
     }
 
     #[test]

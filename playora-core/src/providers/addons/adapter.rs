@@ -368,8 +368,19 @@ pub fn parse_season_episode(text: &str) -> Option<(usize, usize)> {
                         }
                         if e_idx < len && (bytes[e_idx] == b'E' || bytes[e_idx] == b'e') {
                             // Both S02E01 and S02EP01 occur in addon file names.
-                            let e_start = e_idx + if bytes.get(e_idx + 1).is_some_and(|b| *b == b'P' || *b == b'p') { 2 } else { 1 };
-                            if e_start >= len || !bytes[e_start].is_ascii_digit() { i += 1; continue; }
+                            let e_start = e_idx
+                                + if bytes
+                                    .get(e_idx + 1)
+                                    .is_some_and(|b| *b == b'P' || *b == b'p')
+                                {
+                                    2
+                                } else {
+                                    1
+                                };
+                            if e_start >= len || !bytes[e_start].is_ascii_digit() {
+                                i += 1;
+                                continue;
+                            }
                             let mut e_end = e_start;
                             while e_end < len && bytes[e_end].is_ascii_digit() {
                                 e_end += 1;
@@ -519,6 +530,100 @@ fn parse_episode_only(text: &str) -> Option<usize> {
     None
 }
 
+/// Split-file part number >= 2 in split shape only: glued
+/// `part2`/`pt2`/`cd2`/`disc2`, `part 2 of 2`, or a part marker
+/// after a quality/year token / right before the extension
+/// (`Movie.1080p.part2.avi`). A sequel title ("Dune Part Two",
+/// "Movie Part 2 2024 1080p") is NOT a split file and stays.
+fn split_part_number(name: &str) -> Option<usize> {
+    let lower = name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let is_quality_or_year = |t: &str| {
+        matches!(
+            t,
+            "480p"
+                | "720p"
+                | "1080p"
+                | "2160p"
+                | "4k"
+                | "web"
+                | "webdl"
+                | "bluray"
+                | "hdrip"
+                | "x264"
+                | "x265"
+                | "hevc"
+        ) || (t.len() == 4 && t.chars().all(|c| c.is_ascii_digit()))
+    };
+    for (i, token) in tokens.iter().enumerate() {
+        // Glued part2/pt2/cd2/disc2/dvd2.
+        for prefix in ["part", "pt", "cd", "disc", "disk", "dvd"] {
+            if let Some(rest) = token.strip_prefix(prefix)
+                && !rest.is_empty()
+                && rest.len() <= 2
+                && rest.chars().all(|c| c.is_ascii_digit())
+                && let Ok(n) = rest.parse::<usize>()
+                && n >= 2
+            {
+                // Sequel shape guard: "Movie.Part2.2024.1080p.mkv"
+                // (part before year/quality, media ext) is a title;
+                // "Movie.part2.avi" / part after quality is a split.
+                let before_signal = tokens[..i].iter().any(|t| is_quality_or_year(t));
+                let after_signal = tokens[i + 1..].iter().any(|t| is_quality_or_year(t));
+                let ext_avi = lower.trim_end().ends_with(".avi");
+                if before_signal || ext_avi || !after_signal {
+                    return Some(n);
+                }
+            }
+        }
+        // Spaced "part 2 of 2" / "part 2" after quality/year.
+        if *token == "part"
+            && let Some(next) = tokens.get(i + 1)
+            && let Ok(n) = next.parse::<usize>()
+            && n >= 2
+        {
+            let of_shape = tokens.get(i + 2).is_some_and(|t| *t == "of");
+            let before_signal = tokens[..i].iter().any(|t| is_quality_or_year(t));
+            if of_shape || before_signal {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Junk stream names: trailer/teaser/sample/preview tokens,
+/// archive or .m2ts file names, split part >= 2. Checked on the
+/// real filename when present (authoritative), else the display
+/// title — a description merely mentioning a trailer must not
+/// kill a real file.
+fn is_junk_stream_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or_default().trim();
+    if [
+        ".zip", ".tar", ".rar", ".7z", ".tgz", ".tar.gz", ".m2ts", ".iso",
+    ]
+    .iter()
+    .any(|ext| path.ends_with(ext))
+    {
+        return true;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "trailer" | "teaser" | "sample" | "preview"))
+    {
+        return true;
+    }
+    split_part_number(name).is_some()
+}
+
 pub fn stream_item_to_release(
     addon_name: &str,
     stream: &StreamItem,
@@ -548,8 +653,20 @@ pub fn stream_item_to_release_mapped(
         .as_ref()
         .and_then(|h| h.filename.as_deref())
         .unwrap_or_default();
-    let combined_text =
-        format!("{stream_name_str} {title_str} {desc_str} {hints_filename}");
+    let combined_text = format!("{stream_name_str} {title_str} {desc_str} {hints_filename}");
+
+    // Junk ingest (dead-Best fix): trailer/teaser/sample/preview,
+    // archive/.m2ts names and split part>=2 never become releases.
+    let junk_name = if !hints_filename.trim().is_empty() {
+        hints_filename
+    } else if !title_str.trim().is_empty() {
+        title_str.lines().next().unwrap_or_default()
+    } else {
+        stream_name_str.lines().next().unwrap_or_default()
+    };
+    if is_junk_stream_name(junk_name) {
+        return None;
+    }
 
     if season > 0 && episode > 0 {
         // A display title can say S01E01 while behaviorHints.filename
@@ -562,7 +679,9 @@ pub fn stream_item_to_release_mapped(
                 let exact = stream_s == season && stream_e == episode;
                 let absolute_match = absolute
                     .is_some_and(|abs| stream_e == abs && (stream_s == 1 || stream_s == season));
-                if !exact && !absolute_match { return None; }
+                if !exact && !absolute_match {
+                    return None;
+                }
             }
         }
         if !marked {
@@ -577,9 +696,25 @@ pub fn stream_item_to_release_mapped(
     }
 
     let seeders = parse_seeders(&combined_text);
-    let quality = parse_quality(&combined_text);
+    // Filename authoritative over description (dead-Best fix):
+    // descriptions carry subtitle-flag lists and other releases'
+    // quality claims. When the real filename is present, quality/
+    // language come from it first, then the stream name/title
+    // (Torrentio quality line / flag line) — never the
+    // description. Without a filename, combined text as before.
+    let (quality, language) = if !hints_filename.trim().is_empty() {
+        let name_title = format!("{stream_name_str} {title_str}");
+        (
+            parse_quality(hints_filename).or_else(|| parse_quality(&name_title)),
+            parse_audio_tracks(hints_filename).or_else(|| parse_audio_tracks(&name_title)),
+        )
+    } else {
+        (
+            parse_quality(&combined_text),
+            parse_audio_tracks(&combined_text),
+        )
+    };
     let codec = parse_codec(&combined_text);
-    let language = parse_audio_tracks(&combined_text);
 
     let size_bytes = stream
         .behavior_hints
@@ -651,7 +786,9 @@ pub fn stream_item_to_release_mapped(
                 detect_stream_host(addon_name, stream_name_str, title_str, desc_str, url);
             (
                 url.clone(),
-                true,
+                // direct_file truth: media/manifest ext or known
+                // CDN only — an addon host page is not a file.
+                crate::providers::fourkhdhub::hubcloud::is_direct_media_url(url),
                 crate::providers::models::clean_stream_text(&raw_source_label),
             )
         }
@@ -753,12 +890,17 @@ pub fn release_to_playback_source(release: &Release) -> Option<PlaybackSource> {
 mod tests {
     use super::*;
 
-
     #[test]
     fn ds4k_tag_is_not_fake_2160p() {
-        assert_eq!(parse_quality("Movie.2024.1080p.WEB-DL.DS4K.mkv").as_deref(), Some("1080p"));
+        assert_eq!(
+            parse_quality("Movie.2024.1080p.WEB-DL.DS4K.mkv").as_deref(),
+            Some("1080p")
+        );
         assert_eq!(parse_quality("Movie DS4K").as_deref(), None);
-        assert_eq!(parse_quality("Movie.2160p.WEB-DL.mkv").as_deref(), Some("2160p"));
+        assert_eq!(
+            parse_quality("Movie.2160p.WEB-DL.mkv").as_deref(),
+            Some("2160p")
+        );
     }
 
     #[test]
@@ -998,9 +1140,11 @@ mod tests {
             stream_item_to_release("Torrentio", &stream_item, 0, 0).expect("build release");
         assert!(release.is_torrent());
         let mirror = &release.mirrors[0];
-        assert!(mirror.resolver_url.starts_with(
-            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn="
-        ));
+        assert!(
+            mirror
+                .resolver_url
+                .starts_with("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=")
+        );
         // The filename travels as dn=, percent-encoded (no raw spaces).
         assert!(mirror.resolver_url.contains("dn=Tenet"));
         assert!(!mirror.resolver_url.contains(' '));
@@ -1048,14 +1192,8 @@ mod tests {
             parse_audio_tracks("Anime S01E01 1080p Hindi + Japanese Dual Audio"),
             Some("Hindi + Japanese".to_string())
         );
-        assert_eq!(
-            parse_audio_tracks("Anime.S01E01.MULTi.1080p.WEB"),
-            None
-        );
-        assert_eq!(
-            parse_audio_tracks("Anime S01E01 Dual Audio 720p"),
-            None
-        );
+        assert_eq!(parse_audio_tracks("Anime.S01E01.MULTi.1080p.WEB"), None);
+        assert_eq!(parse_audio_tracks("Anime S01E01 Dual Audio 720p"), None);
         // Substrings must not invent languages.
         assert_eq!(parse_audio_tracks("The Shining 1980 1080p"), None);
         assert_eq!(parse_audio_tracks("Ben 10 S01E01 720p"), None);
@@ -1111,15 +1249,97 @@ mod tests {
             .expect("parse")
         };
         // S2E5, absolute 56: S01E56 pack file matches, S03E56 does not.
-        assert!(stream_item_to_release_mapped("T", &item("Show S01E56 1080p"), 2, 5, Some(56)).is_some());
-        assert!(stream_item_to_release_mapped("T", &item("Show S03E56 1080p"), 2, 5, Some(56)).is_none());
-        assert!(stream_item_to_release_mapped("T", &item("Show S02E05 1080p"), 2, 5, Some(56)).is_some());
+        assert!(
+            stream_item_to_release_mapped("T", &item("Show S01E56 1080p"), 2, 5, Some(56))
+                .is_some()
+        );
+        assert!(
+            stream_item_to_release_mapped("T", &item("Show S03E56 1080p"), 2, 5, Some(56))
+                .is_none()
+        );
+        assert!(
+            stream_item_to_release_mapped("T", &item("Show S02E05 1080p"), 2, 5, Some(56))
+                .is_some()
+        );
         // Episode-only markers: matching absolute passes, wrong ep fails.
-        assert!(stream_item_to_release_mapped("T", &item("Show - E56 1080p"), 2, 5, Some(56)).is_some());
-        assert!(stream_item_to_release_mapped("T", &item("Show - E57 1080p"), 2, 5, Some(56)).is_none());
-        assert!(stream_item_to_release_mapped("T", &item("Show EP05 1080p"), 2, 5, Some(56)).is_some());
+        assert!(
+            stream_item_to_release_mapped("T", &item("Show - E56 1080p"), 2, 5, Some(56)).is_some()
+        );
+        assert!(
+            stream_item_to_release_mapped("T", &item("Show - E57 1080p"), 2, 5, Some(56)).is_none()
+        );
+        assert!(
+            stream_item_to_release_mapped("T", &item("Show EP05 1080p"), 2, 5, Some(56)).is_some()
+        );
         // Truly unmarked still passes (queried by exact ID).
-        assert!(stream_item_to_release_mapped("T", &item("Show 1080p WEB"), 2, 5, Some(56)).is_some());
+        assert!(
+            stream_item_to_release_mapped("T", &item("Show 1080p WEB"), 2, 5, Some(56)).is_some()
+        );
+    }
+
+    #[test]
+    fn junk_names_rejected_part_two_title_kept() {
+        let item = |filename: &str| -> StreamItem {
+            serde_json::from_value(serde_json::json!({
+                "name":"Torrentio","title":"Movie",
+                "infoHash":"abcdef0123456789abcdef0123456789abcdef01",
+                "behaviorHints":{"filename":filename}
+            }))
+            .unwrap()
+        };
+        for junk in [
+            "Movie.2024.Trailer.1080p.mkv",
+            "Movie.2024.Teaser.mkv",
+            "Movie.2024.Sample.mkv",
+            "Movie.2024.Preview.mkv",
+            "Movie.2024.1080p.zip",
+            "Movie.2024.1080p.m2ts",
+            "Movie.part2.avi",
+            "Movie.2024.1080p.part2.mkv",
+            "Movie Part 2 of 2 1080p.mkv",
+            "Movie.CD2.mkv",
+        ] {
+            assert!(
+                stream_item_to_release("T", &item(junk), 0, 0).is_none(),
+                "{junk}"
+            );
+        }
+        for keep in [
+            "Dune.Part.Two.2024.1080p.Hindi.mkv",
+            "Movie Part 2 2024 1080p Hindi.mkv",
+            "Dune.Part2.2024.1080p.mkv",
+            "Movie.2024.1080p.Hindi.mkv",
+        ] {
+            assert!(
+                stream_item_to_release("T", &item(keep), 0, 0).is_some(),
+                "{keep}"
+            );
+        }
+    }
+
+    #[test]
+    fn filename_authoritative_over_description_and_direct_truth() {
+        // Description claims 2160p + Hindi subs; filename says
+        // 720p English. Filename wins; subs never invent Hindi.
+        let item: StreamItem = serde_json::from_value(serde_json::json!({
+            "name":"Addon","title":"Movie",
+            "description":"2160p 💬 🇮🇳 Hindi",
+            "url":"https://host.example/watch/abc",
+            "behaviorHints":{"filename":"Movie.2024.720p.English.WEB-DL.mkv"}
+        }))
+        .unwrap();
+        let rel = stream_item_to_release("Addon", &item, 0, 0).expect("release");
+        assert_eq!(rel.quality.as_deref(), Some("720p"));
+        assert_eq!(rel.language.as_deref(), Some("English"));
+        assert!(!rel.mirrors[0].direct_file, "host page is not direct");
+        // Media URL is direct.
+        let item2: StreamItem = serde_json::from_value(serde_json::json!({
+            "name":"Addon","title":"Movie 1080p",
+            "url":"https://cdn.example.com/movie.m3u8"
+        }))
+        .unwrap();
+        let rel2 = stream_item_to_release("Addon", &item2, 0, 0).expect("release");
+        assert!(rel2.mirrors[0].direct_file);
     }
 
     #[test]
@@ -1128,9 +1348,10 @@ mod tests {
             "name":"Torrentio", "title":"Solo Leveling S01E01 1080p",
             "infoHash":"abcdef0123456789abcdef0123456789abcdef01",
             "behaviorHints":{"filename":"Solo Leveling S02E01 Hindi.mkv"}
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(stream_item_to_release_mapped("T", &item, 1, 1, None).is_none());
-        assert_eq!(parse_season_episode("Show.S02EP01.Hindi.mkv"), Some((2,1)));
+        assert_eq!(parse_season_episode("Show.S02EP01.Hindi.mkv"), Some((2, 1)));
         assert!(stream_item_to_release_mapped("T", &
             serde_json::from_value(serde_json::json!({"name":"Torrentio", "title":"Show S02EP01", "url":"https://example.com/stream"})).unwrap(),
             1, 1, None).is_none());

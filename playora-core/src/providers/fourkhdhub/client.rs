@@ -317,6 +317,30 @@ impl FourKHdHubClient {
         release: &Release,
         intent: ResolutionIntent,
     ) -> Result<PlaybackSource, FourKHdHubError> {
+        // Total deadline like WP (dead-Best fix): mirror resolve
+        // (12s each) + preflight waves (8s) + retry wave could
+        // stack far past the play budget in silent "preparing".
+        // Playback 12s total, then fallback switches source;
+        // downloads keep 60s.
+        let budget = match intent {
+            ResolutionIntent::Playback => std::time::Duration::from_secs(12),
+            ResolutionIntent::Download => std::time::Duration::from_secs(60),
+        };
+        tokio::time::timeout(budget, self.resolve_release_inner(release, intent))
+            .await
+            .map_err(|_| {
+                FourKHdHubError::NoPlayableMirror(format!(
+                    "4KHDHub resolve timed out after {}s",
+                    budget.as_secs()
+                ))
+            })?
+    }
+
+    async fn resolve_release_inner(
+        &self,
+        release: &Release,
+        intent: ResolutionIntent,
+    ) -> Result<PlaybackSource, FourKHdHubError> {
         if release.provider != ProviderKind::FourKHdHub {
             return Err(FourKHdHubError::Parse(
                 "release belongs to another provider".into(),
@@ -470,7 +494,9 @@ impl FourKHdHubClient {
                 } else {
                     all_candidates.iter().take(3).collect()
                 };
-            for (url, label, headers) in retry_set {
+            // Parallel, capped at 6: sequential retry was up to
+            // 8 probes x 8s stacked (dead-Best fix).
+            let retry_futs = retry_set.into_iter().take(6).map(|(url, label, headers)| {
                 let mut merged = headers.clone();
                 if !merged
                     .iter()
@@ -484,16 +510,24 @@ impl FourKHdHubClient {
                 {
                     merged.push(("User-Agent".to_string(), BROWSER_UA.to_string()));
                 }
-                match self.preflight_with_seekable(url, &merged).await {
+                let this = self.clone();
+                let url = url.clone();
+                let label = label.clone();
+                async move {
+                    let res = this.preflight_with_seekable(&url, &merged).await;
+                    (label, merged, res)
+                }
+            });
+            for (label, merged, res) in futures::future::join_all(retry_futs).await {
+                match res {
                     Ok((playable_url, is_seekable)) => {
                         fallbacks.push((
                             is_seekable,
-                            hubcloud::score(&playable_url, label, intent),
+                            hubcloud::score(&playable_url, &label, intent),
                             playable_url,
-                            label.clone(),
+                            label,
                             merged,
                         ));
-                        break;
                     }
                     Err(e) => note_error(&mut mirror_errors, &e),
                 }
@@ -717,6 +751,9 @@ async fn resolve_mirror_url(
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
         .unwrap_or_default();
+    if host.contains("hubcloud.") && hubcloud::is_search_recover_url(mirror_url) {
+        return hubcloud::resolve_search_recover(client, mirror_url, intent, season, episode).await;
+    }
     if host.contains("hubcloud.") || host.contains("gdflix.") || host.contains("driveseed.") {
         if let (Some(season), Some(episode)) = (season, episode) {
             let html = client

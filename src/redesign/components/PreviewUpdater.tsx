@@ -11,7 +11,6 @@
 // with the tester's on-device GitHub token (never hardcoded) -> system
 // installer prompt via installAppUpdate.
 
-import { listen } from '@tauri-apps/api/event'
 import { useCallback, useEffect, useState } from 'react'
 import {
   checkPreviewBuild,
@@ -19,18 +18,17 @@ import {
   downloadPreviewBuild,
   formatBytes,
   getPreviewToken,
-  installAppUpdate,
   PREVIEW_BUILD_NUMBER,
   PREVIEW_BUILD_SHA,
   savePreviewToken,
   type PreviewBuildInfo,
 } from '../../api/moviebox'
+import { UpdateInstallPrompt } from './UpdateInstallPrompt'
 
 export function PreviewUpdater({ showToast }: { showToast: (msg: string) => void }) {
   const [info, setInfo] = useState<PreviewBuildInfo | null>(null)
   const [checking, setChecking] = useState(false)
-  const [downloading, setDownloading] = useState(false)
-  const [progress, setProgress] = useState<number | null>(null)
+  const [promptOpen, setPromptOpen] = useState(false)
   const [tokenSaved, setTokenSaved] = useState(false)
   const [tokenInput, setTokenInput] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -61,35 +59,13 @@ export function PreviewUpdater({ showToast }: { showToast: (msg: string) => void
     }
   }, [showToast])
 
-  const update = useCallback(async () => {
-    if (!info?.artifact_id) return
-    setDownloading(true)
-    setProgress(null)
-    setError(null)
-    let unlisten: (() => void) | null = null
-    try {
-      const token = await getPreviewToken()
-      if (!token) throw new Error('Add your GitHub token first — preview downloads need one')
-      unlisten = await listen<{ downloaded: number; total: number }>(
-        'preview-download-progress',
-        (ev) => {
-          if (ev.payload.total > 0) {
-            setProgress(Math.round((ev.payload.downloaded / ev.payload.total) * 100))
-          }
-        },
-      ).catch(() => null)
-      showToast(`Downloading preview #${info.run_number}…`)
-      const dl = await downloadPreviewBuild(token, info.artifact_id)
-      const res = await installAppUpdate(dl.path)
-      showToast(res.message)
-    } catch (e) {
-      setError(String(e))
-    } finally {
-      unlisten?.()
-      setDownloading(false)
-      setProgress(null)
-    }
-  }, [info, showToast])
+  const download = useCallback(async (): Promise<string> => {
+    if (!info?.artifact_id) throw new Error('No preview artifact')
+    const token = await getPreviewToken()
+    if (!token) throw new Error('Add your GitHub token first — preview downloads need one')
+    const dl = await downloadPreviewBuild(token, info.artifact_id)
+    return dl.path
+  }, [info])
 
   const saveToken = useCallback(async () => {
     setError(null)
@@ -126,16 +102,15 @@ export function PreviewUpdater({ showToast }: { showToast: (msg: string) => void
         {newer && info.artifact_id ? (
           <button
             type="button"
-            disabled={downloading}
-            onClick={() => void update()}
+            onClick={() => setPromptOpen(true)}
             className="h-9 px-4 rounded-full bg-white text-[#07080b] text-xs font-semibold shrink-0 disabled:opacity-50"
           >
-            {downloading ? (progress != null ? `${progress}%` : 'Downloading…') : 'Update'}
+            'Update'
           </button>
         ) : (
           <button
             type="button"
-            disabled={checking || downloading}
+            disabled={checking}
             onClick={() => void check()}
             className="h-9 px-4 rounded-full bg-white/[0.08] text-xs text-white font-medium shrink-0 disabled:opacity-50"
           >
@@ -186,6 +161,14 @@ export function PreviewUpdater({ showToast }: { showToast: (msg: string) => void
         </button>
       )}
       {error && <p className="text-xs text-red-300">{error}</p>}
+      {promptOpen && newer && (
+        <UpdateInstallPrompt
+          title={`Preview #${info.run_number} is ready`}
+          subtitle={info.artifact_size_bytes ? formatBytes(info.artifact_size_bytes) : 'Playora Preview'}
+          download={download}
+          onClose={() => setPromptOpen(false)}
+        />
+      )}
     </div>
   )
 }
