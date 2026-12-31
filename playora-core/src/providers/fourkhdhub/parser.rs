@@ -84,8 +84,8 @@ pub fn parse_search(base: &Url, html: &str) -> Result<Vec<CatalogItem>, FourKHdH
             year,
             poster_url,
             season_count: parse_season_count(&meta_text),
-        alt_titles: Vec::new(),
-        ids: Default::default(),
+            alt_titles: Vec::new(),
+            ids: Default::default(),
         });
     }
     Ok(items)
@@ -225,19 +225,19 @@ pub fn parse_releases(
                     Some(SourceMirror {
                         // Resolver must know this mirror is a pack
                         // folder even when the link label is bare.
-                        label: if pack
-                            && !super::hubcloud::is_season_pack_label(&label)
-                        {
+                        label: if pack && !super::hubcloud::is_season_pack_label(&label) {
                             format!("Complete Season {season} - {label}")
                         } else {
                             label
                         },
                         resolver_url: href.to_string(),
                         headers: Vec::new(),
-                        direct_file: !href.contains("hubcloud.")
-                            && !href.contains("hubdrive.")
-                            && !href.contains("greenmotors.")
-                            && !href.contains("greenmountmotors."),
+                        // direct_file truth: only a media/manifest
+                        // URL or known CDN endpoint is direct;
+                        // host pages (gdflix/pixeldrain/telegram)
+                        // must go through the resolver, not the
+                        // player as an HTML "quality rung".
+                        direct_file: super::hubcloud::is_direct_media_url(href),
                     })
                 })
                 .collect::<Vec<_>>();
@@ -684,7 +684,12 @@ mod tests {
         assert_eq!((pack.season, pack.episode), (Some(1), Some(3)));
         assert!(pack.mirrors[0].label.contains("Complete Season"));
         // Movie request drops packs; exact episode still gated.
-        assert!(super::parse_releases(html, 0, 0).unwrap().iter().all(|r| !r.filename.contains("Complete")));
+        assert!(
+            super::parse_releases(html, 0, 0)
+                .unwrap()
+                .iter()
+                .all(|r| !r.filename.contains("Complete"))
+        );
     }
 
     #[test]
@@ -718,5 +723,4 @@ mod tests {
         assert_eq!(releases.len(), 1);
         assert_eq!(releases[0].language, None);
     }
-
 }
