@@ -429,14 +429,13 @@ fn name_episode_marker(name: &str) -> Option<(usize, usize)> {
             while k < bytes.len() && bytes[k].is_ascii_digit() {
                 k += 1;
             }
-            if k > start
-                && (k >= bytes.len() || !bytes[k].is_ascii_alphanumeric())
-                && let (Ok(s), Ok(e)) = (
+            if k > start && (k >= bytes.len() || !bytes[k].is_ascii_alphanumeric()) {
+                if let (Ok(s), Ok(e)) = (
                     lower[i + 1..j].parse::<usize>(),
                     lower[start..k].parse::<usize>(),
-                )
-            {
-                return Some((s, e));
+                ) {
+                    return Some((s, e));
+                }
             }
         }
     }
@@ -459,9 +458,8 @@ fn pick_file_for(
     files: &[(usize, String, u64)],
     choice: FileChoice,
 ) -> Option<(usize, String, u64)> {
-    if let Some(idx) = choice.file_idx
-        && let Some(f) = files.iter().find(|(id, _, _)| *id == idx)
-    {
+    if let Some(idx) = choice.file_idx {
+        if let Some(f) = files.iter().find(|(id, _, _)| *id == idx) {
         let name = &f.1;
         let ep_ok = match (choice.season, choice.episode) {
             (Some(season), Some(episode)) => {
@@ -473,6 +471,7 @@ fn pick_file_for(
         // subtitle, archive, or the wrong episode in a pack.
         if is_video_file(name) && !is_sample_file(name) && ep_ok {
             return Some(f.clone());
+        }
         }
     }
     if let (Some(season), Some(episode)) = (choice.season, choice.episode) {
