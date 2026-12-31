@@ -659,6 +659,9 @@ fn enabled_providers(cfg: &config::Config) -> Vec<ProviderKind> {
     if cfg.hdhub4u_enabled {
         out.push(ProviderKind::HdHub4u);
     }
+    if cfg.bollyflix_enabled {
+        out.push(ProviderKind::BollyFlix);
+    }
     if cfg.uhdmovies_enabled {
         out.push(ProviderKind::UhdMovies);
     }
@@ -3906,6 +3909,7 @@ async fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
                 ("moviesdrive".to_string(), cfg.moviesdrive_enabled),
                 ("hdhub4u".to_string(), cfg.hdhub4u_enabled),
                 ("uhdmovies".to_string(), cfg.uhdmovies_enabled),
+                ("bollyflix".to_string(), cfg.bollyflix_enabled),
             ]
             .into_iter()
             .collect(),
@@ -3949,6 +3953,9 @@ async fn save_settings(
                 }
                 if let Some(v) = toggles.get("uhdmovies") {
                     cfg.uhdmovies_enabled = *v;
+                }
+                if let Some(v) = toggles.get("bollyflix") {
+                    cfg.bollyflix_enabled = *v;
                 }
             }
         });
