@@ -10,7 +10,7 @@ rust-version = "1.90.0"
 base64 = "0.23.0"
 dirs = "7.0.0"
 futures = "0.3.34"
-hickory-resolver = { version = "0.25.2", default-features = false, features = ["system-config", "tokio", "https-ring"] }
+hickory-resolver = { version = "0.25.2", default-features = false, features = ["system-config", "tokio", "https-ring", "webpki-roots"] }
 hmac = "0.13.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 libc = "0.2"
