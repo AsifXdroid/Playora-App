@@ -19,6 +19,32 @@ export function qualityRank(quality: string | null | undefined): number {
   return 0
 }
 
+/** CAM/HDTC/TS theatre capture: same resolution label, far worse
+ *  picture. Token-boundary only ("Camp" / "Wednesday" never match). */
+export function isCamRelease(release: Release): boolean {
+  const toks = new Set(rawTokens(`${release.filename} ${release.quality ?? ''}`))
+  return ['cam', 'hdcam', 'hdtc', 'hdts'].some((t) => toks.has(t)) &&
+    !toks.has('web') && !toks.has('webdl') && !toks.has('bluray')
+}
+
+/** Size per hour of runtime; 0 when size unknown. */
+export function gbPerHourOf(release: Release, opts: ScoreOptions = {}): number {
+  const size = release.size_bytes ?? 0
+  if (!size) return 0
+  const minutes =
+    opts.runtimeMinutes && opts.runtimeMinutes > 0 ? opts.runtimeMinutes : opts.isEpisode ? 25 : 120
+  return size / GB / (minutes / 60)
+}
+
+/** Efficient copy (user, 2026-12-31): a 700 MB 1080p episode is
+ *  good — same quality+language, smaller sane size wins. Sane =
+ *  at/above the junk floor for the claimed quality; below it the
+ *  file is likely a preview/bad encode, not efficiency. */
+export function isEfficientCopy(release: Release, opts: ScoreOptions = {}): boolean {
+  const g = gbPerHourOf(release, opts)
+  return g >= 0.4 && g <= 1.9 && qualityRank(release.quality) >= 2 && !isCamRelease(release)
+}
+
 // --- Audio-language signals (phase 1) -------------------------------
 // Backend `language` is authoritative when it names a language (or
 // Original): the filename is never re-parsed over it, so a title
@@ -346,6 +372,9 @@ export function scoreRelease(release: Release, opts: ScoreOptions = {}): number 
   if (opts.preferredQuality && qualityRank(opts.preferredQuality) === q && q > 0) {
     score += 12
   }
+  // CAM penalty inside the tier: 720p CAM loses to 480p WEB-DL,
+  // 1080p CAM loses to 720p WEB-DL (signal-truth phase 1).
+  if (isCamRelease(release)) score -= 35
 
   // Size per hour (A, user 2026-12-29): comfort 0.8–2.6 GB/h — a
   // 23-min episode is happy at 0.3–1.0 GB, a 2-hour movie at
@@ -368,6 +397,13 @@ export function scoreRelease(release: Release, opts: ScoreOptions = {}): number 
     else if (gbPerHour > 5) score -= Math.min(48, 12 + (gbPerHour - 5) * 8)
     else if (gbPerHour < 0.35) score -= 6 // likely a preview / bad encode
     else score += 4
+    // Efficient-copy preference: within sane sizes, smaller at the
+    // same quality scores higher (700 MB 1080p episode > 1.5 GB
+    // 1080p episode). Gradual, capped, never crosses language tier
+    // (tier sort runs first) and never rewards junk-floor files.
+    if (gbPerHour >= 0.4 && gbPerHour <= 2.6 && q >= 2) {
+      score += Math.round(10 * (1 - (gbPerHour - 0.4) / 2.2))
+    }
   }
 
   // Torrent health.
