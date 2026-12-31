@@ -51,12 +51,16 @@ fn domain_on_cooldown(base: &Url) -> bool {
 }
 
 fn cool_down_domain(base: &Url) {
+    cool_down_domain_secs(base, 300);
+}
+
+fn cool_down_domain_secs(base: &Url, secs: u64) {
     if let Some(host) = base.host_str()
         && let Ok(mut lock) = DOMAIN_COOLDOWN.lock()
     {
         lock.insert(
             host.to_string(),
-            std::time::Instant::now() + std::time::Duration::from_secs(300),
+            std::time::Instant::now() + std::time::Duration::from_secs(secs),
         );
     }
 }
@@ -77,11 +81,11 @@ pub const MOVIESDRIVE: WpSpec = WpSpec {
     domains_key: "moviesdrive",
     env_var: "MOVIEBOX_MOVIESDRIVE_URL",
     brand: "moviesdrive",
-    bases: &[
-        "https://new8.moviesdrive.cyou/",
-        "https://moviesdrive.pics/",
-        "https://new3.moviesdrive.beer/",
-    ],
+    // Live probe 2026-12-31: .pics NXDOMAIN, .beer redirects to
+    // homepage dropping the search query (a fast homepage could
+    // win the race and parse as search results). Only the
+    // verified base stays; domains.json supplies rotation.
+    bases: &["https://new8.moviesdrive.cyou/"],
 };
 
 pub const HDHUB4U: WpSpec = WpSpec {
@@ -90,12 +94,12 @@ pub const HDHUB4U: WpSpec = WpSpec {
     domains_key: "HDHUB4u",
     env_var: "MOVIEBOX_HDHUB4U_URL",
     brand: "hdhub4u",
-    bases: &[
-        "https://hdhub4u.md/",
-        "https://hdhub4u.fans/",
-        "https://hdhub4u.eco/",
-        "https://new19.hdhub4u.cl/",
-    ],
+    // Live probe 2026-12-31: .md/.fans serve an SEO parked page
+    // (200, no catalog), .eco NXDOMAIN. .cl is the real catalog
+    // (custom HTML, no wp-content — see is_catalog_html); it may
+    // 403 some IPs, which parks the provider briefly instead of
+    // burning a slot on every walk.
+    bases: &["https://new19.hdhub4u.cl/"],
 };
 
 pub const UHDMOVIES: WpSpec = WpSpec {
@@ -104,14 +108,21 @@ pub const UHDMOVIES: WpSpec = WpSpec {
     domains_key: "UHDMovies",
     env_var: "MOVIEBOX_UHDMOVIES_URL",
     brand: "uhdmovies",
-    bases: &[
-        "https://uhdmovies.ceo/",
-        "https://uhdmovies.my/",
-        "https://uhdmovies.email/",
-        "https://uhdmovies.beauty/",
-        "https://uhdmovies.autos/",
-        "https://uhdmovies.forum/",
-    ],
+    // Live probe 2026-12-31: .ceo/.my/.beauty/.autos NXDOMAIN,
+    // .email SSL error, .forum 403. Provider kept (domains.json
+    // may revive it) with only .forum; all-blocked parks it.
+    bases: &["https://uhdmovies.forum/"],
+};
+
+pub const BOLLYFLIX: WpSpec = WpSpec {
+    kind: ProviderKind::BollyFlix,
+    key: "bollyflix",
+    domains_key: "bollyflix",
+    env_var: "MOVIEBOX_BOLLYFLIX_URL",
+    brand: "bollyflix",
+    // Live-verified 2026-12-31: WP-REST search 200 JSON with
+    // Hindi/Dual posts, gdflix/fastdl mirrors in post HTML.
+    bases: &["https://new.bollyflix.ng/"],
 };
 
 #[derive(thiserror::Error, Debug)]
@@ -187,6 +198,76 @@ impl From<crate::providers::fourkhdhub::FourKHdHubError> for WpError {
     }
 }
 
+/// Shared domains.json fetch (4h cache, single-flight,
+/// stale-if-error, 10-min negative cache). Also used by
+/// 4KHDHub for its "4khdhub" rotation key.
+pub(crate) async fn domains_json(client: &reqwest::Client) -> Option<serde_json::Value> {
+    {
+        let fresh = DOMAINS_CACHE.lock().ok().and_then(|lock| {
+            lock.as_ref()
+                .filter(|(ts, _)| ts.elapsed() < std::time::Duration::from_secs(4 * 3600))
+                .map(|(_, v)| v.clone())
+        });
+        match fresh {
+            Some(v) => Some(v),
+            None => {
+                // Single-flight: one caller fetches, the rest
+                // wait and reuse. Stale-if-error: an expired
+                // cached copy beats no domain at all. Failed
+                // fetch is negative-cached 10 min.
+                let _guard = DOMAINS_FETCH_LOCK.lock().await;
+                let fresh = DOMAINS_CACHE.lock().ok().and_then(|lock| {
+                    lock.as_ref()
+                        .filter(|(ts, _)| ts.elapsed() < std::time::Duration::from_secs(4 * 3600))
+                        .map(|(_, v)| v.clone())
+                });
+                if let Some(v) = fresh {
+                    Some(v)
+                } else {
+                    let recently_failed = DOMAINS_LAST_FAIL
+                        .lock()
+                        .ok()
+                        .and_then(|lock| *lock)
+                        .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(600));
+                    let fetched = if recently_failed {
+                        None
+                    } else {
+                        async {
+                            let resp = client
+                                .get(DOMAINS_JSON)
+                                .timeout(std::time::Duration::from_secs(3))
+                                .send()
+                                .await
+                                .ok()?;
+                            let text = resp.text().await.ok()?;
+                            serde_json::from_str::<serde_json::Value>(&text).ok()
+                        }
+                        .await
+                    };
+                    match fetched {
+                        Some(v) => {
+                            if let Ok(mut lock) = DOMAINS_CACHE.lock() {
+                                *lock = Some((std::time::Instant::now(), v.clone()));
+                            }
+                            Some(v)
+                        }
+                        None => {
+                            if !recently_failed && let Ok(mut lock) = DOMAINS_LAST_FAIL.lock() {
+                                *lock = Some(std::time::Instant::now());
+                            }
+                            // Stale-if-error.
+                            DOMAINS_CACHE
+                                .lock()
+                                .ok()
+                                .and_then(|lock| lock.as_ref().map(|(_, v)| v.clone()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 type PageCache = Arc<Mutex<Option<(String, std::time::Instant, String)>>>;
 
 #[derive(Clone)]
@@ -195,6 +276,11 @@ pub struct WpClient {
     client: reqwest::Client,
     working_base: Arc<Mutex<Option<Url>>>,
     page_cache: PageCache,
+    /// Provider park: every base blocked/dead/non-catalog at once
+    /// (UHDMovies 0/6, 2026-12-31) — fail fast as couldn't-check
+    /// for 10 min instead of burning a walk slot every title.
+    /// Success clears it; domains.json rotation revives it.
+    parked_until: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl WpClient {
@@ -210,6 +296,7 @@ impl WpClient {
                 .unwrap_or_default(),
             working_base: Arc::new(Mutex::new(None)),
             page_cache: Arc::new(Mutex::new(None)),
+            parked_until: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -260,76 +347,7 @@ impl WpClient {
         {
             push(base.as_str(), &mut out);
         }
-        let cached_json = {
-            let fresh = DOMAINS_CACHE.lock().ok().and_then(|lock| {
-                lock.as_ref()
-                    .filter(|(ts, _)| ts.elapsed() < std::time::Duration::from_secs(4 * 3600))
-                    .map(|(_, v)| v.clone())
-            });
-            match fresh {
-                Some(v) => Some(v),
-                None => {
-                    // Single-flight: one caller fetches, the rest
-                    // wait and reuse. Stale-if-error: an expired
-                    // cached copy beats no domain at all. Failed
-                    // fetch is negative-cached 10 min.
-                    let _guard = DOMAINS_FETCH_LOCK.lock().await;
-                    let fresh = DOMAINS_CACHE.lock().ok().and_then(|lock| {
-                        lock.as_ref()
-                            .filter(|(ts, _)| {
-                                ts.elapsed() < std::time::Duration::from_secs(4 * 3600)
-                            })
-                            .map(|(_, v)| v.clone())
-                    });
-                    if let Some(v) = fresh {
-                        Some(v)
-                    } else {
-                        let recently_failed = DOMAINS_LAST_FAIL
-                            .lock()
-                            .ok()
-                            .and_then(|lock| *lock)
-                            .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(600));
-                        let fetched = if recently_failed {
-                            None
-                        } else {
-                            async {
-                                let resp = self
-                                    .client
-                                    .get(DOMAINS_JSON)
-                                    .timeout(std::time::Duration::from_secs(3))
-                                    .send()
-                                    .await
-                                    .ok()?;
-                                let text = resp.text().await.ok()?;
-                                serde_json::from_str::<serde_json::Value>(&text).ok()
-                            }
-                            .await
-                        };
-                        match fetched {
-                            Some(v) => {
-                                if let Ok(mut lock) = DOMAINS_CACHE.lock() {
-                                    *lock =
-                                        Some((std::time::Instant::now(), v.clone()));
-                                }
-                                Some(v)
-                            }
-                            None => {
-                                if !recently_failed
-                                    && let Ok(mut lock) = DOMAINS_LAST_FAIL.lock()
-                                {
-                                    *lock = Some(std::time::Instant::now());
-                                }
-                                // Stale-if-error.
-                                DOMAINS_CACHE
-                                    .lock()
-                                    .ok()
-                                    .and_then(|lock| lock.as_ref().map(|(_, v)| v.clone()))
-                            }
-                        }
-                    }
-                }
-            }
-        };
+        let cached_json = domains_json(&self.client).await;
         if let Some(json) = &cached_json
             && let Some(raw) = json.get(self.spec.domains_key).and_then(|v| v.as_str())
             && Url::parse(raw)
@@ -377,13 +395,21 @@ impl WpClient {
     ) -> Result<(Url, String), WpError>
     where
         F: Fn(&Url) -> Option<Url>,
-        V: Fn(&str) -> bool,
+        V: Fn(&Url, &str) -> bool,
     {
         use futures::stream::{FuturesUnordered, StreamExt};
         // One retry round with backoff when every base failed
         // transiently (timeout/connect/gateway): a bad network
         // moment must not read as "couldn't check" forever.
         // Blocked/rate-limited/parse failures never retry here.
+        if let Ok(lock) = self.parked_until.lock()
+            && lock.is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return Err(WpError::Blocked(format!(
+                "{} parked (all domains blocked/dead recently)",
+                self.spec.kind.label()
+            )));
+        }
         for attempt in 0..2 {
             if attempt > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -397,7 +423,11 @@ impl WpClient {
                 .collect();
             // All on cooldown: race them anyway rather than
             // reporting unreachable without trying.
-            let race_bases = if live_bases.is_empty() { all_bases } else { live_bases };
+            let race_bases = if live_bases.is_empty() {
+                all_bases
+            } else {
+                live_bases
+            };
             for base in race_bases {
                 let Some(url) = make_url(&base) else { continue };
                 let client = self.clone();
@@ -408,15 +438,23 @@ impl WpClient {
             }
             let mut last_err: Option<WpError> = None;
             let mut any_transient = false;
+            let mut saw_dead = false;
             while let Some((base, res)) = futs.next().await {
                 match res {
-                    Ok(text) if validate(&text) => {
+                    Ok(text) if validate(&base, &text) => {
                         if let Ok(mut lock) = self.working_base.lock() {
                             *lock = Some(base.clone());
+                        }
+                        if let Ok(mut lock) = self.parked_until.lock() {
+                            *lock = None;
                         }
                         return Ok((base, text));
                     }
                     Ok(_) => {
+                        // Parked/SEO/gateway 200: don't re-hit it
+                        // on every walk (hdhub4u.md/.fans).
+                        cool_down_domain_secs(&base, 900);
+                        saw_dead = true;
                         last_err = Some(WpError::Parse(format!(
                             "{} returned a non-catalog page",
                             self.spec.kind.label()
@@ -425,6 +463,12 @@ impl WpClient {
                     Err(e) => {
                         if matches!(e, WpError::Blocked(_) | WpError::RateLimited(_)) {
                             cool_down_domain(&base);
+                            saw_dead = true;
+                        }
+                        if matches!(&e, WpError::Network(n) if n.is_connect()) {
+                            // DNS NXDOMAIN / SSL / connect dead.
+                            cool_down_domain_secs(&base, 900);
+                            saw_dead = true;
                         }
                         any_transient |= e.is_transient();
                         last_err = Some(e);
@@ -436,6 +480,11 @@ impl WpClient {
             });
             if attempt == 0 && any_transient {
                 continue;
+            }
+            if saw_dead && !any_transient {
+                if let Ok(mut lock) = self.parked_until.lock() {
+                    *lock = Some(std::time::Instant::now() + std::time::Duration::from_secs(600));
+                }
             }
             return Err(err);
         }
@@ -458,7 +507,9 @@ impl WpClient {
                         .append_pair("_fields", "title,url,id");
                     Some(url)
                 },
-                |text| serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_array()),
+                |_base, text| {
+                    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_array())
+                },
             )
             .await;
         let mut rest_proven_empty = false;
@@ -477,7 +528,7 @@ impl WpClient {
                     url.query_pairs_mut().append_pair("s", &q);
                     Some(url)
                 },
-                |html| html.contains("wp-content") || html.contains("wp-json"),
+                |base, html| is_catalog_html(base, html),
             )
             .await;
         match html_res {
@@ -505,7 +556,9 @@ impl WpClient {
                         .append_pair("_fields", "title,link");
                     Some(url)
                 },
-                |text| serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_array()),
+                |_base, text| {
+                    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_array())
+                },
             )
             .await?;
         parse_wp_posts(self.spec.kind, &base, &text)
@@ -528,7 +581,7 @@ impl WpClient {
         let (_, html) = self
             .fetch_via_bases_validated(
                 |base| base.join(&path).ok(),
-                |html| html.contains("wp-content") || html.contains("wp-json"),
+                |base, html| is_post_html(base, html),
             )
             .await?;
         if let Ok(mut lock) = self.page_cache.lock() {
@@ -564,12 +617,11 @@ impl WpClient {
         let mut last_err: Option<WpError> = None;
         // Mirrors resolve in parallel (§4/§6): one dead host must
         // not eat the whole play budget sequentially.
-        let mirror_results = futures::future::join_all(
-            release.mirrors.iter().map(|mirror| {
-                let client = self.clone();
-                let mirror = mirror.clone();
-                let release = release.clone();
-                async move { client.resolve_mirror(&mirror, &release, intent).await }
+        let mirror_results = futures::future::join_all(release.mirrors.iter().map(|mirror| {
+            let client = self.clone();
+            let mirror = mirror.clone();
+            let release = release.clone();
+            async move { client.resolve_mirror(&mirror, &release, intent).await }
         }))
         .await;
         for res in mirror_results {
@@ -759,8 +811,7 @@ impl WpClient {
         // GDFlix / DriveSeed / shortener / unknown host page:
         // generic extractor, one hop deep. Packs require the
         // exact episode inside (phase 5).
-        self.resolve_host_page(&url, release, intent, 0, pack)
-            .await
+        self.resolve_host_page(&url, release, intent, 0, pack).await
     }
 
     /// Folder page -> exact-episode pick (shared with 4KHDHub).
@@ -1142,6 +1193,90 @@ fn find_part(title: &str) -> Option<u32> {
         .collect::<String>()
         .parse()
         .ok()
+}
+
+/// Catalog validation without requiring WordPress markers:
+/// HDHub4U's real catalog (new19.hdhub4u.cl, verified
+/// 2026-12-31) is custom HTML with no wp-content/wp-json, so
+/// the old check rejected it 100%. Structure decides instead:
+/// >=3 distinct same-host post links whose text carries release
+/// signal (quality + year/language/source). The parked SEO
+/// page on hdhub4u.md/.fans has one external link and no
+/// release links, so the gateway guard still rejects it.
+fn is_catalog_html(base: &Url, html: &str) -> bool {
+    if html.contains("wp-content") || html.contains("wp-json") {
+        return true;
+    }
+    let doc = Html::parse_document(html);
+    let mut seen: Vec<String> = Vec::new();
+    for node in doc.select(&SEL_LINKS) {
+        let Some(href) = node.value().attr("href") else {
+            continue;
+        };
+        let Ok(url) = base.join(href) else { continue };
+        if url.host_str() != base.host_str() {
+            continue;
+        }
+        let path = url.path();
+        if path.len() < 9
+            || path.contains("/category/")
+            || path.contains("/tag/")
+            || path.contains("/page/")
+            || path.contains("wp-")
+            || seen.iter().any(|p| p == path)
+        {
+            continue;
+        }
+        let Some(text) = text_of(Some(node)).filter(|t| t.len() > 8) else {
+            continue;
+        };
+        let release_signal = detect_quality(&text).is_some()
+            && (!crate::providers::models::extract_4digit_year(&text).is_empty()
+                || detect_language(&text).is_some()
+                || parse_season_number(&text).is_some());
+        if release_signal {
+            seen.push(path.to_string());
+            if seen.len() >= 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Post-page validation: WP markers, or an h1 plus mirror/
+/// download structure (custom-theme post pages).
+fn is_post_html(base: &Url, html: &str) -> bool {
+    if html.contains("wp-content") || html.contains("wp-json") {
+        return true;
+    }
+    let doc = Html::parse_document(html);
+    let has_h1 = doc
+        .select(&SEL_H1)
+        .any(|n| text_of(Some(n)).is_some_and(|t| t.len() > 8));
+    if !has_h1 {
+        return false;
+    }
+    let mut mirrors = 0usize;
+    for node in doc.select(&SEL_LINKS) {
+        let Some(href) = node.value().attr("href") else {
+            continue;
+        };
+        let label = text_of(Some(node)).unwrap_or_default();
+        if is_mirror_link(href, &label) {
+            mirrors += 1;
+            if mirrors >= 1 {
+                return true;
+            }
+        }
+    }
+    let _ = base;
+    // No mirror yet (details-only page): release headings count.
+    doc.select(&SEL_BLOCKS)
+        .filter_map(|b| text_of(Some(b)))
+        .filter(|t| context_signal(t))
+        .count()
+        >= 2
 }
 
 fn parse_wp_search(
@@ -1531,8 +1666,8 @@ pub fn parse_releases(
             // (hubcloud/gdflix/driveseed): the exact episode is
             // extracted at resolve, else that mirror fails
             // (phase 5). A pack for a movie request is useless.
-            let pack = hubcloud::is_season_pack_label(label)
-                || hubcloud::is_season_pack_label(&context);
+            let pack =
+                hubcloud::is_season_pack_label(label) || hubcloud::is_season_pack_label(&context);
             if label_lower.contains("zip")
                 || href
                     .to_ascii_lowercase()
@@ -1553,8 +1688,7 @@ pub fn parse_releases(
             if quality.is_none() && season == 0 {
                 continue;
             }
-            let parsed_se =
-                parse_season_episode(label).or_else(|| parse_season_episode(&context));
+            let parsed_se = parse_season_episode(label).or_else(|| parse_season_episode(&context));
             let link_season = parsed_se
                 .map(|v| v.0)
                 .or_else(|| parse_season_number(label))
@@ -2190,7 +2324,10 @@ mod tests {
         assert_eq!(ep[0].quality.as_deref(), Some("720p"));
         let movie = parse_releases(ProviderKind::HdHub4u, html, 0, 0);
         assert_eq!(movie.len(), 2);
-        assert_eq!(movie[0].language.as_deref(), Some("Hindi, English, Japanese"));
+        assert_eq!(
+            movie[0].language.as_deref(),
+            Some("Hindi, English, Japanese")
+        );
     }
 
     #[tokio::test]
@@ -2225,6 +2362,37 @@ mod tests {
         let items = client.search("Dune").await.expect("live search");
         println!("uhdmovies: {:?}", items.len());
         assert!(!items.is_empty());
+    }
+
+    #[test]
+    fn catalog_validator_accepts_custom_html_rejects_parked() {
+        let base = Url::parse("https://new19.hdhub4u.cl/").unwrap();
+        let catalog = r#"<html><body><h1>Latest Releases</h1>
+        <a href="/dune-part-three-2026-hindi-1080p/">Dune Part Three (2026) Hindi 1080p WEB-DL</a>
+        <a href="/dark-season-2-hindi-720p/">Dark Season 2 Hindi 720p WEB-DL</a>
+        <a href="/king-2026-hindi-480p/">King (2026) Hindi 480p HDTC</a>
+        </body></html>"#;
+        assert!(is_catalog_html(&base, catalog));
+        assert_eq!(
+            parse_html_search(ProviderKind::HdHub4u, &base, catalog).len(),
+            3
+        );
+        // Parked SEO page shape (hdhub4u.md/.fans): prose + one
+        // external link, no release links — still rejected.
+        let parked = r#"<html><body><h1>HDHub4u</h1>
+        <h2>Brief overview of HDHub4u website</h2>
+        <p><a href="https://hdhub4u.ms">HDHub4u</a> is the ultimate
+        destination for movies in Hindi and English 1080p quality.</p>
+        </body></html>"#;
+        assert!(!is_catalog_html(&base, parked));
+        assert!(!is_post_html(&base, parked));
+        // Custom-theme post page: h1 + mirror link, no WP markers.
+        assert!(is_post_html(&base, MOVIE_HTML));
+        // Pruned bases stay pruned; working base first.
+        assert_eq!(MOVIESDRIVE.bases, &["https://new8.moviesdrive.cyou/"]);
+        assert_eq!(HDHUB4U.bases, &["https://new19.hdhub4u.cl/"]);
+        assert_eq!(UHDMOVIES.bases, &["https://uhdmovies.forum/"]);
+        assert_eq!(BOLLYFLIX.bases, &["https://new.bollyflix.ng/"]);
     }
 
     #[test]
