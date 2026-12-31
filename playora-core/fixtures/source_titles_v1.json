@@ -1,0 +1,13 @@
+{
+  "version": "source-titles-v1",
+  "titles": [
+    {"id":"hindi_movie","title":"Dangal","year":2016,"media_type":"movie","season":0,"episode":0,"expectation":"released Hindi movie"},
+    {"id":"dubbed_movie","title":"Avengers: Endgame","year":2019,"media_type":"movie","season":0,"episode":0,"expectation":"English movie with a Hindi dub somewhere; actual index coverage unknown"},
+    {"id":"series_episode","title":"The Last of Us","year":2023,"media_type":"series","season":1,"episode":1,"expectation":"specific episode and efficient-copy test (81 min)"},
+    {"id":"anime_episode","title":"Death Note","year":2006,"media_type":"anime","season":1,"episode":1,"expectation":"anime episode; exact season mapping must be checked"},
+    {"id":"hindi_anime","title":"Solo Leveling","year":2024,"media_type":"anime","season":1,"episode":1,"expectation":"Hindi-dub anime; availability per source unknown"},
+    {"id":"future_none","title":"The Batman Part II","year":2027,"media_type":"movie","season":0,"episode":0,"expectation":"unreleased on 2026-12-31; clean none is pass"},
+    {"id":"remake_1978","title":"Don","year":1978,"media_type":"movie","season":0,"episode":0,"expectation":"avoid merging 2006 remake"},
+    {"id":"remake_2006","title":"Don","year":2006,"media_type":"movie","season":0,"episode":0,"expectation":"avoid merging 1978 original"}
+  ]
+}
