@@ -1,22 +1,22 @@
-# Preview builds for the `muse` branch (Playora).
+# Preview builds for the `core-rebuild` branch (Playora Preview).
 #
-# Every push to `muse` builds a signed Android APK and uploads it as a
-# workflow artifact. NOTHING is published to Releases — the APK is only
+# Every push builds a signed Android APK and uploads it as a workflow
+# artifact. NOTHING is published to Releases — the APK is only
 # downloadable from the Actions run page (Actions tab -> the run ->
 # Artifacts at the bottom). `main` and the live releases are never touched.
 #
-# The APK is signed with the same release key as the live app, so it
-# installs over the installed app. versionCode is minutes since the Unix
-# epoch: it always grows, so a preview always installs over the live app.
-# NOTE: before the next real release, the release workflow should switch
-# to the same versionCode scheme, so the release can install over a
-# preview build too.
+# Preview identity (user, 2026-12-31): applicationId com.playora.app and
+# label "Playora Preview", so a preview installs BESIDE the stable app
+# (com.moviebox.gui) with separate data — both can be compared side by
+# side. Same signing key, so a newer preview updates the preview app.
+# versionCode is minutes since the Unix epoch: it always grows.
 
 name: Muse Preview Build
 
 on:
   push:
     branches:
+      - core-rebuild
       - muse
     paths:
       - 'src/**'
@@ -88,15 +88,49 @@ jobs:
       - name: Prepare Android versionCode / versionName
         run: |
           # versionCode must increase with every build or Android will
-          # refuse to install over the current app. Minutes since the
-          # Unix epoch grow forever, so a preview always installs over
-          # the live app (whose code is a small run number).
+          # refuse to install over the current preview. Minutes since
+          # the Unix epoch grow forever.
           VERSION_CODE=$(( $(date -u +%s) / 60 ))
           cat > src-tauri/gen/android/app/tauri.properties <<EOF
           tauri.android.versionCode=${VERSION_CODE}
-          tauri.android.versionName=${{ steps.version.outputs.version }}
+          tauri.android.versionName=${{ steps.version.outputs.version }}-preview.${{ github.run_number }}
           EOF
           cat src-tauri/gen/android/app/tauri.properties
+
+      - name: Preview identity (com.playora.app, installs beside stable)
+        run: |
+          # Stable stays com.moviebox.gui. Preview gets its own ID + label
+          # so both install together with separate data. Only the
+          # applicationId changes: the Kotlin namespace/package stays
+          # com.moviebox.gui (JNI/plugin class names depend on it), and
+          # the FileProvider authority already uses ${applicationId}.
+          python3 - <<'PYEOF'
+          import json, pathlib
+          conf = pathlib.Path('src-tauri/tauri.conf.json')
+          data = json.loads(conf.read_text())
+          data['identifier'] = 'com.playora.app'
+          data['productName'] = 'Playora Preview'
+          conf.write_text(json.dumps(data, indent=2) + '\n')
+          gradle = pathlib.Path('src-tauri/gen/android/app/build.gradle.kts')
+          g = gradle.read_text()
+          assert 'applicationId = "com.moviebox.gui"' in g
+          gradle.write_text(g.replace(
+              'applicationId = "com.moviebox.gui"',
+              'applicationId = "com.playora.app"'))
+          strings = pathlib.Path('src-tauri/gen/android/app/src/main/res/values/strings.xml')
+          t = strings.read_text().replace('"Playora"', '"Playora Preview"')
+          strings.write_text(t)
+          print('preview identity set')
+          PYEOF
+          # Preview icon: same popcorn + violet "P" badge, so preview and
+          # stable are tellable apart on the home screen. Pre-generated
+          # RGBA PNGs (verified) under src-tauri/icons-preview/.
+          cp -r src-tauri/icons-preview/gen/android/app/src/main/res/mipmap-* \
+            src-tauri/gen/android/app/src/main/res/
+          cp src-tauri/icons-preview/icons/*.png src-tauri/icons/
+          grep -n 'applicationId' src-tauri/gen/android/app/build.gradle.kts
+          grep -n 'identifier\|productName' src-tauri/tauri.conf.json
+          grep -n 'app_name' src-tauri/gen/android/app/src/main/res/values/strings.xml
 
       - name: Decode release keystore (if secrets are configured)
         id: signing
@@ -117,6 +151,10 @@ jobs:
           # previews" Settings section ONLY when this is set. The release
           # workflow never sets it, so regular users never see it.
           VITE_MOVIEBOX_PREVIEW: '1'
+          # Baked into the preview app so its updater can compare the
+          # installed build against the latest successful preview run.
+          VITE_PREVIEW_BUILD_NUMBER: ${{ github.run_number }}
+          VITE_PREVIEW_BUILD_SHA: ${{ github.sha }}
         run: |
           export PATH="$TOOLCHAIN:$PATH"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
