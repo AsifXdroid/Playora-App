@@ -1,0 +1,6 @@
+interface:
+  display_name: "Playora App"
+  short_description: "Repo-specific patterns and workflows for Playora-App"
+  default_prompt: "Use the Playora-App repo skill to follow existing architecture, testing, and workflow conventions."
+policy:
+  allow_implicit_invocation: true
