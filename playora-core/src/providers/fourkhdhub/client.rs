@@ -75,6 +75,8 @@ pub struct FourKHdHubClient {
     client: reqwest::Client,
     bases: Vec<Url>,
     working_base: std::sync::Arc<std::sync::Mutex<Option<Url>>>,
+    /// domains.json "4khdhub" rotation base, refreshed lazily.
+    remote_base: std::sync::Arc<std::sync::Mutex<Option<Url>>>,
     page_cache: PageCache,
 }
 
@@ -124,6 +126,7 @@ impl FourKHdHubClient {
             client: build_client(),
             bases,
             working_base: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            remote_base: std::sync::Arc::new(std::sync::Mutex::new(None)),
             page_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
@@ -135,12 +138,34 @@ impl FourKHdHubClient {
         {
             out.push(base.clone());
         }
+        if let Ok(lock) = self.remote_base.lock()
+            && let Some(base) = lock.as_ref()
+            && !out.iter().any(|b| b.as_str() == base.as_str())
+        {
+            out.push(base.clone());
+        }
         for base in &self.bases {
             if !out.iter().any(|b| b.as_str() == base.as_str()) {
                 out.push(base.clone());
             }
         }
         out
+    }
+
+    async fn refresh_remote_base(&self) {
+        if let Some(json) = crate::providers::wordpress::domains_json(&self.client).await
+            && let Some(raw) = json.get("4khdhub").and_then(|v| v.as_str())
+            && let Ok(mut url) = Url::parse(raw)
+            && url.scheme() == "https"
+            && url.host_str().is_some_and(|h| h.contains("4khdhub"))
+        {
+            if !url.path().ends_with('/') {
+                url.set_path(&format!("{}/", url.path()));
+            }
+            if let Ok(mut lock) = self.remote_base.lock() {
+                *lock = Some(url);
+            }
+        }
     }
 
     fn referer(&self) -> String {
@@ -162,6 +187,7 @@ impl FourKHdHubClient {
         F: Fn(&Url) -> Option<Url>,
         V: Fn(&str) -> bool,
     {
+        self.refresh_remote_base().await;
         let mut last_err: Option<FourKHdHubError> = None;
         for base in self.candidate_bases() {
             let Some(url) = make_url(&base) else { continue };
@@ -181,9 +207,8 @@ impl FourKHdHubClient {
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| {
-            FourKHdHubError::NoPlayableMirror("4KHDHub unreachable".into())
-        }))
+        Err(last_err
+            .unwrap_or_else(|| FourKHdHubError::NoPlayableMirror("4KHDHub unreachable".into())))
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<CatalogItem>, FourKHdHubError> {
@@ -203,10 +228,7 @@ impl FourKHdHubClient {
 
     /// Latest-releases listing page (empty search = front page; page 2+
     /// uses the site's own `pagex` pagination, verified live 2026-12-12).
-    pub async fn latest_catalog(
-        &self,
-        page: usize,
-    ) -> Result<Vec<CatalogItem>, FourKHdHubError> {
+    pub async fn latest_catalog(&self, page: usize) -> Result<Vec<CatalogItem>, FourKHdHubError> {
         let html = self
             .fetch_via_bases(
                 |base| {
@@ -227,10 +249,7 @@ impl FourKHdHubClient {
     /// The site's real ANIME category listing
     /// (`/category/anime/`, 18 cards/page, verified live 2026-12-12) —
     /// same card markup as search, so the search parser applies.
-    pub async fn anime_catalog(
-        &self,
-        page: usize,
-    ) -> Result<Vec<CatalogItem>, FourKHdHubError> {
+    pub async fn anime_catalog(&self, page: usize) -> Result<Vec<CatalogItem>, FourKHdHubError> {
         let html = self
             .fetch_via_bases(
                 |base| {
@@ -444,10 +463,16 @@ impl FourKHdHubClient {
                 };
             for (url, label, headers) in retry_set {
                 let mut merged = headers.clone();
-                if !merged.iter().any(|(n, _)| n.eq_ignore_ascii_case("referer")) {
+                if !merged
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case("referer"))
+                {
                     merged.push(("Referer".to_string(), referer.clone()));
                 }
-                if !merged.iter().any(|(n, _)| n.eq_ignore_ascii_case("user-agent")) {
+                if !merged
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case("user-agent"))
+                {
                     merged.push(("User-Agent".to_string(), BROWSER_UA.to_string()));
                 }
                 match self.preflight_with_seekable(url, &merged).await {
@@ -639,11 +664,7 @@ impl FourKHdHubClient {
             .join(id.trim_start_matches('/'))
             .map_err(|_| FourKHdHubError::InvalidUrl(id.to_string()))?;
         // Absolute ids must point at a known rotation host.
-        if !self
-            .bases
-            .iter()
-            .any(|b| b.host_str() == url.host_str())
-        {
+        if !self.bases.iter().any(|b| b.host_str() == url.host_str()) {
             return Err(FourKHdHubError::InvalidUrl(id.to_string()));
         }
         Ok(url)
@@ -683,10 +704,7 @@ async fn resolve_mirror_url(
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
         .unwrap_or_default();
-    if host.contains("hubcloud.")
-        || host.contains("gdflix.")
-        || host.contains("driveseed.")
-    {
+    if host.contains("hubcloud.") || host.contains("gdflix.") || host.contains("driveseed.") {
         if let (Some(season), Some(episode)) = (season, episode) {
             let html = client
                 .get(mirror_url)
