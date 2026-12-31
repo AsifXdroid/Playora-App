@@ -184,8 +184,8 @@ impl DramachiClient {
                 year: item.year.filter(|y| !y.trim().is_empty()),
                 poster_url,
                 season_count: None,
-        alt_titles: Vec::new(),
-        ids: Default::default(),
+                alt_titles: Vec::new(),
+                ids: Default::default(),
             });
         }
         results
@@ -416,8 +416,7 @@ impl DramachiClient {
                             let mut seen_ep_numbers = std::collections::HashSet::new();
                             let mut unique_eps = Vec::new();
                             for (idx, ep) in episodes.iter().enumerate() {
-                                let ep_num =
-                                    parse_episode_number(&ep.f_title).unwrap_or(idx + 1);
+                                let ep_num = parse_episode_number(&ep.f_title).unwrap_or(idx + 1);
                                 if seen_ep_numbers.insert(ep_num) {
                                     let clean_title = clean_episode_title(&ep.f_title);
                                     unique_eps.push(Episode {
@@ -474,8 +473,8 @@ impl DramachiClient {
             genres,
             seasons: seasons_vec,
             dubs: dubs_vec,
-        alt_titles: Vec::new(),
-        ids: Default::default(),
+            alt_titles: Vec::new(),
+            ids: Default::default(),
         })
     }
 
@@ -566,10 +565,7 @@ impl DramachiClient {
                 "invalid hostInfo host in getFile".to_string(),
             ));
         }
-        let stream_url = format!(
-            "https://{host}/cdn/{}",
-            raw_url.trim_start_matches('/')
-        );
+        let stream_url = format!("https://{host}/cdn/{}", raw_url.trim_start_matches('/'));
         let parsed = url::Url::parse(&stream_url)
             .map_err(|e| DramachiError::Parsing(format!("invalid stream url: {e}")))?;
         if parsed.scheme() != "https" && parsed.scheme() != "http" {
@@ -604,9 +600,7 @@ impl DramachiClient {
         let plans = match self.fetch_title_details(title_id).await {
             Ok(data) => {
                 let plans = select_rip_plans(&data, season, target_rip);
-                if plans.is_empty()
-                    && data.seasons.as_ref().is_none_or(|m| m.is_empty())
-                {
+                if plans.is_empty() && data.seasons.as_ref().is_none_or(|m| m.is_empty()) {
                     // No season metadata at all: keep the old
                     // guessed-rip single fetch.
                     vec![RipPlan {
@@ -805,8 +799,7 @@ struct RipPlan {
 }
 
 fn group_season_number(key: &str, group: &DramachiSeasonGroup) -> Option<usize> {
-    extract_leading_season_number(key)
-        .or_else(|| extract_leading_season_number(&group.season_name))
+    extract_leading_season_number(key).or_else(|| extract_leading_season_number(&group.season_name))
 }
 
 /// Rip plans for one episode (phase 2): versions from the exact
@@ -901,7 +894,10 @@ fn f_title_season(f_title: &str) -> Option<usize> {
         }
         let after = &rest[digits.len()..];
         if after.starts_with('E')
-            && after[1..].chars().next().is_some_and(|c| c.is_ascii_digit())
+            && after[1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
         {
             return digits.parse().ok();
         }
@@ -920,11 +916,18 @@ fn matched_episode_items<'a>(
     primary: bool,
 ) -> Vec<&'a DramachiEpisodeItem> {
     if season == 0 && episode == 0 {
-        return episodes.iter().collect();
+        // Movie mode: the list is file variants/parts of one
+        // movie. Sample/trailer/teaser/preview entries and split
+        // part>=2 are not the movie; cap the fan-out so a long
+        // variant list cannot burn the resolve budget.
+        return episodes
+            .iter()
+            .filter(|ep| !is_movie_junk_title(&ep.f_title))
+            .take(8)
+            .collect();
     }
-    let season_ok = |ep: &DramachiEpisodeItem| {
-        f_title_season(&ep.f_title).is_none_or(|s| s == season)
-    };
+    let season_ok =
+        |ep: &DramachiEpisodeItem| f_title_season(&ep.f_title).is_none_or(|s| s == season);
     let exact: Vec<&DramachiEpisodeItem> = episodes
         .iter()
         .filter(|ep| season_ok(ep) && parse_episode_number(&ep.f_title) == Some(episode))
@@ -934,11 +937,65 @@ fn matched_episode_items<'a>(
     }
     if primary && episode > 0 && episode <= episodes.len() {
         let candidate = &episodes[episode - 1];
-        if season_ok(candidate) {
+        // Positional fallback only when the candidate does not
+        // provably name a different episode: a list missing E2
+        // puts E3 at position 2, and playing it is a silent
+        // wrong episode (dead-Best fix).
+        let ep_ok = parse_episode_number(&candidate.f_title).is_none_or(|n| n == episode);
+        if season_ok(candidate) && ep_ok {
             return vec![candidate];
         }
     }
     Vec::new()
+}
+
+/// Movie-mode junk f_title: sample/trailer/teaser/preview token,
+/// or split part>=2 in split shape (glued part2/cd2, "part 2 of",
+/// part after quality/year). A sequel title ("Part Two",
+/// "Part 2 2024") stays.
+fn is_movie_junk_title(f_title: &str) -> bool {
+    let lower = f_title.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "sample" | "trailer" | "teaser" | "preview"))
+    {
+        return true;
+    }
+    let signal = |t: &str| {
+        matches!(
+            t,
+            "480p" | "720p" | "1080p" | "2160p" | "4k" | "web" | "bluray"
+        ) || (t.len() == 4 && t.chars().all(|c| c.is_ascii_digit()))
+    };
+    for (i, token) in tokens.iter().enumerate() {
+        for prefix in ["part", "pt", "cd", "disc", "dvd"] {
+            if let Some(rest) = token.strip_prefix(prefix)
+                && !rest.is_empty()
+                && rest.len() <= 2
+                && rest.chars().all(|c| c.is_ascii_digit())
+                && rest.parse::<usize>().is_ok_and(|n| n >= 2)
+            {
+                let before = tokens[..i].iter().any(|t| signal(t));
+                let after = tokens[i + 1..].iter().any(|t| signal(t));
+                if before || !after {
+                    return true;
+                }
+            }
+        }
+        if *token == "part"
+            && let Some(next) = tokens.get(i + 1)
+            && next.parse::<usize>().is_ok_and(|n| n >= 2)
+            && (tokens.get(i + 2).is_some_and(|t| *t == "of")
+                || tokens[..i].iter().any(|t| signal(t)))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Language stamp for a Dramachi rip: version_name first
@@ -1127,9 +1184,16 @@ mod tests {
             disk: "d".into(),
             ..Default::default()
         };
-        let eps = vec![item("Show S01E01"), item("Show S01E02"), item("Show S01E03")];
+        let eps = vec![
+            item("Show S01E01"),
+            item("Show S01E02"),
+            item("Show S01E03"),
+        ];
         assert_eq!(matched_episode_items(&eps, 1, 2, false).len(), 1);
-        assert_eq!(matched_episode_items(&eps, 1, 2, false)[0].f_title, "Show S01E02");
+        assert_eq!(
+            matched_episode_items(&eps, 1, 2, false)[0].f_title,
+            "Show S01E02"
+        );
         // Unnumbered list: fan-out gets nothing, primary positional.
         let unnumbered = vec![item("Show Part A"), item("Show Part B")];
         assert!(matched_episode_items(&unnumbered, 1, 2, false).is_empty());
@@ -1138,6 +1202,31 @@ mod tests {
         let wrong = vec![item("Show S02E01"), item("Show S02E02")];
         assert!(matched_episode_items(&wrong, 1, 2, true).is_empty());
         assert!(matched_episode_items(&wrong, 1, 2, false).is_empty());
+        // Missing E2: position 2 holds E3 — positional must not
+        // silently play the wrong episode.
+        let missing = vec![
+            item("Show S01E01"),
+            item("Show S01E03"),
+            item("Show S01E04"),
+        ];
+        assert!(matched_episode_items(&missing, 1, 2, true).is_empty());
+        // Movie mode: junk filtered, sequel Part Two kept, capped.
+        let movie = vec![
+            item("Movie 2024 1080p"),
+            item("Movie Sample"),
+            item("Movie Trailer"),
+            item("Movie 2024 1080p part2"),
+            item("Movie Part Two 2024 1080p"),
+        ];
+        let kept: Vec<&str> = matched_episode_items(&movie, 0, 0, true)
+            .iter()
+            .map(|e| e.f_title.as_str())
+            .collect();
+        assert_eq!(kept, vec!["Movie 2024 1080p", "Movie Part Two 2024 1080p"]);
+        let many: Vec<_> = (0..20)
+            .map(|i| item(&format!("Movie 2024 {}p", 360 + i)))
+            .collect();
+        assert_eq!(matched_episode_items(&many, 0, 0, true).len(), 8);
     }
 
     #[test]
