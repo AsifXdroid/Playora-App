@@ -2096,8 +2096,7 @@ impl PlayoraService {
             }
         };
         match &res {
-            Ok(rels) if !rels.is_empty() => self.router.record_success(provider, started.elapsed()),
-            Ok(_) => {}
+            Ok(_) => self.router.record_success(provider, started.elapsed()),
             Err(e) => self.router.record_failure(provider, e),
         }
         res
@@ -2181,10 +2180,10 @@ impl PlayoraService {
         if details.seasons.is_empty() {
             return true;
         }
-        details
-            .seasons
-            .iter()
-            .any(|s| s.number == season && s.episodes.iter().any(|e| e.number == episode))
+        match details.seasons.iter().find(|s| s.number == season) {
+            Some(s) => s.episodes.is_empty() || s.episodes.iter().any(|e| e.number == episode),
+            None => false,
+        }
     }
 
     fn cached_match(
@@ -2316,6 +2315,35 @@ impl PlayoraService {
         // not season 1's count — deriving from it would shift
         // every offset (cold start stays unknown, never wrong).
         let counts = learned_counts;
+        // Multi-season continuous absolute numbering (e.g. Dramachi
+        // AoT S1=1..25, S2=26..37): exact only when every prior
+        // season 1..season is present and the target season's lowest
+        // episode number equals prior_count + 1 (zero offset guessing).
+        if season > 1
+            && let Some(target) = details.seasons.iter().find(|s| s.number == season)
+            && !target.episodes.is_empty()
+        {
+            let mut prior_count = 0usize;
+            let mut contiguous = true;
+            for prev in 1..season {
+                match details.seasons.iter().find(|s| s.number == prev) {
+                    Some(ps) if !ps.episodes.is_empty() => prior_count += ps.episodes.len(),
+                    _ => {
+                        contiguous = false;
+                        break;
+                    }
+                }
+            }
+            if contiguous {
+                let min_ep = target.episodes.iter().map(|e| e.number).min().unwrap_or(0);
+                if min_ep == prior_count + 1 {
+                    let abs = prior_count + episode;
+                    if target.episodes.iter().any(|e| e.number == abs) {
+                        return Some((season, abs));
+                    }
+                }
+            }
+        }
         // Single absolute list: S2E5 -> (1, absolute).
         if details.seasons.len() == 1 && !counts.is_empty() {
             if let Some(abs) = absolute_episode_by_season(counts, season, episode) {
@@ -2693,6 +2721,16 @@ impl PlayoraService {
         let ranked_names = rank_alias_names(&effective_names, 16);
         let mut variants: Vec<String> = Vec::new();
         for raw in ranked_names.iter().map(|t| t.as_str()) {
+            let trimmed = raw.trim();
+            if trimmed.contains('&')
+                && trimmed.chars().count() <= 80
+                && !variants.iter().any(|v| v.eq_ignore_ascii_case(trimmed))
+            {
+                variants.push(trimmed.to_string());
+                if variants.len() >= 8 {
+                    break;
+                }
+            }
             let norm = parse_title(raw, media_type.is_episodic()).base;
             if norm.is_empty() || norm.chars().count() > 80 || variants.contains(&norm) {
                 continue;
@@ -2764,7 +2802,7 @@ impl PlayoraService {
                 let hits = match result {
                     Ok(Ok(hits)) => hits,
                     Ok(Err(e)) => {
-                        if first_err.is_none() {
+                        if first_err.is_none() && !matches!(e, ProviderError::NotFound) {
                             first_err = Some(e);
                         }
                         continue;
@@ -2841,15 +2879,10 @@ impl PlayoraService {
                     ProviderError::Network(format!("{} search failed", provider.label()))
                 }));
             }
-            if first_err.is_some() {
-                // One variant answered empty, another timed out on
-                // slow mobile data: the provider WAS checked with
-                // the known names. Proven-none for the sheet, but
-                // never negative-cached (partial check) and never
-                // dead-marking (alias/dead gates handle that).
-                // One poisoned variant used to flip every provider
-                // to couldn't-check (2026-12-31).
-                return Ok(ProviderAttempt::ProvenNone);
+            if let Some(err) = first_err {
+                // One variant answered empty, another errored/timed out:
+                // that is couldn't-check, never proven-none.
+                return Err(err);
             }
             // Title-level no-match — the one case the negative
             // cache records, and only when the name set is final.
@@ -2959,6 +2992,12 @@ impl PlayoraService {
             .await
             {
                 Ok(Ok(r)) => r,
+                Ok(Err(ProviderError::NotFound)) => {
+                    // Explicit empty answer (e.g. MovieBox returns NotFound only
+                    // when placeholders == 0 and play_info succeeded with no files).
+                    saw_empty_streams = true;
+                    continue;
+                }
                 Ok(Err(e)) => {
                     if first_trial_err.is_none() {
                         first_trial_err = Some(e);
@@ -3085,7 +3124,7 @@ impl PlayoraService {
         progress: Option<SwitchProgressCallback>,
     ) -> SwitchOutcome {
         let deadline = Instant::now() + SWITCH_BUDGET;
-        let is_series = media_type == MediaType::Series || season > 0 || episode > 0;
+        let is_series = media_type.is_episodic() || season > 0 || episode > 0;
         let mut checked: Vec<ProviderKind> = vec![preferred];
         let mut unreachable: Vec<ProviderKind> = Vec::new();
         let mut unchecked: Vec<ProviderKind> = Vec::new();
@@ -3465,10 +3504,19 @@ impl PlayoraService {
             // provider, never proven-none / dead-markable.
             let checked: Vec<ProviderKind> =
                 enabled.iter().copied().filter(|p| !p.is_bdix()).collect();
+            let mut provider_errors = std::collections::HashMap::new();
+            for p in &checked {
+                provider_errors.insert(
+                    p.cache_key().to_string(),
+                    "alternatives walk timed out joining background task".to_string(),
+                );
+            }
             AlternativesResult {
                 candidates: Vec::new(),
                 unreachable: checked.clone(),
                 checked,
+                provider_errors,
+                addon_errors: Vec::new(),
             }
         })
     }
@@ -3494,7 +3542,7 @@ impl PlayoraService {
             ALTERNATIVES_BUDGET
         };
         let deadline = Instant::now() + budget;
-        let is_series = media_type == MediaType::Series || season > 0 || episode > 0;
+        let is_series = media_type.is_episodic() || season > 0 || episode > 0;
         let alias_key = match_cache_key(title, year, media_type);
         let fresh_aliases = match self.alias_cached(&alias_key) {
             Some((entry, true)) => Some(entry),
@@ -3528,6 +3576,9 @@ impl PlayoraService {
         let mut seen: Vec<ProviderKind> = Vec::new();
         let mut providers: Vec<ProviderKind> = Vec::new();
         let mut breaker_unreachable: Vec<ProviderKind> = Vec::new();
+        let mut provider_errors: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let addon_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let mut skipped_negative_cache = false;
         for provider in order {
             if seen.contains(&provider) || !enabled.contains(&provider) || provider.is_bdix() {
@@ -3555,6 +3606,10 @@ impl PlayoraService {
             // and it blocks any dead verdict below.
             if !self.router.try_admit(provider) {
                 breaker_unreachable.push(provider);
+                provider_errors.insert(
+                    provider.cache_key().to_string(),
+                    "circuit breaker open (cooling down after recent errors)".to_string(),
+                );
                 continue;
             }
             providers.push(provider);
@@ -3571,6 +3626,7 @@ impl PlayoraService {
                       delay: Duration| {
             let svc = self.clone();
             let title_owned = title.to_string();
+            let addon_errs = Arc::clone(&addon_errors);
             futs.push(async move {
                 // Stagger (2026-12-31): priority providers get the
                 // slow link first; the rest start 2.5 s later
@@ -3584,7 +3640,7 @@ impl PlayoraService {
                 // known IMDb/Kitsu IDs in the sheet.
                 let attempt = async {
                     if provider == ProviderKind::Addons {
-                        svc.try_addons_deadline(
+                        svc.try_addons_deadline_inner(
                             &title_owned,
                             &alt,
                             year,
@@ -3593,6 +3649,7 @@ impl PlayoraService {
                             episode,
                             is_series,
                             deadline,
+                            Some(&addon_errs),
                         )
                         .await
                     } else {
@@ -3664,6 +3721,7 @@ impl PlayoraService {
         let mut missed_err: Vec<ProviderKind> = Vec::new();
         let mut missed_preview: Vec<ProviderKind> = Vec::new();
         let mut missed_unknown: Vec<ProviderKind> = Vec::new();
+        let mut saw_unknown = false;
         // None = enrichment still pending/failed; Some(alt) = final
         // enriched names (retry launched for misses), Some(empty
         // marker via alias_final_no_new) handled below.
@@ -3730,6 +3788,7 @@ impl PlayoraService {
                             }
                         }
                         Ok(Ok(ProviderAttempt::Unknown)) => {
+                            saw_unknown = true;
                             // Answered empty/unknown: checked for
                             // the sheet, never negative/dead.
                             if is_retry || alias_final {
@@ -3743,10 +3802,17 @@ impl PlayoraService {
                         // Error or budget timeout: couldn't check —
                         // the sheet must not call this "no sources",
                         // and the title must not be hidden as dead.
-                        _ => {
+                        other => {
+                            let reason = match other {
+                                Ok(Err(e)) => crate::util::sanitize_error(&e.to_string()),
+                                Err(_) => format!("{} check timed out at budget deadline", provider.label()),
+                                _ => "unknown error".to_string(),
+                            };
+                            provider_errors.insert(provider.cache_key().to_string(), reason);
                             if is_retry {
                                 unreachable.push(provider);
                             } else if let Some(alt) = &retry_alt {
+                                provider_errors.remove(provider.cache_key());
                                 pending.push(provider);
                                 launch(&mut futs, provider, alt.clone(), true, true, Duration::ZERO);
                             } else if alias_final {
@@ -3774,13 +3840,17 @@ impl PlayoraService {
                                 .chain(missed_preview.drain(..))
                                 .chain(missed_unknown.drain(..))
                             {
+                                provider_errors.remove(provider.cache_key());
                                 pending.push(provider);
                                 launch(&mut futs, provider, alt.clone(), true, true, Duration::ZERO);
                             }
                         } else if has_new {
                             // New names exist but no budget to retry:
                             // misses are unproven, not absent.
-                            unreachable.extend(missed_none.drain(..));
+                            for p in missed_none.drain(..) {
+                                provider_errors.entry(p.cache_key().to_string()).or_insert_with(|| "budget spent before alias retry".to_string());
+                                unreachable.push(p);
+                            }
                             unreachable.extend(missed_err.drain(..));
                             missed_preview.clear();
                             missed_unknown.clear();
@@ -3808,17 +3878,19 @@ impl PlayoraService {
         // alias check never completed: couldn't check, not absent.
         // (FuturesUnordered drops = cancels the rest.)
         for provider in pending {
+            provider_errors
+                .entry(provider.cache_key().to_string())
+                .or_insert_with(|| format!("{} still running at budget deadline", provider.label()));
             if !unreachable.contains(&provider) {
                 unreachable.push(provider);
             }
         }
         if !alias_final {
-            // Providers that ANSWERED none/preview with the known
-            // names were checked: sheet shows no-source, but no
-            // negative cache and no dead verdict (both gated on
-            // alias_final above). Only errors are couldn't-check.
-            // Slow metadata used to flip every answered provider
-            // to unreachable (2026-12-31, unreleased 2026 titles).
+            for provider in missed_unknown {
+                if !unreachable.contains(&provider) {
+                    unreachable.push(provider);
+                }
+            }
             for provider in missed_err {
                 if !unreachable.contains(&provider) {
                     unreachable.push(provider);
@@ -3835,15 +3907,25 @@ impl PlayoraService {
                 skipped_negative_cache,
                 season,
                 episode,
-                false,
+                saw_unknown,
             )
         {
             self.mark_dead_title(title, year, media_type);
+        }
+        let addon_errs = addon_errors
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        // Clean out errors for providers that ultimately answered.
+        for cand in &out {
+            provider_errors.remove(cand.provider.cache_key());
         }
         AlternativesResult {
             candidates: out,
             checked: seen,
             unreachable,
+            provider_errors,
+            addon_errors: addon_errs,
         }
     }
 
@@ -3890,11 +3972,30 @@ impl PlayoraService {
         is_series: bool,
         deadline: Instant,
     ) -> Result<ProviderAttempt, ProviderError> {
+        self.try_addons_deadline_inner(
+            title, alt_titles, year, media_type, season, episode, is_series, deadline, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_addons_deadline_inner(
+        &self,
+        title: &str,
+        alt_titles: &[String],
+        year: Option<i32>,
+        media_type: MediaType,
+        season: usize,
+        episode: usize,
+        is_series: bool,
+        deadline: Instant,
+        addon_errs_out: Option<&Arc<Mutex<Vec<String>>>>,
+    ) -> Result<ProviderAttempt, ProviderError> {
         let grace = capped_timeout(ADDON_ALIAS_GRACE, deadline).unwrap_or(Duration::ZERO);
         let (entry, alias_completed) = self
             .resolve_aliases_cached(title, alt_titles, year, media_type, grace)
             .await;
-        let (ids, enriched_alt) = match &entry {
+        let (mut ids, enriched_alt) = match &entry {
             Some(entry) => {
                 let mut alt: Vec<String> = alt_titles.to_vec();
                 for name in &entry.names {
@@ -3908,137 +4009,146 @@ impl PlayoraService {
             }
             None => (CanonicalIds::default(), alt_titles.to_vec()),
         };
-        // Query every verified canonical ID subject (Phase 4:
-        // was IMDb-or-Kitsu, one candidate only — an addon that
-        // only answers the other ID namespace was never asked).
-        // IDs here are identity-verified, so asking each is safe.
-        // Phase 4 softening: a preview/dead-only pool or a
-        // non-Hindi pool does not stop the loop — remaining
-        // namespaces are still asked (bounded: <=3 subjects,
-        // deadline-capped). Direct-ID errors are remembered: they
-        // are couldn't-check, so a later title-search ProvenNone
-        // must never negative-cache or dead-mark the title (the
-        // sharpest false-none hole in the reaudit).
-        let mut subject_ids: Vec<String> = Vec::new();
-        if let Some(imdb) = &ids.imdb {
-            subject_ids.push(imdb.clone());
-        }
-        if let Some(kitsu) = &ids.kitsu {
-            subject_ids.push(format!("kitsu:{kitsu}"));
-        }
-        // TMDB only when no IMDb/Kitsu: third sequential subject
-        // starved slow links for near-zero yield (audit).
-        if subject_ids.is_empty()
-            && let Some(tmdb) = ids.tmdb_numeric()
-        {
-            subject_ids.push(format!("tmdb:{tmdb}"));
-        }
-        let mut direct_candidate: Option<SwitchCandidate> = None;
-        let mut direct_preview: Option<SwitchCandidate> = None;
+        // Single deduplicated addon dispatch across ALL verified IDs:
+        // previously we looped [imdb, kitsu] calling episode_streams_typed,
+        // which re-enriched crosswalk and blasted every addon for every ID
+        // each iteration (2x-3x duplicate traffic causing HTTP 429 on
+        // TorrentsDB and blowing mobile budgets).
+        self.crosswalk.enrich(&mut ids);
+        let learned_counts = self
+            .learned_by_ids(&ids)
+            .map(|e| e.counts_by_season())
+            .unwrap_or_default();
+        let absolute = if is_series {
+            absolute_episode_by_season(&learned_counts, season, episode)
+        } else {
+            None
+        };
+        let candidate_ids = ids.stremio_stream_ids_mapped(is_series, season, episode, absolute);
         let mut direct_error: Option<ProviderError> = None;
-        let mut direct_clean_empty = 0usize;
-        let direct_subject_count = subject_ids.len();
-        for subject_id in subject_ids {
-            let streams = match capped_timeout(STREAMS_TIMEOUT, deadline) {
-                Some(cap) => match tokio::time::timeout(
-                    cap,
-                    self.episode_streams_typed(ProviderKind::Addons, &subject_id, season, episode),
-                )
-                .await
-                {
-                    Ok(Ok(releases)) => {
-                        if releases.is_empty() {
-                            direct_clean_empty += 1;
+        let mut direct_preview: Option<SwitchCandidate> = None;
+
+        if !candidate_ids.is_empty() {
+            let addons = crate::config::load_addons();
+            let started = Instant::now();
+            let primary_subject = candidate_ids[0].clone();
+            match capped_timeout(STREAMS_TIMEOUT, deadline) {
+                Some(cap) => {
+                    match tokio::time::timeout(
+                        cap,
+                        crate::providers::addons::aggregate_streams_for_ids_mapped(
+                            &self.addon_client,
+                            &addons,
+                            &candidate_ids,
+                            season,
+                            episode,
+                            is_series,
+                            absolute,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok((rels, errs)) => {
+                            // Unreleased sanity: future year requires
+                            // title-token overlap (aliases included).
+                            let rels: Vec<_> = {
+                                let cur_year = 1970 + (std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs() / 31_557_600)
+                                    .unwrap_or(56)) as i32;
+                                if year.is_some_and(|y| y > cur_year) {
+                                    let toks: Vec<String> = std::iter::once(title.to_string())
+                                        .chain(enriched_alt.iter().cloned())
+                                        .flat_map(|t| t.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).map(|s| s.to_string()).collect::<Vec<_>>())
+                                        .filter(|t| t.len() > 2 && !matches!(t.as_str(), "the" | "part" | "and"))
+                                        .collect();
+                                    rels.into_iter().filter(|r| {
+                                        let f = r.filename.to_ascii_lowercase();
+                                        toks.iter().any(|t| f.contains(t.as_str()))
+                                    }).collect()
+                                } else { rels }
+                            };
+                            if !errs.is_empty() {
+                                if let Some(out) = addon_errs_out
+                                    && let Ok(mut guard) = out.lock()
+                                {
+                                    for e in &errs {
+                                        if !guard.contains(e) {
+                                            guard.push(e.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            if rels.is_empty() && !errs.is_empty() {
+                                let err = ProviderError::Unavailable(errs.join("; "));
+                                self.router.record_failure(ProviderKind::Addons, &err);
+                                direct_error = Some(err);
+                            } else {
+                                self.router
+                                    .record_success(ProviderKind::Addons, started.elapsed());
+                                if !rels.is_empty() {
+                                    let cand = SwitchCandidate {
+                                        provider: ProviderKind::Addons,
+                                        details: MediaDetails {
+                                            id: crate::providers::models::ProviderMediaId {
+                                                provider: ProviderKind::Addons,
+                                                value: primary_subject,
+                                            },
+                                            title: title.to_string(),
+                                            media_type,
+                                            year: year.map(|y| y.to_string()),
+                                            description: None,
+                                            tagline: None,
+                                            imdb_rating: None,
+                                            director: None,
+                                            stars: None,
+                                            prints: None,
+                                            audios: None,
+                                            poster_url: None,
+                                            duration: None,
+                                            genres: vec![],
+                                            seasons: vec![],
+                                            dubs: vec![],
+                                            alt_titles: enriched_alt.clone(),
+                                            ids: ids.clone(),
+                                        },
+                                        releases: rels,
+                                        confidence: verified_confidence(year),
+                                    };
+                                    if cand.releases.iter().any(|r| r.is_full_length()) {
+                                        return Ok(ProviderAttempt::Candidate(cand));
+                                    }
+                                    direct_preview = Some(cand);
+                                } else if alias_completed {
+                                    return Ok(ProviderAttempt::ProvenNone);
+                                }
+                            }
                         }
-                        Some(releases)
-                    }
-                    Ok(Err(e)) => {
-                        if direct_error.is_none() {
-                            direct_error = Some(e);
+                        Err(_) => {
+                            let err = ProviderError::Network("Addons check timed out".to_string());
+                            self.router.record_failure(ProviderKind::Addons, &err);
+                            direct_error = Some(err);
                         }
-                        None
                     }
-                    Err(_) => {
-                        if direct_error.is_none() {
-                            direct_error =
-                                Some(ProviderError::Network("Addons check timed out".to_string()));
-                        }
-                        None
-                    }
-                },
+                }
                 None => {
-                    if direct_error.is_none() {
-                        direct_error = Some(ProviderError::Network(
-                            "Addons check ran out of time".to_string(),
-                        ));
-                    }
-                    None
+                    direct_error = Some(ProviderError::Network(
+                        "Addons check ran out of time".to_string(),
+                    ));
                 }
-            };
-            let Some(releases) = streams.filter(|r| !r.is_empty()) else {
-                continue;
-            };
-            let cand = SwitchCandidate {
-                provider: ProviderKind::Addons,
-                details: MediaDetails {
-                    id: crate::providers::models::ProviderMediaId {
-                        provider: ProviderKind::Addons,
-                        value: subject_id,
-                    },
-                    title: title.to_string(),
-                    media_type,
-                    year: year.map(|y| y.to_string()),
-                    description: None,
-                    tagline: None,
-                    imdb_rating: None,
-                    director: None,
-                    stars: None,
-                    prints: None,
-                    audios: None,
-                    poster_url: None,
-                    duration: None,
-                    genres: vec![],
-                    seasons: vec![],
-                    dubs: vec![],
-                    alt_titles: enriched_alt.clone(),
-                    ids: ids.clone(),
-                },
-                releases,
-                confidence: verified_confidence(year),
-            };
-            if cand.releases.iter().any(|r| r.is_full_length()) {
-                if candidate_has_hindi_full(&cand, title) {
-                    // Hindi found: identity exit, merge any pool
-                    // gathered from earlier namespaces.
-                    let mut merged = cand;
-                    if let Some(base) = direct_candidate.take() {
-                        merge_releases_into(&mut merged.releases, base.releases);
-                    }
-                    return Ok(ProviderAttempt::Candidate(merged));
-                }
-                match direct_candidate.as_mut() {
-                    Some(base) => merge_releases_into(&mut base.releases, cand.releases),
-                    None => direct_candidate = Some(cand),
-                }
-            } else if direct_preview.is_none() {
-                // Preview/dead-only: keep, but keep asking.
-                direct_preview = Some(cand);
             }
         }
-        // All direct IDs answered clean empty: proven-none, skip
-        // Cinemeta title search (unreleased titles, audit).
-        if direct_candidate.is_none()
-            && direct_preview.is_none()
-            && direct_error.is_none()
-            && direct_subject_count > 0
-            && direct_clean_empty == direct_subject_count
-            && alias_completed
-        {
+        // Only fall back to Cinemeta search when no canonical ID existed
+        // or direct IDs returned nothing playable (no 3rd blast over
+        // already-answered direct IDs).
+        if !candidate_ids.is_empty() && direct_error.is_none() && direct_preview.is_none() {
+            if !alias_completed {
+                return Err(ProviderError::Network(
+                    "Addons alias check did not finish".to_string(),
+                ));
+            }
             return Ok(ProviderAttempt::ProvenNone);
         }
-        // No Hindi yet (or nothing playable): title search is the
-        // last bounded chance. A playable direct pool is never
-        // discarded for a search miss/error.
         let fallback = self
             .try_fallback_provider(
                 ProviderKind::Addons,
@@ -4054,39 +4164,19 @@ impl PlayoraService {
             )
             .await;
         match fallback {
-            Ok(ProviderAttempt::Candidate(mut cand))
+            Ok(ProviderAttempt::Candidate(cand))
                 if cand.releases.iter().any(|r| r.is_full_length()) =>
             {
-                if let Some(base) = direct_candidate.take() {
-                    // Only merge a verified/auto search pool into
-                    // the verified direct pool; ask-band releases
-                    // must not ride in under verified confidence.
-                    if cand.confidence >= AUTO_SWITCH_THRESHOLD {
-                        merge_releases_into(&mut cand.releases, base.releases);
-                        return Ok(ProviderAttempt::Candidate(cand));
-                    }
-                    return Ok(ProviderAttempt::Candidate(base));
-                }
                 Ok(ProviderAttempt::Candidate(cand))
             }
             Ok(ProviderAttempt::Candidate(cand)) => {
-                // Search found preview-only.
-                if let Some(base) = direct_candidate.take() {
-                    return Ok(ProviderAttempt::Candidate(base));
-                }
-                if direct_error.is_some() {
-                    // Couldn't fully check: never a dead verdict.
-                    return Err(direct_error.unwrap());
+                if let Some(err) = direct_error {
+                    return Err(err);
                 }
                 Ok(ProviderAttempt::Candidate(cand))
             }
             Ok(ProviderAttempt::ProvenNone) => {
-                if let Some(base) = direct_candidate.take() {
-                    return Ok(ProviderAttempt::Candidate(base));
-                }
-                if let Some(e) = direct_error.take() {
-                    // Direct-ID failure forgotten was the false-
-                    // none hole: errors are never ProvenNone.
+                if let Some(e) = direct_error {
                     return Err(e);
                 }
                 if !alias_completed {
@@ -4094,23 +4184,13 @@ impl PlayoraService {
                         "Addons alias check did not finish".to_string(),
                     ));
                 }
-                if let Some(preview) = direct_preview.take() {
+                if let Some(preview) = direct_preview {
                     return Ok(ProviderAttempt::Candidate(preview));
                 }
                 Ok(ProviderAttempt::ProvenNone)
             }
-            Ok(ProviderAttempt::Unknown) => {
-                if let Some(base) = direct_candidate.take() {
-                    return Ok(ProviderAttempt::Candidate(base));
-                }
-                Ok(ProviderAttempt::Unknown)
-            }
-            Err(e) => {
-                if let Some(base) = direct_candidate.take() {
-                    return Ok(ProviderAttempt::Candidate(base));
-                }
-                Err(e)
-            }
+            Ok(ProviderAttempt::Unknown) => Ok(ProviderAttempt::Unknown),
+            Err(e) => Err(direct_error.unwrap_or(e)),
         }
     }
 
@@ -5620,6 +5700,23 @@ mod tests {
         // Gap in prior counts: unknown, not shifted.
         assert_eq!(
             PlayoraService::effective_episode(&absolute_details, 3, 1, &[(1, 12), (3, 12)]),
+            None
+        );
+        // Multi-season continuous absolute numbering (e.g. Dramachi AoT:
+        // S1=1..25, S2=26..37) maps S2E5 -> (2, 30) on cold start.
+        let mut dramachi_details = test_details("Attack on Titan", Some("2013"), MediaType::Series);
+        dramachi_details.seasons = vec![
+            season(1, &(1..=25).collect::<Vec<_>>()),
+            season(2, &(26..=37).collect::<Vec<_>>()),
+        ];
+        assert_eq!(
+            PlayoraService::effective_episode(&dramachi_details, 2, 5, &[]),
+            Some((2, 30))
+        );
+        // Non-contiguous start (e.g. 28 instead of 26): never guess offset.
+        dramachi_details.seasons[1] = season(2, &(28..=37).collect::<Vec<_>>());
+        assert_eq!(
+            PlayoraService::effective_episode(&dramachi_details, 2, 5, &[]),
             None
         );
     }

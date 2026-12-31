@@ -49,6 +49,26 @@ pub fn sanitize_url(raw: &str) -> String {
     }
 }
 
+/// Keep the provider's error wording while removing URLs, credentials and
+/// tokens. Never log unredacted reqwest errors to the CLI report.
+pub fn sanitize_error(raw: &str) -> String {
+    raw.split_whitespace().take(100).map(|word| {
+        let lower = word.to_ascii_lowercase();
+        if let Some(at) = lower.find("https://").or_else(|| lower.find("http://")) {
+            let prefix = &word[..at];
+            let url = word[at..].trim_end_matches([')', ']', ',', '.', '"', '\'']);
+            return format!("{prefix}{}", sanitize_url(url));
+        }
+        if lower.contains("token=") || lower.contains("apikey=")
+            || lower.contains("password=") || lower.contains("secret=")
+            || lower.contains("api_key=")
+        {
+            return "[redacted]".to_string();
+        }
+        word.to_string()
+    }).collect::<Vec<_>>().join(" ")
+}
+
 pub fn parse_duration_seconds(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -168,6 +188,9 @@ mod tests {
             "https://example.com:8080"
         );
         assert_eq!(sanitize_url("not_a_url"), "[redacted]");
+        assert_eq!(sanitize_error("request https://user:pass@example.com/stream?token=abc failed"),
+            "request https://example.com failed");
+        assert_eq!(sanitize_error("HTTP 403"), "HTTP 403");
     }
 
     #[test]
