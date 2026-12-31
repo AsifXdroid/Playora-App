@@ -360,7 +360,7 @@ export function SourceFolding({
             >
               <span className="font-medium text-zinc-400">{providerLabel(g.provider)}</span>
               <span className="text-zinc-500">
-                {g.state === 'unreachable' ? "Couldn't check — will retry" : 'No sources found'}
+                {g.state === 'unreachable' ? "Couldn't check" : 'No sources found'}
               </span>
             </div>
           )
