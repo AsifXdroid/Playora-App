@@ -69,7 +69,7 @@ impl Resolve for FallbackResolver {
             // used to eat the whole connect timeout before the
             // DoH fallback ever ran (2026-12-31 slow 4G).
             let primary_res = tokio::time::timeout(
-                std::time::Duration::from_millis(2500),
+                std::time::Duration::from_millis(1500),
                 primary.lookup_ip(name.as_str()),
             )
             .await;
@@ -94,7 +94,7 @@ impl Resolve for FallbackResolver {
                         name.as_str()
                     );
                     let lookup = tokio::time::timeout(
-                        std::time::Duration::from_secs(4),
+                        std::time::Duration::from_millis(2500),
                         fallback.lookup_ip(name.as_str()),
                     )
                     .await
@@ -258,6 +258,19 @@ mod tests {
         let url = format!("http://{addr}/video.mkv");
         assert!(probe_url(&url, std::time::Duration::from_secs(2)).await);
     }
+    /// Real DoH lookup: catches empty-RootCertStore regressions
+    /// (https-ring without webpki-roots verified nothing,
+    /// 2026-12-31). Ignored: needs live network.
+    #[tokio::test]
+    #[ignore = "live network"]
+    async fn fallback_doh_actually_resolves() {
+        let lookup = FALLBACK_RESOLVER
+            .lookup_ip("example.com")
+            .await
+            .expect("DoH lookup must verify TLS and resolve");
+        assert!(lookup.iter().next().is_some());
+    }
+
     #[test]
     fn test_is_http_url() {
         assert!(is_http_url("http://example.com"));

@@ -315,9 +315,9 @@ struct MatchCacheEntry {
 }
 
 /// Per-provider timeouts (design §7d) and the overall switch budget.
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(6);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(9);
 const DETAILS_TIMEOUT: Duration = Duration::from_secs(5);
-const STREAMS_TIMEOUT: Duration = Duration::from_secs(8);
+const STREAMS_TIMEOUT: Duration = Duration::from_secs(10);
 const SWITCH_BUDGET: Duration = Duration::from_secs(12);
 /// Alternatives walk budget: 7 providers race in parallel while
 /// streams paint separately, so this can be longer than the
@@ -2881,6 +2881,7 @@ impl PlayoraService {
         }
         let mut saw_ask_band = false;
         let mut saw_mapping_unknown = false;
+        let mut saw_empty_streams = false;
         let mut first_trial_err: Option<ProviderError> = None;
         for (confidence, hit) in candidates.into_iter().take(3) {
             // A playable/preview pool already in hand beats one
@@ -2975,15 +2976,14 @@ impl PlayoraService {
                 }
             };
             if releases.is_empty() {
-                // Matched title, empty stream list: often transient
-                // (rate limit / partial response). Couldn't-check,
-                // not proven-none; retry must re-ask.
-                if first_trial_err.is_none() {
-                    first_trial_err = Some(ProviderError::Network(format!(
-                        "{} returned no streams just now",
-                        provider.label()
-                    )));
-                }
+                // Matched title, empty stream list: answered, so
+                // no breaker failure and no synthetic Network
+                // error (that kept unreleased titles couldn't-
+                // check and tripped breakers, 2026-12-31 audit).
+                // Unknown: sheet settles no-source, but no
+                // negative-cache / dead-mark on a maybe-transient
+                // empty.
+                saw_empty_streams = true;
                 continue;
             }
             let cand = SwitchCandidate {
@@ -3047,7 +3047,7 @@ impl PlayoraService {
             }
             return Ok(ProviderAttempt::Candidate(cand));
         }
-        if saw_ask_band || saw_mapping_unknown {
+        if saw_ask_band || saw_mapping_unknown || saw_empty_streams {
             return Ok(ProviderAttempt::Unknown);
         }
         match first_trial_err {
@@ -3663,6 +3663,7 @@ impl PlayoraService {
         let mut missed_none: Vec<ProviderKind> = Vec::new();
         let mut missed_err: Vec<ProviderKind> = Vec::new();
         let mut missed_preview: Vec<ProviderKind> = Vec::new();
+        let mut missed_unknown: Vec<ProviderKind> = Vec::new();
         // None = enrichment still pending/failed; Some(alt) = final
         // enriched names (retry launched for misses), Some(empty
         // marker via alias_final_no_new) handled below.
@@ -3673,7 +3674,8 @@ impl PlayoraService {
             let waiting_on_alias = alias_fut.is_some()
                 && (!missed_none.is_empty()
                     || !missed_err.is_empty()
-                    || !missed_preview.is_empty())
+                    || !missed_preview.is_empty()
+                    || !missed_unknown.is_empty())
                 && Instant::now() < alias_cap;
             if futs.is_empty() && !waiting_on_alias {
                 break;
@@ -3689,11 +3691,10 @@ impl PlayoraService {
                     // claim is always released on settle — a leaked
                     // claim refused the next walks as unreachable
                     // for 25 s (2026-12-31).
-                    if is_retry || alias_final {
-                        if let Ok(Err(e)) = &res {
-                            self.router.record_failure(provider, e);
-                        }
-                    }
+                    // No record_failure here: episode_streams_typed
+                    // / search already recorded it; recording again
+                    // double-counted toward breaker trip (audit).
+                    let _ = is_retry;
                     self.router.release_probe(provider);
                     match res {
                         Ok(Ok(ProviderAttempt::Candidate(mut cand))) => {
@@ -3728,6 +3729,17 @@ impl PlayoraService {
                                 missed_none.push(provider);
                             }
                         }
+                        Ok(Ok(ProviderAttempt::Unknown)) => {
+                            // Answered empty/unknown: checked for
+                            // the sheet, never negative/dead.
+                            if is_retry || alias_final {
+                            } else if let Some(alt) = &retry_alt {
+                                pending.push(provider);
+                                launch(&mut futs, provider, alt.clone(), true, true, Duration::ZERO);
+                            } else {
+                                missed_unknown.push(provider);
+                            }
+                        }
                         // Error or budget timeout: couldn't check —
                         // the sheet must not call this "no sources",
                         // and the title must not be hidden as dead.
@@ -3760,6 +3772,7 @@ impl PlayoraService {
                                 .drain(..)
                                 .chain(missed_err.drain(..))
                                 .chain(missed_preview.drain(..))
+                                .chain(missed_unknown.drain(..))
                             {
                                 pending.push(provider);
                                 launch(&mut futs, provider, alt.clone(), true, true, Duration::ZERO);
@@ -3770,6 +3783,7 @@ impl PlayoraService {
                             unreachable.extend(missed_none.drain(..));
                             unreachable.extend(missed_err.drain(..));
                             missed_preview.clear();
+                            missed_unknown.clear();
                         } else {
                             // Final names add nothing: first-wave
                             // misses are proven. Record negatives
@@ -3779,6 +3793,7 @@ impl PlayoraService {
                             }
                             unreachable.extend(missed_err.drain(..));
                             missed_preview.clear();
+                            missed_unknown.clear();
                         }
                     }
                     // Not completed: misses stay unproven and are
@@ -3911,12 +3926,18 @@ impl PlayoraService {
         if let Some(kitsu) = &ids.kitsu {
             subject_ids.push(format!("kitsu:{kitsu}"));
         }
-        if let Some(tmdb) = ids.tmdb_numeric() {
+        // TMDB only when no IMDb/Kitsu: third sequential subject
+        // starved slow links for near-zero yield (audit).
+        if subject_ids.is_empty()
+            && let Some(tmdb) = ids.tmdb_numeric()
+        {
             subject_ids.push(format!("tmdb:{tmdb}"));
         }
         let mut direct_candidate: Option<SwitchCandidate> = None;
         let mut direct_preview: Option<SwitchCandidate> = None;
         let mut direct_error: Option<ProviderError> = None;
+        let mut direct_clean_empty = 0usize;
+        let direct_subject_count = subject_ids.len();
         for subject_id in subject_ids {
             let streams = match capped_timeout(STREAMS_TIMEOUT, deadline) {
                 Some(cap) => match tokio::time::timeout(
@@ -3925,7 +3946,12 @@ impl PlayoraService {
                 )
                 .await
                 {
-                    Ok(Ok(releases)) => Some(releases),
+                    Ok(Ok(releases)) => {
+                        if releases.is_empty() {
+                            direct_clean_empty += 1;
+                        }
+                        Some(releases)
+                    }
                     Ok(Err(e)) => {
                         if direct_error.is_none() {
                             direct_error = Some(e);
@@ -3998,6 +4024,17 @@ impl PlayoraService {
                 // Preview/dead-only: keep, but keep asking.
                 direct_preview = Some(cand);
             }
+        }
+        // All direct IDs answered clean empty: proven-none, skip
+        // Cinemeta title search (unreleased titles, audit).
+        if direct_candidate.is_none()
+            && direct_preview.is_none()
+            && direct_error.is_none()
+            && direct_subject_count > 0
+            && direct_clean_empty == direct_subject_count
+            && alias_completed
+        {
+            return Ok(ProviderAttempt::ProvenNone);
         }
         // No Hindi yet (or nothing playable): title search is the
         // last bounded chance. A playable direct pool is never
