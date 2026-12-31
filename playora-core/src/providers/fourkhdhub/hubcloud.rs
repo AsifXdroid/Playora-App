@@ -100,7 +100,7 @@ pub fn pick_episode_from_folder(
             _ if href.starts_with("https://") => href.to_string(),
             _ => continue,
         };
-        if abs.to_ascii_lowercase().split(['?', '#']).next().is_some_and(|p| p.ends_with(".zip")) {
+        if abs.to_ascii_lowercase().split(['?', '#']).next().is_some_and(is_archive_path) {
             continue;
         }
         let text = node.text().collect::<Vec<_>>().join(" ");
@@ -423,6 +423,12 @@ fn validate_hubdrive_url(raw: &str) -> Result<(), FourKHdHubError> {
     Ok(())
 }
 
+pub fn is_archive_path(path: &str) -> bool {
+    [".zip", ".tar", ".rar", ".7z", ".tar.gz", ".tgz"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+}
+
 pub fn validate_playback_url(raw: &str) -> Result<String, FourKHdHubError> {
     let url =
         normalize_playback_url_str(raw).ok_or_else(|| FourKHdHubError::InvalidUrl(raw.into()))?;
@@ -436,7 +442,7 @@ pub fn validate_playback_url(raw: &str) -> Result<String, FourKHdHubError> {
         || host
             .parse::<IpAddr>()
             .is_ok_and(|address| !is_public_ip(address))
-        || path.ends_with(".zip")
+        || is_archive_path(&path)
         || path.contains("login.php")
         || path.contains("logout")
         || host.contains("greenmotors.")
@@ -606,6 +612,9 @@ mod tests {
         assert!(validate_playback_url("https://127.0.0.1/file.mkv").is_err());
         assert!(validate_playback_url("https://192.168.1.100/file.mkv").is_err());
         assert!(validate_playback_url("https://example.com/archive.zip").is_err());
+        assert!(validate_playback_url("https://example.com/show.tar").is_err());
+        assert!(validate_playback_url("https://example.com/show.rar").is_err());
+        assert!(validate_playback_url("https://example.com/show.7z").is_err());
         assert!(validate_playback_url("https://example.com/login.php").is_err());
     }
 
