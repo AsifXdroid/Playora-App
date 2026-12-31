@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.telephony.TelephonyManager
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
@@ -527,9 +528,13 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     invoke.resolve(ret)
   }
 
-  // Network type for the large-file mobile-data warning: "wifi"
-  // (Wi-Fi or Ethernet — unmetered), "cellular" (mobile data), or
-  // "unknown" (no network / can't tell — the UI must not block).
+  // Network type: "wifi" (Wi-Fi/Ethernet — unmetered), "5g"
+  // (NR cellular — unlimited per user rule 2026-12-31, treated
+  // like Wi-Fi; speed is the only gate), "cellular" (4G/other
+  // mobile data — metered), or "unknown" (UI must not block).
+  // NR detection needs no new permission prompt: dataNetworkType
+  // may throw/be unknown on some OEMs, then it stays "cellular"
+  // (safe metered default).
   @Command
   fun getNetworkType(invoke: Invoke) {
     val ret = JSObject()
@@ -541,7 +546,17 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
         caps == null -> "unknown"
         caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
           caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "wifi"
-        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
+          var cellular = "cellular"
+          try {
+            val tm = activity.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            @Suppress("DEPRECATION")
+            if (tm?.dataNetworkType == TelephonyManager.NETWORK_TYPE_NR) cellular = "5g"
+          } catch (_: Exception) {
+            cellular = "cellular"
+          }
+          cellular
+        }
         else -> "unknown"
       }
     } catch (_: Exception) {
