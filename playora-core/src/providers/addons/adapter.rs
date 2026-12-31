@@ -513,7 +513,17 @@ pub fn stream_item_to_release_mapped(
     let title_str = stream.title.as_deref().unwrap_or_default();
     let desc_str = stream.description.as_deref().unwrap_or_default();
 
-    let combined_text = format!("{stream_name_str} {title_str} {desc_str}");
+    // behavior_hints.filename is the real file name (Torrentio /
+    // Meteor / TorrentsDB): it carries Hindi/episode/quality tokens
+    // the display title often drops. It was parsed but never read
+    // (signal-truth phase 1, 2026-12-31).
+    let hints_filename = stream
+        .behavior_hints
+        .as_ref()
+        .and_then(|h| h.filename.as_deref())
+        .unwrap_or_default();
+    let combined_text =
+        format!("{stream_name_str} {title_str} {desc_str} {hints_filename}");
 
     if season > 0 && episode > 0 {
         if let Some((stream_s, stream_e)) = parse_season_episode(&combined_text) {
@@ -550,14 +560,20 @@ pub fn stream_item_to_release_mapped(
         .and_then(|h| h.video_size)
         .or_else(|| crate::providers::models::parse_size_bytes(&combined_text));
 
-    let raw_filename = stream
-        .title
-        .as_ref()
-        .or(stream.description.as_ref())
-        .or(stream.name.as_ref())
-        .map(|s| s.lines().next().unwrap_or(s).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{addon_name} Stream"));
+    // Real filename first (identity + language tokens), display
+    // title only as fallback.
+    let raw_filename = if !hints_filename.trim().is_empty() {
+        hints_filename.trim().to_string()
+    } else {
+        stream
+            .title
+            .as_ref()
+            .or(stream.description.as_ref())
+            .or(stream.name.as_ref())
+            .map(|s| s.lines().next().unwrap_or(s).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{addon_name} Stream"))
+    };
 
     let filename = crate::providers::models::clean_stream_text(&raw_filename);
     let language = language.map(|l| crate::providers::models::clean_stream_text(&l));
@@ -709,6 +725,36 @@ pub fn release_to_playback_source(release: &Release) -> Option<PlaybackSource> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn behavior_hints_filename_drives_language_quality_episode() {
+        // Display title carries nothing; the real filename in
+        // behaviorHints carries Hindi + S01E02 + 1080p.
+        let item: StreamItem = serde_json::from_value(serde_json::json!({
+            "name": "Torrentio",
+            "title": "Some Show",
+            "infoHash": "abcdef0123456789abcdef0123456789abcdef01",
+            "behaviorHints": {
+                "filename": "Some.Show.S01E02.1080p.Hindi.WEB-DL.x265.mkv",
+                "videoSize": 734003200u64
+            }
+        }))
+        .unwrap();
+        let rel = stream_item_to_release("Torrentio", &item, 1, 2).expect("release");
+        assert!(rel.filename.contains("S01E02"));
+        assert_eq!(rel.quality.as_deref(), Some("1080p"));
+        assert!(
+            rel.language
+                .as_deref()
+                .is_some_and(|l| l.to_ascii_lowercase().contains("hindi")),
+            "language: {:?}",
+            rel.language
+        );
+        assert_eq!(rel.size_bytes, Some(734003200));
+        // Wrong episode in the filename is rejected, not passed blind.
+        assert!(stream_item_to_release("Torrentio", &item, 1, 3).is_none());
+    }
 
     #[test]
     fn test_meta_to_catalog_item() {

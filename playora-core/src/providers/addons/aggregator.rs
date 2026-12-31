@@ -110,7 +110,7 @@ pub async fn aggregate_streams_for_ids_mapped(
     is_series: bool,
     absolute: Option<usize>,
 ) -> (Vec<Release>, Vec<String>) {
-    use futures::stream::{FuturesUnordered, StreamExt};
+    use futures::stream::{self, StreamExt};
 
     let stream_addons: Vec<&InstalledAddon> = addons
         .iter()
@@ -122,7 +122,7 @@ pub async fn aggregate_streams_for_ids_mapped(
     }
 
     let media_type = if is_series { "series" } else { "movie" };
-    let mut tasks = FuturesUnordered::new();
+    let mut jobs = Vec::new();
 
     for addon in stream_addons {
         // Query every candidate ID namespace this addon declares
@@ -138,7 +138,7 @@ pub async fn aggregate_streams_for_ids_mapped(
             let client_clone = client.clone();
             let m_type = media_type.to_string();
 
-            tasks.push(async move {
+            jobs.push(async move {
                 let streams_res = tokio::time::timeout(
                     // 8s: Meteor/Torrentio return 500-1000+ streams
                     // (~200KB JSON); 5s timed out on mobile data
@@ -186,6 +186,9 @@ pub async fn aggregate_streams_for_ids_mapped(
 
     let mut all_releases = Vec::new();
     let mut blocked_addons = Vec::new();
+    // Cap concurrent addon payloads: 9 parallel ~200KB JSON
+    // fetches starved slow 4G (2026-12-31 audit).
+    let mut tasks = stream::iter(jobs).buffer_unordered(4);
     while let Some(res) = tasks.next().await {
         all_releases.extend(res.0);
         if let Some(blocked) = res.1 {
