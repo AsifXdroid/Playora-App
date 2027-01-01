@@ -1,4 +1,4 @@
-use crate::providers::addons::models::{strip_legacy_debrid_segment, InstalledAddon};
+use crate::providers::addons::models::{InstalledAddon, strip_legacy_debrid_segment};
 use crate::providers::models::ProviderKind;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -16,6 +16,14 @@ pub struct Config {
     pub moviebox_enabled: bool,
     pub fourkhdhub_enabled: bool,
     pub dramachi_enabled: bool,
+    #[serde(default = "default_true")]
+    pub moviesdrive_enabled: bool,
+    #[serde(default = "default_true")]
+    pub hdhub4u_enabled: bool,
+    #[serde(default = "default_true")]
+    pub uhdmovies_enabled: bool,
+    #[serde(default = "default_true")]
+    pub bollyflix_enabled: bool,
     pub bdix_circleftp_enabled: bool,
     pub bdix_dhakaflix_enabled: bool,
     pub bdix_probed: bool,
@@ -33,6 +41,8 @@ pub struct Config {
     /// Settings toggle sticks. Default false for fresh and old configs.
     pub torrentio_seeded: bool,
     pub peerflix_seeded: bool,
+    pub meteor_seeded: bool,
+    pub torrentsdb_seeded: bool,
     pub builtin_default_migrated: bool,
     /// One-time migration back to external default on PC (stable rule:
     /// inbuilt player crashes there; MPV/VLC default, choice kept).
@@ -67,6 +77,8 @@ pub struct Config {
     /// preview-only / no-streams title is retried on the next provider in
     /// the §2 order instead of dead-ending. Default ON.
     pub auto_switch: bool,
+    #[serde(default = "default_true")]
+    pub treat_5g_as_unlimited: bool,
     /// Per-title provider pins ("Always use X for this title"), keyed by
     /// normalised title + year + type — see `providers::matcher::pin_key`.
     /// A pin is a preference, not a lock: if the pinned provider has no
@@ -87,6 +99,10 @@ pub struct Config {
     pub mpv_path: Option<String>,
     pub iina_path: Option<String>,
 }
+fn default_true() -> bool {
+    true
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -98,6 +114,10 @@ impl Default for Config {
             moviebox_enabled: true,
             fourkhdhub_enabled: true,
             dramachi_enabled: true,
+            moviesdrive_enabled: true,
+            hdhub4u_enabled: true,
+            uhdmovies_enabled: true,
+            bollyflix_enabled: true,
             bdix_circleftp_enabled: false,
             bdix_dhakaflix_enabled: false,
             bdix_probed: false,
@@ -107,6 +127,8 @@ impl Default for Config {
             addons_default_migrated: false,
             torrentio_seeded: false,
             peerflix_seeded: false,
+            meteor_seeded: false,
+            torrentsdb_seeded: false,
             builtin_default_migrated: false,
             external_default_migrated: false,
             default_player: None,
@@ -123,6 +145,7 @@ impl Default for Config {
             volume_boost_pct: 100,
             builtin_player_custom: String::new(),
             auto_switch: true,
+            treat_5g_as_unlimited: true,
             provider_pins: HashMap::new(),
             tmdb_api_key: None,
             wyzie_api_key: None,
@@ -413,7 +436,13 @@ pub fn update<F: FnOnce(&mut Config)>(f: F) -> Config {
     cfg
 }
 
+// Seeding reads, mutates and rewrites addons_config.json. Concurrent
+// first-run source walks must not overwrite another walk's seeded entries.
+static ADDONS_IO_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
 pub fn load_addons() -> Vec<InstalledAddon> {
+    let _guard = ADDONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = if let Some(path) = addons_path() {
         if path.exists() {
             match std::fs::read_to_string(&path) {
@@ -441,7 +470,7 @@ pub fn load_addons() -> Vec<InstalledAddon> {
 
     if !list.iter().any(|a| a.is_core()) {
         list.insert(0, InstalledAddon::cinemeta_default());
-        save_addons(&list);
+        save_addons_unlocked(&list);
     } else {
         for a in &mut list {
             if a.is_core() {
@@ -477,14 +506,34 @@ pub fn load_addons() -> Vec<InstalledAddon> {
         let u = a.manifest_url.to_ascii_lowercase();
         !u.contains("comet.elfhosted.com/manifest.json")
             && !u.contains("mediafusion.elfhosted.com/manifest.json")
+            // Peerflix is a Spanish addon seeded by mistake as the
+            // Hindi/English backup (2026-12-31); Meteor replaces it.
+            && !u.contains("peerflix.mov")
     });
+    // Upgrade a stored plain Torrentio to Hindi-first + kitsu:
+    // same streams, Hindi sorted front, anime IDs asked.
+    for a in &mut list {
+        let u = a.manifest_url.to_ascii_lowercase();
+        if u.contains("torrentio.strem.fun") && !u.contains("language=hindi") {
+            a.manifest_url = InstalledAddon::TORRENTIO_MANIFEST.to_string();
+            changed = true;
+        }
+        if u.contains("torrentio.strem.fun")
+            && !a.id_prefixes.iter().any(|p| p.starts_with("kitsu"))
+        {
+            a.id_prefixes.push("kitsu".to_string());
+            changed = true;
+        }
+    }
     if list.len() != before_len {
         changed = true;
     }
 
     let cfg_now = load();
     let torrentio_key = addon_url_key(InstalledAddon::TORRENTIO_MANIFEST);
-    if !list.iter().any(|a| addon_url_key(&a.manifest_url) == torrentio_key)
+    if !list
+        .iter()
+        .any(|a| addon_url_key(&a.manifest_url) == torrentio_key)
         && !cfg_now.torrentio_seeded
     {
         list.push(InstalledAddon::torrentio_default());
@@ -493,18 +542,32 @@ pub fn load_addons() -> Vec<InstalledAddon> {
             cfg.torrentio_seeded = true;
         });
     }
-    let peerflix_key = addon_url_key(InstalledAddon::PEERFLIX_MANIFEST);
-    if !list.iter().any(|a| addon_url_key(&a.manifest_url) == peerflix_key)
-        && !cfg_now.peerflix_seeded
+    let meteor_key = addon_url_key(InstalledAddon::METEOR_MANIFEST);
+    if !list
+        .iter()
+        .any(|a| addon_url_key(&a.manifest_url) == meteor_key)
+        && !cfg_now.meteor_seeded
     {
-        list.push(InstalledAddon::peerflix_default());
+        list.push(InstalledAddon::meteor_default());
         changed = true;
         update(|cfg| {
-            cfg.peerflix_seeded = true;
+            cfg.meteor_seeded = true;
+        });
+    }
+    let torrentsdb_key = addon_url_key(InstalledAddon::TORRENTSDB_MANIFEST);
+    if !list
+        .iter()
+        .any(|a| addon_url_key(&a.manifest_url) == torrentsdb_key)
+        && !cfg_now.torrentsdb_seeded
+    {
+        list.push(InstalledAddon::torrentsdb_default());
+        changed = true;
+        update(|cfg| {
+            cfg.torrentsdb_seeded = true;
         });
     }
     if changed {
-        save_addons(&list);
+        save_addons_unlocked(&list);
     }
     list
 }
@@ -519,6 +582,11 @@ fn addon_url_key(manifest_url: &str) -> String {
 }
 
 pub fn save_addons(addons: &[InstalledAddon]) {
+    let _guard = ADDONS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_addons_unlocked(addons);
+}
+
+fn save_addons_unlocked(addons: &[InstalledAddon]) {
     let Some(path) = addons_path() else {
         return;
     };

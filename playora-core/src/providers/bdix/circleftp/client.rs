@@ -163,8 +163,6 @@ impl CircleFtpClient {
             ("telugu", "Telugu"),
             ("malayalam", "Malayalam"),
             ("korean", "Korean"),
-            ("dual audio", "Dual Audio"),
-            ("multi audio", "Multi Audio"),
         ]
         .iter()
         .find(|(k, _)| t_lower.contains(k))
@@ -208,6 +206,7 @@ impl CircleFtpClient {
             genres,
             seasons,
             dubs: vec![],
+        alt_titles: Vec::new(),
         ids: Default::default(),
         })
     }

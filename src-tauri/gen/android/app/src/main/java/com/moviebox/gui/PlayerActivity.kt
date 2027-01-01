@@ -105,6 +105,7 @@ class PlayerActivity : AppCompatActivity() {
     const val EXTRA_VOLUME = "extra_volume"
     const val EXTRA_QUALITY = "extra_quality"
     const val EXTRA_QUALITY_OPTIONS = "extra_quality_options"
+    const val EXTRA_NOTICE = "extra_notice"
 
     // Shared state polled by the frontend via PlayerPlugin.getPlayerState.
     @Volatile var lastPositionSeconds: Long = 0
@@ -299,6 +300,8 @@ class PlayerActivity : AppCompatActivity() {
   // Persistent "2x" pill while press-and-hold speed is active (seekHud
   // auto-hides, so it cannot carry this).
   private lateinit var speedHud: TextView
+  private var noticeChip: TextView? = null
+  private var noticeText: String? = null
 
   private lateinit var audioManager: AudioManager
 
@@ -961,6 +964,24 @@ class PlayerActivity : AppCompatActivity() {
       ).apply { topMargin = dp(64) }
     }
     root.addView(speedHud)
+
+    // --- Transient notice chip (e.g. "Upgraded · 1080p") ---
+    noticeChip = TextView(this).apply {
+      textSize = 13f
+      setTypeface(null, Typeface.BOLD)
+      setTextColor(Color.WHITE)
+      gravity = Gravity.CENTER
+      setPadding(dp(16), dp(8), dp(16), dp(8))
+      background = glassSurfaceDrawable(999, elevated = true)
+      visibility = View.GONE
+      layoutParams = FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.WRAP_CONTENT,
+        FrameLayout.LayoutParams.WRAP_CONTENT,
+        Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+      ).apply { topMargin = dp(64) }
+    }
+    root.addView(noticeChip)
+    showNoticeChip()
 
     // --- Next Episode Countdown Overlay (auto-next at video end) ---
     nextOverlay = LinearLayout(this).apply {
@@ -2315,6 +2336,7 @@ class PlayerActivity : AppCompatActivity() {
     proxyUrl = intent.getStringExtra(EXTRA_PROXY_URL) ?: ""
     videoTitle = intent.getStringExtra(EXTRA_TITLE) ?: "Playora"
     subtitleUrl = intent.getStringExtra(EXTRA_SUBTITLE_URL)
+    noticeText = intent.getStringExtra(EXTRA_NOTICE)
     headerPairs = intent.getStringArrayListExtra(EXTRA_HEADERS) ?: arrayListOf()
     isLocal = intent.getBooleanExtra(EXTRA_IS_LOCAL, false)
     val resumeSec = intent.getLongExtra(EXTRA_RESUME_SECONDS, 0L)
@@ -2994,6 +3016,19 @@ class PlayerActivity : AppCompatActivity() {
     if (hasFocus) hideSystemBars()
   }
 
+  private fun showNoticeChip() {
+    val chip = noticeChip ?: return
+    val text = noticeText?.takeIf { it.isNotBlank() }
+    if (text == null) {
+      chip.visibility = View.GONE
+      return
+    }
+    chip.text = text
+    chip.visibility = View.VISIBLE
+    chip.removeCallbacks(null)
+    chip.postDelayed({ chip.visibility = View.GONE }, 3500)
+  }
+
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
@@ -3010,6 +3045,7 @@ class PlayerActivity : AppCompatActivity() {
     resetState()
     seenEpisodeLoadErrorSeq = episodeLoadErrorSeq
     readIntent(intent)
+    showNoticeChip()
     refreshEpisodeUi()
     applyBrightness()
     rebuildQualityPills()

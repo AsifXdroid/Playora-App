@@ -2,13 +2,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use hickory_resolver::TokioResolver;
-use hickory_resolver::config::{
-    CLOUDFLARE_IPS, GOOGLE_IPS, LookupIpStrategy, NameServerConfigGroup, QUAD9_IPS, ResolverConfig,
-};
+use hickory_resolver::config::{LookupIpStrategy, NameServerConfigGroup, ResolverConfig};
 use hickory_resolver::name_server::TokioConnectionProvider;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
-const FALLBACK_DNS_PORT: u16 = 53;
+/// Fallback DNS is DNS-over-HTTPS (443), not clear UDP/53:
+/// Indian ISPs intercept/spoof port 53 even to 1.1.1.1/8.8.8.8,
+/// which poisoned provider domains (2026-12-31). System DNS
+/// stays primary; DoH only answers when system lookup fails.
+const FALLBACK_DNS_PORT: u16 = 443;
 pub const DEFAULT_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 pub const APP_HTTP_USER_AGENT: &str = concat!("Playora/", env!("CARGO_PKG_VERSION"));
 
@@ -34,20 +36,11 @@ impl FallbackResolver {
     }
 }
 
-fn fallback_servers() -> Vec<std::net::IpAddr> {
-    let mut servers = Vec::with_capacity(CLOUDFLARE_IPS.len() + GOOGLE_IPS.len() + QUAD9_IPS.len());
-    servers.extend_from_slice(CLOUDFLARE_IPS);
-    servers.extend_from_slice(GOOGLE_IPS);
-    servers.extend_from_slice(QUAD9_IPS);
-    servers
-}
-
 fn fallback_config() -> ResolverConfig {
-    ResolverConfig::from_parts(
-        None,
-        Vec::new(),
-        NameServerConfigGroup::from_ips_clear(&fallback_servers(), FALLBACK_DNS_PORT, true),
-    )
+    let mut group = NameServerConfigGroup::cloudflare_https();
+    group.merge(NameServerConfigGroup::google_https());
+    group.merge(NameServerConfigGroup::quad9_https());
+    ResolverConfig::from_parts(None, Vec::new(), group)
 }
 
 fn build_resolver() -> TokioResolver {
@@ -72,8 +65,16 @@ impl Resolve for FallbackResolver {
         let primary = Arc::clone(&GLOBAL_RESOLVER);
         let fallback = Arc::clone(&FALLBACK_RESOLVER);
         Box::pin(async move {
-            match primary.lookup_ip(name.as_str()).await {
-                Ok(lookup) => {
+            // Bound primary DNS: a hung/spoofed system resolver
+            // used to eat the whole connect timeout before the
+            // DoH fallback ever ran (2026-12-31 slow 4G).
+            let primary_res = tokio::time::timeout(
+                std::time::Duration::from_millis(1500),
+                primary.lookup_ip(name.as_str()),
+            )
+            .await;
+            match primary_res {
+                Ok(Ok(lookup)) => {
                     let addrs: Addrs = Box::new(
                         lookup
                             .into_iter()
@@ -81,22 +82,30 @@ impl Resolve for FallbackResolver {
                     );
                     Ok(addrs)
                 }
-                Err(primary_err) => {
+                other => {
+                    let primary_err = match other {
+                        Ok(Err(e)) => e,
+                        _ => hickory_resolver::ResolveError::from(
+                            "primary DNS lookup timed out",
+                        ),
+                    };
                     log::debug!(
                         "primary DNS lookup for {} failed ({primary_err}); retrying with fallback public DNS",
                         name.as_str()
                     );
-                    let lookup =
-                        fallback
-                            .lookup_ip(name.as_str())
-                            .await
-                            .map_err(|fallback_err| {
-                                log::warn!(
-                                    "fallback DNS lookup for {} also failed: {fallback_err}",
-                                    name.as_str()
-                                );
-                                primary_err
-                            })?;
+                    let lookup = tokio::time::timeout(
+                        std::time::Duration::from_millis(2500),
+                        fallback.lookup_ip(name.as_str()),
+                    )
+                    .await
+                    .map_err(|_| primary_err.clone())?
+                    .map_err(|fallback_err| {
+                        log::warn!(
+                            "fallback DNS lookup for {} also failed: {fallback_err}",
+                            name.as_str()
+                        );
+                        primary_err
+                    })?;
                     let addrs: Addrs = Box::new(
                         lookup
                             .into_iter()
@@ -190,26 +199,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_config_contains_public_resolvers() {
+    fn fallback_config_is_doh_not_clear_udp53() {
         let config = fallback_config();
         let servers = config.name_servers();
-        assert!(servers.len() >= 12);
-        assert!(servers.iter().any(|server| server.socket_addr.ip()
-            == std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(servers.len() >= 6, "cloudflare+google+quad9 DoH");
         assert!(
             servers
                 .iter()
-                .any(|server| server.socket_addr.port() == FALLBACK_DNS_PORT)
+                .all(|server| server.socket_addr.port() == FALLBACK_DNS_PORT),
+            "every fallback server is DoH/443, none clear UDP/53"
         );
-    }
-
-    #[test]
-    fn fallback_servers_deduplicate_nothing_and_cover_all_providers() {
-        let servers = fallback_servers();
-        assert_eq!(
-            servers.len(),
-            CLOUDFLARE_IPS.len() + GOOGLE_IPS.len() + QUAD9_IPS.len()
-        );
+        assert!(servers.iter().any(|server| server.socket_addr.ip()
+            == std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))));
     }
 
     #[tokio::test]
@@ -257,6 +258,19 @@ mod tests {
         let url = format!("http://{addr}/video.mkv");
         assert!(probe_url(&url, std::time::Duration::from_secs(2)).await);
     }
+    /// Real DoH lookup: catches empty-RootCertStore regressions
+    /// (https-ring without webpki-roots verified nothing,
+    /// 2026-12-31). Ignored: needs live network.
+    #[tokio::test]
+    #[ignore = "live network"]
+    async fn fallback_doh_actually_resolves() {
+        let lookup = FALLBACK_RESOLVER
+            .lookup_ip("example.com")
+            .await
+            .expect("DoH lookup must verify TLS and resolve");
+        assert!(lookup.iter().next().is_some());
+    }
+
     #[test]
     fn test_is_http_url() {
         assert!(is_http_url("http://example.com"));

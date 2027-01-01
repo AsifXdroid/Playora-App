@@ -28,7 +28,8 @@ import {
 } from '../../api/moviebox'
 import { WatchlistMorphButton } from '../../components/WatchlistMorphButton'
 import { extractPosterTint, getCachedPosterTint } from '../../utils/posterTint'
-import { bestRelease as pickBest, withoutPreviews } from '../smartPick'
+import { dedupeReleaseList, releaseIdentityKey } from '../releaseIdentity'
+import { bestRelease as pickBestRelease, runtimeScoreOpts, withoutPreviews } from '../smartPick'
 import { SourceFolding, type ProviderGroup } from '../components/SourceFolding'
 import { isSeriesMedia, providerLabel } from '../types'
 
@@ -46,6 +47,11 @@ interface DetailScreenProps {
   switchNote: string | null
   alternatives: SwitchCandidate[]
   alternativesLoading: boolean
+  /** Providers that errored/timed out — shown as couldn't-check. */
+  alternativesUnreachable: string[]
+  alternativesChecked?: string[]
+  alternativesErrors?: Record<string, string>
+  providerToggles?: Record<string, boolean>
   selectedSubtitleUrl: string | null
   torrentStatus: TorrentStreamStatus | null
   /** Instant Play feedback: label + source-row key while preparing. */
@@ -54,7 +60,15 @@ interface DetailScreenProps {
   onToggleFavorite: () => void
   onBack: () => void
   onLoadStreams: () => void
-  onPlay: (release?: Release) => void
+  /** Play his manual pick if he made one, else Best. */
+  onPlay: () => void
+  /** His manual source preference for this title/episode, if any. */
+  selectedRelease: Release | null
+  manualPickKind: 'exact' | 'general' | null
+  /** Sheet row tap: save as his preference (or clear, for Best) + play. */
+  onPickSource: (release: Release, isBest: boolean) => void
+  /** Clear the manual preference, back to auto Best. */
+  onUseBest: () => void
   /** Opens the download options sheet — download never starts on tap. */
   onOpenDownload: (preselected: Release | null, season: number, episode: number) => void
   onSelectSubtitle: (url: string | null) => void
@@ -77,6 +91,10 @@ export function DetailScreen({
   switchNote,
   alternatives,
   alternativesLoading,
+  alternativesUnreachable,
+  alternativesChecked = [],
+  alternativesErrors = {},
+  providerToggles,
   selectedSubtitleUrl,
   torrentStatus,
   playPreparing,
@@ -85,6 +103,10 @@ export function DetailScreen({
   onBack,
   onLoadStreams,
   onPlay,
+  selectedRelease,
+  manualPickKind,
+  onPickSource,
+  onUseBest,
   onOpenDownload,
   onSelectSubtitle,
   onOpenSourcesSheet,
@@ -125,13 +147,20 @@ export function DetailScreen({
   // cross-provider Best pinned and used by Play by default.
   const providerGroups: ProviderGroup[] = useMemo(() => {
     const serving = streams?.served_by
-    const all = ['moviebox', 'fourkhdhub', 'dramachi', 'addons'] as const
-    return all.map((provider) => {
+    const all = ['moviebox', 'fourkhdhub', 'moviesdrive', 'hdhub4u', 'bollyflix', 'uhdmovies', 'dramachi', 'addons'] as const
+    const enabled = all.filter((p) => providerToggles?.[p] !== false || p === serving || alternatives.some((a) => a.provider === p))
+    return enabled.map((provider) => {
       if (provider === serving) {
+        const servingUnreachable =
+          releases.length === 0 &&
+          !(alternativesChecked.includes(provider) && !alternativesUnreachable.includes(provider)) &&
+          (alternativesUnreachable.includes(provider) ||
+            (streams?.no_provider?.unreachable ?? []).includes(provider))
         return {
           provider,
           releases,
-          state: streamsLoading && releases.length === 0 ? 'checking' : releases.length ? 'found' : 'none',
+          state: streamsLoading && releases.length === 0 ? 'checking' : releases.length ? 'found' : servingUnreachable ? 'unreachable' : 'none',
+          error: servingUnreachable ? alternativesErrors[provider] : undefined,
         } as ProviderGroup
       }
       const alt = alternatives.find((a) => a.provider === provider)
@@ -139,21 +168,48 @@ export function DetailScreen({
         const clean = withoutPreviews(alt.releases)
         return { provider, releases: clean, state: clean.length ? 'found' : 'none' } as ProviderGroup
       }
+      const isUnreachable =
+        !(alternativesChecked.includes(provider) && !alternativesUnreachable.includes(provider)) &&
+        (alternativesUnreachable.includes(provider) ||
+          (streams?.no_provider?.unreachable ?? []).includes(provider) ||
+          // Unchecked = never actually asked; showing it as
+          // "No sources found" is a fake none (2026-12-30).
+          (streams?.no_provider?.unchecked ?? []).includes(provider))
       return {
         provider,
         releases: [],
-        state: alternativesLoading || streamsLoading ? 'checking' : 'none',
+        state:
+          alternativesLoading || streamsLoading
+            ? 'checking'
+            : isUnreachable
+              ? 'unreachable'
+              : 'none',
+        error: isUnreachable
+          ? (alternativesErrors[provider] ?? ((streams?.no_provider?.unchecked ?? []).includes(provider) ? 'not checked yet' : undefined))
+          : undefined,
       } as ProviderGroup
     })
-  }, [streams, releases, alternatives, alternativesLoading, streamsLoading])
-  const bestRelease = useMemo(
-    () =>
-      pickBest(
-        providerGroups.flatMap((g) => g.releases),
-        { hasCaptions: subtitles.length > 0 },
-      ) ?? undefined,
-    [providerGroups, subtitles.length],
-  )
+  }, [streams, releases, alternatives, alternativesLoading, streamsLoading, alternativesUnreachable, alternativesChecked, alternativesErrors, providerToggles])
+  // Clean unavailable state: every enabled provider answered, none has a
+  // full-length copy. Not shown on timeouts (unreachable groups) —
+  // those keep Play retryable.
+  const unavailable =
+    !streamsLoading &&
+    !alternativesLoading &&
+    streams !== null &&
+    releases.length === 0 &&
+    alternatives.every((a) => withoutPreviews(a.releases).length === 0) &&
+    providerGroups.every((g) => g.state === 'none')
+  // Single Best parity: exact same deduped pool and score options as Play
+  // (App.tsx playInternal), so Displayed Best always equals Best Play starts.
+  const bestRelease = useMemo(() => {
+    const pooled = dedupeReleaseList(providerGroups.flatMap((g) => g.releases), title)
+    return pickBestRelease(pooled, {
+      hasCaptions: subtitles.length > 0,
+      title,
+      ...runtimeScoreOpts(details?.duration, mediaType !== 'movie'),
+    }) ?? undefined
+  }, [providerGroups, subtitles.length, details?.duration, mediaType, title])
 
   const metaChips = useMemo(() => {
     const chips: string[] = []
@@ -200,7 +256,7 @@ export function DetailScreen({
         </div>
         <button
           type="button"
-          onClick={() => onPlay(bestRelease)}
+          onClick={() => onPlay()}
           disabled={Boolean(playPreparing)}
           aria-busy={Boolean(playPreparing)}
           className="h-9 px-4 rounded-full bg-white text-[#07080b] text-xs font-semibold flex items-center gap-1.5 shrink-0 active:scale-95 transition-transform disabled:opacity-70 max-w-[55vw]"
@@ -288,16 +344,18 @@ export function DetailScreen({
         <div className="flex items-center gap-2.5 pt-0.5">
           <button
             type="button"
-            onClick={() => onPlay(bestRelease)}
-            disabled={Boolean(playPreparing)}
+            onClick={() => onPlay()}
+            disabled={Boolean(playPreparing) || unavailable}
             aria-busy={Boolean(playPreparing)}
-            className="h-11 px-6 rounded-full bg-white text-[#07080b] text-sm font-semibold flex items-center justify-center gap-2 active:scale-[0.97] transition-transform disabled:opacity-80"
+            className="h-11 px-6 rounded-full bg-white text-[#07080b] text-sm font-semibold flex items-center justify-center gap-2 active:scale-[0.97] transition-transform disabled:opacity-50"
           >
             {playPreparing ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin shrink-0" />
                 {playPreparing.label}
               </>
+            ) : unavailable ? (
+              'Not available yet'
             ) : (
               <>
                 <Play className="w-4 h-4 fill-current" />
@@ -327,6 +385,16 @@ export function DetailScreen({
             <Download className="w-4 h-4" />
           </button>
         </div>
+
+        {unavailable && (
+          <div className="rounded-2xl border border-white/12 bg-white/[0.04] px-4 py-3.5">
+            <p className="text-sm font-semibold text-white">Not available yet</p>
+            <p className="text-[13px] text-zinc-400 mt-1 leading-relaxed">
+              No provider has a playable copy of this title right now. It will be hidden
+              from lists and checked again later.
+            </p>
+          </div>
+        )}
 
         {/* Live torrent status */}
         {torrentStatus?.active && (
@@ -466,8 +534,10 @@ export function DetailScreen({
                 ? switchNote
                 : streamsLoading
                   ? 'Searching…'
-                  : releases.length > 0
-                    ? `Best ${bestRelease?.quality ?? 'Auto'} · ${providerLabel(bestRelease?.provider ?? streams?.served_by ?? item.id.provider)}`
+                  : bestRelease
+                    ? selectedRelease
+                      ? `Your pick ${selectedRelease.quality ?? 'Auto'} · ${providerLabel(selectedRelease.provider)}`
+                      : `Best ${bestRelease?.quality ?? 'Auto'} · ${providerLabel(bestRelease?.provider ?? streams?.served_by ?? item.id.provider)}`
                     : 'Tap to retry'}
             </span>
           </button>
@@ -488,13 +558,27 @@ export function DetailScreen({
               <div>
                 <h2 className="text-sm font-semibold text-white">Sources</h2>
                 <p className="text-xs text-zinc-400">
-                  {providerLabel(streams?.served_by ?? item.id.provider)}
-                  {streams?.switched_from
-                    ? ` · switched from ${providerLabel(streams.switched_from)}`
-                    : ''}
+                  {selectedRelease
+                    ? manualPickKind === 'exact'
+                      ? 'Your pick for this title — Play uses it'
+                      : 'Your usual pick — Play uses it'
+                    : alternativesLoading || streamsLoading
+                      ? 'Checking every source…'
+                      : bestRelease
+                        ? `Best · ${providerLabel(bestRelease.provider)}${bestRelease.quality ? ` · ${bestRelease.quality}` : ''}`
+                        : 'No source yet'}
                 </p>
               </div>
               <div className="flex items-center gap-1.5">
+                {selectedRelease && (
+                  <button
+                    type="button"
+                    onClick={onUseBest}
+                    className="h-8 px-2.5 rounded-full bg-white/[0.08] text-xs text-zinc-200"
+                  >
+                    Use Best
+                  </button>
+                )}
                 {subtitles.length > 0 && (
                   <button
                     type="button"
@@ -563,15 +647,21 @@ export function DetailScreen({
               <SourceFolding
                 groups={providerGroups}
                 best={bestRelease ?? null}
+                selected={selectedRelease}
                 captionsAvailable={subtitles.length > 0}
                 preparingKey={playPreparing?.releaseKey ?? null}
+                scoreOpts={{ title, ...runtimeScoreOpts(details?.duration, mediaType !== 'movie') }}
                 onPick={(rel) => {
                   // Sheet stays open while preparing: App closes it on
                   // a successful launch, and on final failure it stays
                   // open so another source can be picked. Duplicate
                   // picks while preparing are ignored.
                   if (playPreparing) return
-                  onPlay(rel)
+                  onPickSource(
+                    rel,
+                    bestRelease != null &&
+                      releaseIdentityKey(rel) === releaseIdentityKey(bestRelease),
+                  )
                 }}
                 onDownloadRelease={(rel) => {
                   onCloseSourcesSheet()

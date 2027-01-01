@@ -184,7 +184,8 @@ impl DramachiClient {
                 year: item.year.filter(|y| !y.trim().is_empty()),
                 poster_url,
                 season_count: None,
-        ids: Default::default(),
+                alt_titles: Vec::new(),
+                ids: Default::default(),
             });
         }
         results
@@ -250,10 +251,7 @@ impl DramachiClient {
 
     /// Newest anime additions, filtered on the item's own
     /// category/content == "anime".
-    pub async fn anime_catalog(
-        &self,
-        page: usize,
-    ) -> Result<Vec<CatalogItem>, DramachiError> {
+    pub async fn anime_catalog(&self, page: usize) -> Result<Vec<CatalogItem>, DramachiError> {
         let items = self.recent_pages(page, 12).await?;
         let anime: Vec<_> = items
             .into_iter()
@@ -273,10 +271,7 @@ impl DramachiClient {
     }
 
     /// Newest additions across all categories (merged Browse feed).
-    pub async fn recent_catalog(
-        &self,
-        page: usize,
-    ) -> Result<Vec<CatalogItem>, DramachiError> {
+    pub async fn recent_catalog(&self, page: usize) -> Result<Vec<CatalogItem>, DramachiError> {
         let items = self.recent_pages(page, 3).await?;
         let mut seen = std::collections::HashSet::new();
         Ok(Self::map_search_items(items)
@@ -364,28 +359,24 @@ impl DramachiClient {
                         let composite_subject_id = format!("{}::{}", title_id, version.rip);
                         dubs_vec.push(AudioTrackOption {
                             subject_id: composite_subject_id,
-                            language: version.version_name.clone(),
+                            // Normalised named language / Original;
+                            // vague multi/dual never shown. Label
+                            // keeps the raw version_name.
+                            language: crate::providers::language::normalize_language_field(
+                                &version.version_name,
+                            )
+                            .unwrap_or_else(|| version.version_name.clone()),
                             label,
                         });
                     }
                 }
             }
 
-            dubs_vec.sort_by(|a, b| {
-                let priority = |s: &str| -> usize {
-                    let l = s.to_ascii_lowercase();
-                    if l.contains("original") || l == "orig" {
-                        0
-                    } else if l.contains("english") || l.contains("eng") {
-                        1
-                    } else if l.contains("dub") {
-                        2
-                    } else {
-                        3
-                    }
-                };
-                priority(&a.language).cmp(&priority(&b.language))
-            });
+            // Hindi > English > Original (strict user rule); the
+            // old Original-first sort buried the Hindi rip.
+            dubs_vec.sort_by_key(|d| rip_priority(&d.language));
+            let mut seen_dubs = std::collections::HashSet::new();
+            dubs_vec.retain(|d| seen_dubs.insert(d.subject_id.clone()));
 
             if media_type == MediaType::Series {
                 let mut season_rips = Vec::new();
@@ -419,32 +410,25 @@ impl DramachiClient {
                                 .fetch_episodes(title_id, &rip_clone)
                                 .await
                                 .unwrap_or_default();
-                            let eps_models = if !episodes.is_empty() {
-                                let mut seen_ep_numbers = std::collections::HashSet::new();
-                                let mut unique_eps = Vec::new();
-                                for (idx, ep) in episodes.iter().enumerate() {
-                                    let ep_num =
-                                        parse_episode_number(&ep.f_title).unwrap_or(idx + 1);
-                                    if seen_ep_numbers.insert(ep_num) {
-                                        let clean_title = clean_episode_title(&ep.f_title);
-                                        unique_eps.push(Episode {
-                                            season: season_num,
-                                            number: ep_num,
-                                            title: Some(clean_title),
-                                            overview: None,
-                                        });
-                                    }
+                            // No fake Episode 1: an empty episode
+                            // list is an empty season (dropped
+                            // below), never an invented episode.
+                            let mut seen_ep_numbers = std::collections::HashSet::new();
+                            let mut unique_eps = Vec::new();
+                            for (idx, ep) in episodes.iter().enumerate() {
+                                let ep_num = parse_episode_number(&ep.f_title).unwrap_or(idx + 1);
+                                if seen_ep_numbers.insert(ep_num) {
+                                    let clean_title = clean_episode_title(&ep.f_title);
+                                    unique_eps.push(Episode {
+                                        season: season_num,
+                                        number: ep_num,
+                                        title: Some(clean_title),
+                                        overview: None,
+                                    });
                                 }
-                                unique_eps.sort_by_key(|e| e.number);
-                                unique_eps
-                            } else {
-                                vec![Episode {
-                                    season: season_num,
-                                    number: 1,
-                                    title: None,
-                                    overview: None,
-                                }]
-                            };
+                            }
+                            unique_eps.sort_by_key(|e| e.number);
+                            let eps_models = unique_eps;
                             Season {
                                 number: season_num,
                                 episodes: eps_models,
@@ -453,7 +437,11 @@ impl DramachiClient {
                     })
                     .collect();
 
-                seasons_vec = futures::future::join_all(season_futures).await;
+                seasons_vec = futures::future::join_all(season_futures)
+                    .await
+                    .into_iter()
+                    .filter(|season| !season.episodes.is_empty())
+                    .collect();
             }
         }
 
@@ -485,7 +473,8 @@ impl DramachiClient {
             genres,
             seasons: seasons_vec,
             dubs: dubs_vec,
-        ids: Default::default(),
+            alt_titles: Vec::new(),
+            ids: Default::default(),
         })
     }
 
@@ -572,16 +561,17 @@ impl DramachiClient {
 
         let host = host_info.host.trim().trim_end_matches('/');
         if host.is_empty() || host.contains("://") || host.contains('/') || host.contains('@') {
-            return Err(DramachiError::Parsing("invalid hostInfo host in getFile".to_string()));
+            return Err(DramachiError::Parsing(
+                "invalid hostInfo host in getFile".to_string(),
+            ));
         }
-        let stream_url = format!(
-            "https://{host}/cdn/{}",
-            raw_url.trim_start_matches('/')
-        );
+        let stream_url = format!("https://{host}/cdn/{}", raw_url.trim_start_matches('/'));
         let parsed = url::Url::parse(&stream_url)
             .map_err(|e| DramachiError::Parsing(format!("invalid stream url: {e}")))?;
         if parsed.scheme() != "https" && parsed.scheme() != "http" {
-            return Err(DramachiError::Parsing("unsupported stream url scheme".to_string()));
+            return Err(DramachiError::Parsing(
+                "unsupported stream url scheme".to_string(),
+            ));
         }
 
         Ok((stream_url, filename))
@@ -597,82 +587,81 @@ impl DramachiClient {
             Some((t_id, rip)) => (t_id.trim(), Some(rip.trim())),
             None => (id.trim(), None),
         };
-
         if title_id.is_empty() {
             return Err(DramachiError::NotFound);
         }
 
-        let rip_to_query = if let Some(rip) = target_rip {
-            rip.to_string()
-        } else {
-            let data = self.fetch_title_details(title_id).await?;
-
-            let mut resolved_rip = None;
-            if let Some(seasons_map) = &data.seasons {
-                if season > 0 {
-                    let padded_key = format!("Season {:02}", season);
-                    let plain_key = format!("Season {season}");
-                    if let Some(group) = seasons_map
-                        .get(&padded_key)
-                        .or_else(|| seasons_map.get(&plain_key))
-                    {
-                        resolved_rip = group
-                            .versions
-                            .as_ref()
-                            .and_then(|v| v.first())
-                            .map(|v| v.rip.clone());
-                    }
-                }
-                if resolved_rip.is_none() {
-                    let mut keys: Vec<&String> = seasons_map.keys().collect();
-                    keys.sort();
-                    resolved_rip = keys
-                        .into_iter()
-                        .filter_map(|k| seasons_map.get(k))
-                        .find_map(|g| g.versions.as_ref().and_then(|v| v.first()))
-                        .map(|v| v.rip.clone());
+        // Phase 2 multi-rip fan-out: Hindi > English > Original
+        // rips from the EXACT season group, capped at 3, fetched
+        // in parallel and merged. Fan-out rips need exact episode
+        // evidence (no positional fallback); only the primary rip
+        // keeps the old positional fallback. A missing exact
+        // season group never falls back to another season's rip.
+        let plans = match self.fetch_title_details(title_id).await {
+            Ok(data) => {
+                let plans = select_rip_plans(&data, season, target_rip);
+                if plans.is_empty() && data.seasons.as_ref().is_none_or(|m| m.is_empty()) {
+                    // No season metadata at all: keep the old
+                    // guessed-rip single fetch.
+                    vec![RipPlan {
+                        rip: if season > 0 {
+                            format!("Season {season:02}")
+                        } else {
+                            "hd Rip".to_string()
+                        },
+                        version_name: None,
+                        primary: true,
+                    }]
+                } else {
+                    plans
                 }
             }
-
-            resolved_rip.unwrap_or_else(|| {
-                if season > 0 {
-                    format!("Season {:02}", season)
-                } else {
-                    "hd Rip".to_string()
-                }
-            })
+            Err(e) => match target_rip {
+                // Explicit rip id still works without details;
+                // language stamps from f_title then.
+                Some(rip) => vec![RipPlan {
+                    rip: rip.to_string(),
+                    version_name: None,
+                    primary: true,
+                }],
+                None => return Err(e),
+            },
         };
-
-        let episodes = self.fetch_episodes(title_id, &rip_to_query).await?;
-        if episodes.is_empty() {
+        if plans.is_empty() {
             return Ok(Vec::new());
         }
 
-        let matched_items: Vec<&DramachiEpisodeItem> = if season == 0 && episode == 0 {
-            episodes.iter().collect()
-        } else {
-            let exact = episodes
-                .iter()
-                .filter(|ep| parse_episode_number(&ep.f_title) == Some(episode))
-                .collect::<Vec<_>>();
+        let plan_futs = plans.iter().map(|plan| async move {
+            let result = self.fetch_episodes(title_id, &plan.rip).await;
+            (plan.clone(), result)
+        });
+        let plan_results = futures::future::join_all(plan_futs).await;
 
-            if !exact.is_empty() {
-                exact
-            } else if episode > 0 && episode <= episodes.len() {
-                vec![&episodes[episode - 1]]
-            } else {
-                Vec::new()
+        let mut matched: Vec<(RipPlan, DramachiEpisodeItem)> = Vec::new();
+        let mut eplist_errors: Vec<DramachiError> = Vec::new();
+        for (plan, result) in plan_results {
+            match result {
+                Ok(episodes) => {
+                    for ep in matched_episode_items(&episodes, season, episode, plan.primary) {
+                        matched.push((plan.clone(), ep.clone()));
+                    }
+                }
+                Err(e) => {
+                    log::warn!("dramachi eplist failed for rip {}: {e}", plan.rip);
+                    eplist_errors.push(e);
+                }
             }
-        };
+        }
 
-        let stream_futs: Vec<_> = matched_items
+        let stream_futs: Vec<_> = matched
             .into_iter()
-            .filter(|ep| !ep.fid.is_empty() && !ep.disk.is_empty())
-            .map(|ep| {
+            .filter(|(_, ep)| !ep.fid.is_empty() && !ep.disk.is_empty())
+            .map(|(plan, ep)| {
                 let ep_fid = ep.fid.clone();
                 let ep_disk = ep.disk.clone();
                 let ep_quality = ep.quality.clone();
                 let ep_size = ep.size.clone();
+                let ep_language = rip_language(plan.version_name.as_deref(), &ep.f_title);
                 async move {
                     match self.fetch_file_stream(&ep_fid, &ep_disk).await {
                         Ok((stream_url, filename)) => {
@@ -680,13 +669,17 @@ impl DramachiClient {
                             let size_bytes = crate::providers::models::parse_size_bytes(
                                 ep_size.as_deref().unwrap_or_default(),
                             );
-
+                            let language = ep_language.or_else(|| {
+                                crate::providers::language::detect_language_label(
+                                    &filename, false, ", ",
+                                )
+                            });
                             Some(Release {
                                 provider: ProviderKind::Dramachi,
                                 filename,
                                 quality,
                                 codec: None,
-                                language: None,
+                                language,
                                 size_bytes,
                                 season: if season > 0 { Some(season) } else { None },
                                 episode: if episode > 0 { Some(episode) } else { None },
@@ -703,21 +696,64 @@ impl DramachiClient {
                         }
                         Err(err) => {
                             log::warn!("failed to resolve Dramachi stream for fid {ep_fid}: {err}");
-                            None
+                            // Marker release = getFile failed;
+                            // all-fail must be CouldntCheck below,
+                            // never Ok(empty) proven-none (§1).
+                            Some(Release {
+                                provider: ProviderKind::Dramachi,
+                                filename: String::new(),
+                                quality: None,
+                                codec: None,
+                                language: None,
+                                size_bytes: None,
+                                season: None,
+                                episode: None,
+                                mirrors: vec![],
+                                resource_id: None,
+                                file_idx: None,
+                                seeders: None,
+                            })
                         }
                     }
                 }
             })
             .collect();
 
-        let mut releases: Vec<Release> = futures::future::join_all(stream_futs)
+        let resolved: Vec<Release> = futures::future::join_all(stream_futs)
             .await
             .into_iter()
             .flatten()
             .collect();
 
+        let had_file_failure = resolved.iter().any(|r| r.mirrors.is_empty());
+        // Dedupe merged rips by base URL, preserving Hindi label.
+        let mut releases: Vec<Release> = Vec::new();
+        let mut seen_urls: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for rel in resolved.into_iter().filter(|r| !r.mirrors.is_empty()) {
+            if let Some(url) = rel.direct_url() {
+                let base = url.split('?').next().unwrap_or(url).to_string();
+                if let Some(&idx) = seen_urls.get(&base) {
+                    crate::providers::language::merge_language_label(
+                        &mut releases[idx].language,
+                        rel.language.clone(),
+                    );
+                    continue;
+                }
+                seen_urls.insert(base, releases.len());
+            }
+            releases.push(rel);
+        }
+        if releases.is_empty() && had_file_failure {
+            return Err(DramachiError::Parsing(
+                "all Dramachi getFile resolutions failed".to_string(),
+            ));
+        }
+        if releases.is_empty() && !eplist_errors.is_empty() {
+            // A rip couldn't be checked: never proven-none.
+            return Err(eplist_errors.into_iter().next().unwrap());
+        }
         releases.sort_by_key(|r| std::cmp::Reverse(r.resolution_i64()));
-
         Ok(releases)
     }
 }
@@ -735,6 +771,263 @@ fn is_transient_reqwest_error(e: &reqwest::Error) -> bool {
         }
         None => false,
     }
+}
+
+/// Hindi > English > Original > other named > vague.
+fn rip_priority(version_name: &str) -> usize {
+    let named = crate::providers::language::detect_named_languages(version_name, false);
+    if named.contains(&"Hindi") {
+        0
+    } else if named.contains(&"English") {
+        1
+    } else if version_name.trim().eq_ignore_ascii_case("original")
+        || version_name.trim().eq_ignore_ascii_case("orig")
+    {
+        2
+    } else if !named.is_empty() {
+        3
+    } else {
+        4
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RipPlan {
+    rip: String,
+    version_name: Option<String>,
+    primary: bool,
+}
+
+fn group_season_number(key: &str, group: &DramachiSeasonGroup) -> Option<usize> {
+    extract_leading_season_number(key).or_else(|| extract_leading_season_number(&group.season_name))
+}
+
+/// Rip plans for one episode (phase 2): versions from the exact
+/// season group only (unnumbered group counts as season 1, the
+/// details listing's own convention; movies take all groups),
+/// Hindi > English > Original, capped at 3 rips total, deduped
+/// by rip. An explicit target rip is always primary; the rest
+/// still fan out behind it. No exact group + no target = no
+/// plans — never another season's rip.
+fn select_rip_plans(
+    data: &DramachiTitleDetailsResponse,
+    season: usize,
+    target_rip: Option<&str>,
+) -> Vec<RipPlan> {
+    let mut eligible: Vec<(String, String)> = Vec::new(); // (rip, version_name)
+    if let Some(seasons) = &data.seasons {
+        let mut keys: Vec<&String> = seasons.keys().collect();
+        keys.sort();
+        for key in keys {
+            let group = &seasons[key];
+            let group_season = group_season_number(key, group);
+            let exact = season == 0
+                || group_season == Some(season)
+                || (season == 1 && group_season.is_none());
+            if !exact {
+                continue;
+            }
+            if let Some(versions) = &group.versions {
+                for version in versions {
+                    if !version.rip.is_empty()
+                        && !eligible.iter().any(|(rip, _)| rip == &version.rip)
+                    {
+                        eligible.push((version.rip.clone(), version.version_name.clone()));
+                    }
+                }
+            }
+        }
+    }
+    eligible.sort_by_key(|(_, version_name)| rip_priority(version_name));
+
+    let mut plans: Vec<RipPlan> = Vec::new();
+    if let Some(target) = target_rip {
+        plans.push(RipPlan {
+            rip: target.to_string(),
+            version_name: version_name_for_rip(data, season, target),
+            primary: true,
+        });
+    }
+    // One rip per language tier first (Hindi, English, Original),
+    // extra same-tier copies only if a slot remains.
+    for pass in 0..2 {
+        for (rip, version_name) in &eligible {
+            if plans.len() >= 3 {
+                break;
+            }
+            if plans.iter().any(|p| &p.rip == rip) {
+                continue;
+            }
+            if pass == 0
+                && plans.iter().any(|p| {
+                    rip_priority(p.version_name.as_deref().unwrap_or_default())
+                        == rip_priority(version_name)
+                })
+            {
+                continue;
+            }
+            plans.push(RipPlan {
+                rip: rip.clone(),
+                version_name: Some(version_name.clone()),
+                primary: plans.is_empty(),
+            });
+        }
+    }
+    plans
+}
+
+/// Season named by an f_title "SxxEyy" marker, if present.
+fn f_title_season(f_title: &str) -> Option<usize> {
+    let upper = f_title.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] != b'S' {
+            continue;
+        }
+        if i > 0 && bytes[i - 1].is_ascii_alphabetic() {
+            continue;
+        }
+        let rest = &upper[i + 1..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() || digits.len() > 2 {
+            continue;
+        }
+        let after = &rest[digits.len()..];
+        if after.starts_with('E')
+            && after[1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+        {
+            return digits.parse().ok();
+        }
+    }
+    None
+}
+
+/// Exact-episode matching per rip. Fan-out (non-primary) rips
+/// require exact episode evidence and a non-contradicting season
+/// marker; only the primary rip keeps positional fallback, and
+/// even it never crosses a contradicting season marker.
+fn matched_episode_items<'a>(
+    episodes: &'a [DramachiEpisodeItem],
+    season: usize,
+    episode: usize,
+    primary: bool,
+) -> Vec<&'a DramachiEpisodeItem> {
+    if season == 0 && episode == 0 {
+        // Movie mode: the list is file variants/parts of one
+        // movie. Sample/trailer/teaser/preview entries and split
+        // part>=2 are not the movie; cap the fan-out so a long
+        // variant list cannot burn the resolve budget.
+        return episodes
+            .iter()
+            .filter(|ep| !is_movie_junk_title(&ep.f_title))
+            .take(8)
+            .collect();
+    }
+    let season_ok =
+        |ep: &DramachiEpisodeItem| f_title_season(&ep.f_title).is_none_or(|s| s == season);
+    let exact: Vec<&DramachiEpisodeItem> = episodes
+        .iter()
+        .filter(|ep| season_ok(ep) && parse_episode_number(&ep.f_title) == Some(episode))
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    if primary && episode > 0 && episode <= episodes.len() {
+        let candidate = &episodes[episode - 1];
+        // Positional fallback only when the candidate does not
+        // provably name a different episode: a list missing E2
+        // puts E3 at position 2, and playing it is a silent
+        // wrong episode (dead-Best fix).
+        let ep_ok = parse_episode_number(&candidate.f_title).is_none_or(|n| n == episode);
+        if season_ok(candidate) && ep_ok {
+            return vec![candidate];
+        }
+    }
+    Vec::new()
+}
+
+/// Movie-mode junk f_title: sample/trailer/teaser/preview token,
+/// or split part>=2 in split shape (glued part2/cd2, "part 2 of",
+/// part after quality/year). A sequel title ("Part Two",
+/// "Part 2 2024") stays.
+fn is_movie_junk_title(f_title: &str) -> bool {
+    let lower = f_title.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "sample" | "trailer" | "teaser" | "preview"))
+    {
+        return true;
+    }
+    let signal = |t: &str| {
+        matches!(
+            t,
+            "480p" | "720p" | "1080p" | "2160p" | "4k" | "web" | "bluray"
+        ) || (t.len() == 4 && t.chars().all(|c| c.is_ascii_digit()))
+    };
+    for (i, token) in tokens.iter().enumerate() {
+        for prefix in ["part", "pt", "cd", "disc", "dvd"] {
+            if let Some(rest) = token.strip_prefix(prefix)
+                && !rest.is_empty()
+                && rest.len() <= 2
+                && rest.chars().all(|c| c.is_ascii_digit())
+                && rest.parse::<usize>().is_ok_and(|n| n >= 2)
+            {
+                let before = tokens[..i].iter().any(|t| signal(t));
+                let after = tokens[i + 1..].iter().any(|t| signal(t));
+                if before || !after {
+                    return true;
+                }
+            }
+        }
+        if *token == "part"
+            && let Some(next) = tokens.get(i + 1)
+            && next.parse::<usize>().is_ok_and(|n| n >= 2)
+            && (tokens.get(i + 2).is_some_and(|t| *t == "of")
+                || tokens[..i].iter().any(|t| signal(t)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Language stamp for a Dramachi rip: version_name first
+/// (authoritative, incl. "Original"), then a named language in
+/// the episode f_title. Subtitle phrases never count.
+fn rip_language(version_name: Option<&str>, f_title: &str) -> Option<String> {
+    version_name
+        .and_then(crate::providers::language::normalize_language_field)
+        .or_else(|| crate::providers::language::detect_language_label(f_title, false, ", "))
+}
+
+/// version_name for `rip`, preferring the exact season group.
+fn version_name_for_rip(
+    data: &DramachiTitleDetailsResponse,
+    season: usize,
+    rip: &str,
+) -> Option<String> {
+    let seasons = data.seasons.as_ref()?;
+    let mut fallback = None;
+    for (key, group) in seasons {
+        if let Some(versions) = &group.versions {
+            for version in versions {
+                if version.rip == rip {
+                    if season == 0 || extract_leading_season_number(key) == Some(season) {
+                        return Some(version.version_name.clone());
+                    }
+                    fallback = Some(version.version_name.clone());
+                }
+            }
+        }
+    }
+    fallback
 }
 
 fn extract_leading_season_number(name: &str) -> Option<usize> {
@@ -821,6 +1114,119 @@ mod tests {
         assert_eq!(extract_leading_season_number("Season 2"), Some(2));
         assert_eq!(extract_leading_season_number("Season 07"), Some(7));
         assert_eq!(extract_leading_season_number("hd Rip"), None);
+    }
+
+    #[test]
+    fn rip_language_from_version_name_and_f_title() {
+        assert_eq!(
+            rip_language(Some("Hindi Dub"), "Queen of Tears S01E16").as_deref(),
+            Some("Hindi")
+        );
+        assert_eq!(
+            rip_language(Some("Original"), "Show S01E01 Hindi Dub").as_deref(),
+            Some("Original")
+        );
+        assert_eq!(
+            rip_language(None, "Show S01E01 hi DUB").as_deref(),
+            Some("Hindi")
+        );
+        assert_eq!(
+            rip_language(Some("Dual Audio"), "Show S01E01 ENG Subbed Full"),
+            None
+        );
+    }
+
+    fn title_data() -> DramachiTitleDetailsResponse {
+        serde_json::from_value(serde_json::json!({
+            "seasons": {
+                "Season 01": {"season_name": "Season 01", "versions": [
+                    {"version_name": "Original", "rip": "S01 Orig"},
+                    {"version_name": "English Dub", "rip": "S01 ENG"},
+                    {"version_name": "Hindi Dub", "rip": "S01 HI"},
+                    {"version_name": "Hindi Dub", "rip": "S01 HI2"}
+                ]},
+                "Season 02": {"season_name": "Season 02", "versions": [
+                    {"version_name": "Hindi Dub", "rip": "S02 HI"}
+                ]}
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn rip_plans_exact_season_hindi_first_capped() {
+        let data = title_data();
+        let plans = select_rip_plans(&data, 1, None);
+        assert_eq!(plans.len(), 3);
+        assert_eq!(plans[0].rip, "S01 HI");
+        assert!(plans[0].primary);
+        assert_eq!(plans[1].rip, "S01 ENG");
+        assert_eq!(plans[2].rip, "S01 Orig");
+        // Season 2 never borrows season 1 rips and vice versa.
+        let plans = select_rip_plans(&data, 2, None);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].rip, "S02 HI");
+        // Missing exact season: no plans, no wrong-season fallback.
+        assert!(select_rip_plans(&data, 3, None).is_empty());
+        // Explicit target stays primary, fan-out behind it.
+        let plans = select_rip_plans(&data, 1, Some("S01 Orig"));
+        assert_eq!(plans[0].rip, "S01 Orig");
+        assert!(plans[0].primary);
+        assert_eq!(plans[1].rip, "S01 HI");
+        assert_eq!(plans.len(), 3);
+    }
+
+    #[test]
+    fn matched_items_exact_for_fanout_positional_primary_only() {
+        let item = |f_title: &str| DramachiEpisodeItem {
+            f_title: f_title.into(),
+            fid: "1".into(),
+            disk: "d".into(),
+            ..Default::default()
+        };
+        let eps = vec![
+            item("Show S01E01"),
+            item("Show S01E02"),
+            item("Show S01E03"),
+        ];
+        assert_eq!(matched_episode_items(&eps, 1, 2, false).len(), 1);
+        assert_eq!(
+            matched_episode_items(&eps, 1, 2, false)[0].f_title,
+            "Show S01E02"
+        );
+        // Unnumbered list: fan-out gets nothing, primary positional.
+        let unnumbered = vec![item("Show Part A"), item("Show Part B")];
+        assert!(matched_episode_items(&unnumbered, 1, 2, false).is_empty());
+        assert_eq!(matched_episode_items(&unnumbered, 1, 2, true).len(), 1);
+        // Wrong-season marker never matches, even primary positional.
+        let wrong = vec![item("Show S02E01"), item("Show S02E02")];
+        assert!(matched_episode_items(&wrong, 1, 2, true).is_empty());
+        assert!(matched_episode_items(&wrong, 1, 2, false).is_empty());
+        // Missing E2: position 2 holds E3 — positional must not
+        // silently play the wrong episode.
+        let missing = vec![
+            item("Show S01E01"),
+            item("Show S01E03"),
+            item("Show S01E04"),
+        ];
+        assert!(matched_episode_items(&missing, 1, 2, true).is_empty());
+        // Movie mode: junk filtered, sequel Part Two kept, capped.
+        let movie = vec![
+            item("Movie 2024 1080p"),
+            item("Movie Sample"),
+            item("Movie Trailer"),
+            item("Movie 2024 1080p part2"),
+            item("Movie Part Two 2024 1080p"),
+        ];
+        let kept: Vec<&str> = matched_episode_items(&movie, 0, 0, true)
+            .iter()
+            .map(|e| e.f_title.as_str())
+            .collect();
+        assert_eq!(kept, vec!["Movie 2024 1080p", "Movie Part Two 2024 1080p"]);
+        let many: Vec<_> = (0..20)
+            .map(|i| item(&format!("Movie 2024 {}p", 360 + i)))
+            .collect();
+        assert_eq!(matched_episode_items(&many, 0, 0, true).len(), 8);
     }
 
     #[test]

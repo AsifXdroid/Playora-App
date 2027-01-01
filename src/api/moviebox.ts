@@ -4,6 +4,10 @@ export type ProviderKind =
   | 'moviebox'
   | 'fourkhdhub'
   | 'dramachi'
+  | 'moviesdrive'
+  | 'hdhub4u'
+  | 'uhdmovies'
+  | 'bollyflix'
   | 'addons'
   | 'bdix_circleftp'
   | 'bdix_dhakaflix'
@@ -30,6 +34,8 @@ export interface CatalogItem {
   year: string | null
   poster_url: string | null
   season_count: number | null
+  /** Alternate names (AniList synonyms/romaji) for provider matching. */
+  alt_titles?: string[]
   ids?: CanonicalIds
 }
 
@@ -68,6 +74,7 @@ export interface MediaDetails {
   genres: string[]
   seasons: Season[]
   dubs: AudioTrackOption[]
+  alt_titles?: string[]
   ids?: CanonicalIds
 }
 
@@ -97,6 +104,17 @@ export interface Release {
 export interface SubtitleOption {
   name: string
   url: string
+}
+
+export interface AlternativesResult {
+  candidates: SwitchCandidate[]
+  checked: ProviderKind[]
+  /** Providers that errored/timed out — "couldn't check", not "none". */
+  unreachable: ProviderKind[]
+  /** Verbatim error reasons keyed by provider cache key. */
+  provider_errors?: Record<string, string>
+  /** Partial errors from individual Stremio addons when another addon answered. */
+  addon_errors?: string[]
 }
 
 export interface SwitchCandidate {
@@ -197,6 +215,8 @@ export interface UiSettings {
   last_update_check: number
   /** Automatic provider switching (design Part 3 §5). Defaults to true. */
   auto_switch: boolean
+  provider_toggles?: Record<string, boolean>
+  treat_5g_as_unlimited?: boolean
 }
 
 // --- In-app updates (Android first) -------------------------------------
@@ -277,6 +297,7 @@ export async function getEpisodeStreams(
     year?: string | null
     mediaType?: string | null
     autoSwitch?: boolean | null
+    altTitles?: string[] | null
   } = {},
 ): Promise<StreamsResponse> {
   return invoke<StreamsResponse>('get_episode_streams', {
@@ -286,9 +307,21 @@ export async function getEpisodeStreams(
     episode,
     siblingIds,
     title: opts.title ?? null,
+    altTitles: opts.altTitles ?? null,
     year: opts.year ?? null,
     mediaType: opts.mediaType ?? null,
     autoSwitch: opts.autoSwitch ?? null,
+  })
+}
+
+export async function fetchSubtitles(
+  provider: string, id: string, season: number, episode: number,
+  siblingIds: string[] = [],
+  opts: { title?: string | null; year?: string | null; mediaType?: string | null } = {},
+): Promise<SubtitleOption[]> {
+  return invoke<SubtitleOption[]>('fetch_subtitles', {
+    provider, id, season, episode, siblingIds,
+    title: opts.title ?? null, year: opts.year ?? null, mediaType: opts.mediaType ?? null,
   })
 }
 
@@ -299,13 +332,17 @@ export async function findAlternatives(
   mediaType: string,
   season: number,
   episode: number,
-): Promise<SwitchCandidate[]> {
-  return invoke<SwitchCandidate[]>('find_alternatives', {
+  altTitles: string[] = [],
+  onlyProviders?: string[],
+): Promise<AlternativesResult> {
+  return invoke<AlternativesResult>('find_alternatives', {
     title,
+    altTitles,
     year: year ?? null,
     mediaType,
     season,
     episode,
+    onlyProviders: onlyProviders ?? null,
   })
 }
 
@@ -468,6 +505,8 @@ export async function playMedia(req: {
   quality?: string
   aspect?: string
   all_releases?: Release[] | null
+  /** Transient in-player chip, e.g. "Upgraded · 1080p". */
+  notice?: string | null
 }): Promise<string> {
   return invoke<string>('play_media', { req })
 }
@@ -589,12 +628,16 @@ export async function saveSettings(
   activeProvider: string,
   downloadDir?: string,
   autoSwitch?: boolean,
+  providerToggles?: Record<string, boolean>,
+  treat5gAsUnlimited?: boolean,
 ): Promise<void> {
   return invoke<void>('save_settings', {
     defaultPlayer,
     activeProvider,
     downloadDir,
     autoSwitch: autoSwitch ?? null,
+    providerToggles: providerToggles ?? null,
+    treat5gAsUnlimited: treat5gAsUnlimited ?? null,
   })
 }
 
@@ -638,14 +681,20 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${val.toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`
 }
 
-// --- Tester-only preview channel (muse branch) ---------------------------
-// Build-time gate: true only in muse preview builds, where the preview
+// --- Tester-only preview channel (core-rebuild branch) -------------------
+// Build-time gate: true only in preview builds, where the preview
 // workflow sets VITE_MOVIEBOX_PREVIEW=1 before `npm run build`. The
 // release workflow never sets it, so release installs never see the
 // tester section. Do not gate on version strings.
-export const IS_PREVIEW_BUILD: boolean =
-  (import.meta as unknown as { env?: Record<string, string | undefined> }).env
-    ?.VITE_MOVIEBOX_PREVIEW === '1'
+const previewEnv = (
+  import.meta as unknown as { env?: Record<string, string | undefined> }
+).env
+export const IS_PREVIEW_BUILD: boolean = previewEnv?.VITE_MOVIEBOX_PREVIEW === '1'
+/** This preview's build number (GitHub run number), baked in by the
+ * preview workflow. 0 in stable/dev builds. */
+export const PREVIEW_BUILD_NUMBER: number =
+  Number.parseInt(previewEnv?.VITE_PREVIEW_BUILD_NUMBER ?? '', 10) || 0
+export const PREVIEW_BUILD_SHA: string = (previewEnv?.VITE_PREVIEW_BUILD_SHA ?? '').slice(0, 7)
 
 export interface PreviewBuildInfo {
   run_number: number
@@ -659,7 +708,7 @@ export interface PreviewBuildInfo {
   run_url: string | null
 }
 
-/** Latest successful muse preview build. Token is optional for the check
+/** Latest successful core-rebuild preview build. Token is optional for the check
  * (the run list is public) but required to download the artifact. */
 export async function checkPreviewBuild(token?: string | null): Promise<PreviewBuildInfo> {
   return invoke<PreviewBuildInfo>('check_preview_build', { token: token ?? null })
@@ -713,8 +762,8 @@ export interface TorrentStreamStatus {
 }
 
 /** Start streaming a magnet in-app. One stream at a time; starting a new
- * one stops (and deletes) any active stream. Check isWifiConnected first —
- * in-app torrent streaming is Wi-Fi only. */
+ * one stops (and deletes) any active stream. Works on Wi-Fi and mobile
+ * data — never hand the magnet to an external torrent app. */
 export async function startTorrentStream(
   magnet: string,
   choice?: {
@@ -750,14 +799,15 @@ export async function isWifiConnected(): Promise<boolean> {
   return invoke<boolean>('is_wifi_connected')
 }
 
-export type NetworkType = 'wifi' | 'cellular' | 'unknown'
+export type NetworkType = 'wifi' | '5g' | 'cellular' | 'unknown'
 
-/** "wifi" (unmetered), "cellular" (mobile data), or "unknown".
- * Unknown must never block playback/downloads. Desktop: "wifi". */
+/** "wifi"/"5g" (unmetered — 5G is unlimited, user 2026-12-31),
+ * "cellular" (4G mobile data, metered), or "unknown". Unknown
+ * must never block playback/downloads. Desktop: "wifi". */
 export async function getNetworkType(): Promise<NetworkType> {
   try {
     const t = await invoke<string>('get_network_type')
-    return t === 'wifi' || t === 'cellular' ? t : 'unknown'
+    return t === 'wifi' || t === '5g' || t === 'cellular' ? t : 'unknown'
   } catch {
     return 'unknown'
   }

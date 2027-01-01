@@ -84,7 +84,8 @@ pub fn parse_search(base: &Url, html: &str) -> Result<Vec<CatalogItem>, FourKHdH
             year,
             poster_url,
             season_count: parse_season_count(&meta_text),
-        ids: Default::default(),
+            alt_titles: Vec::new(),
+            ids: Default::default(),
         });
     }
     Ok(items)
@@ -148,6 +149,7 @@ pub fn parse_details(id: &str, html: &str) -> Result<MediaDetails, FourKHdHubErr
         genres,
         seasons,
         dubs: vec![],
+        alt_titles: Vec::new(),
         ids: Default::default(),
     })
 }
@@ -158,81 +160,132 @@ pub fn parse_releases(
     episode: usize,
 ) -> Result<Vec<Release>, FourKHdHubError> {
     let document = Html::parse_document(html);
-    let item_selector = if season > 0 {
-        &*SEL_EPISODE_ITEM
-    } else {
-        &*SEL_DOWNLOAD_ITEM
-    };
-    let filename_selector = if season > 0 {
-        &*SEL_EPISODE_FILE_TITLE
-    } else {
-        &*SEL_FILE_TITLE
-    };
-    let link_selector = &*SEL_LINK_HREF;
-    let size_selector = &*SEL_BADGE_SIZE;
-    let page_language =
-        find_metadata(&document, "Audios:").and_then(|value| normalize_language_label(&value));
+    // Page-level "Audios:" spans multiple variants and is not evidence
+    // that *this file* contains every listed dub.
     let mut grouped: HashMap<String, Release> = HashMap::new();
 
-    for item in document.select(item_selector) {
-        let filename = text_of(item.select(filename_selector).next()).unwrap_or_default();
-        if filename.is_empty() || is_archive(&filename) {
-            continue;
-        }
-        let parsed_episode = parse_season_episode(&filename);
-        if season > 0 && parsed_episode != Some((season, episode)) {
-            continue;
-        }
-        let mirrors = item
-            .select(link_selector)
-            .filter_map(|link| {
-                let href = link.value().attr("href")?;
-                if !href.starts_with("https://") || href.contains("logout") {
-                    return None;
+    // Episode items carry exact SxxExx files; season-pack folders
+    // live in download items (phase 5). Scan both for a series
+    // request so a browsable pack folder is kept (exact episode
+    // extracted at resolve); movies scan download items only.
+    let passes: &[(&Selector, &Selector)] = if season > 0 {
+        &[
+            (&SEL_EPISODE_ITEM, &SEL_EPISODE_FILE_TITLE),
+            (&SEL_DOWNLOAD_ITEM, &SEL_FILE_TITLE),
+        ]
+    } else {
+        &[(&SEL_DOWNLOAD_ITEM, &SEL_FILE_TITLE)]
+    };
+    for (item_selector, filename_selector) in passes {
+        for item in document.select(item_selector) {
+            let filename = text_of(item.select(filename_selector).next()).unwrap_or_default();
+            if filename.is_empty() || is_zip(&filename) {
+                continue;
+            }
+            let pack = super::hubcloud::is_season_pack_label(&filename);
+            if pack && season == 0 {
+                continue;
+            }
+            let parsed_episode = parse_season_episode(&filename);
+            if season > 0 && !pack && parsed_episode != Some((season, episode)) {
+                continue;
+            }
+            if pack {
+                // Pack for another season never serves this one.
+                let pack_season = parsed_episode
+                    .map(|v| v.0)
+                    .or_else(|| parse_season_number(&filename));
+                if pack_season.is_some_and(|s| s != season) {
+                    continue;
                 }
-                let label = text_of(Some(link)).unwrap_or_else(|| "Source".into());
-                Some(SourceMirror {
-                    label,
-                    resolver_url: href.to_string(),
-                    headers: Vec::new(),
-                    direct_file: !href.contains("hubcloud.")
-                        && !href.contains("hubdrive.")
-                        && !href.contains("greenmotors.")
-                        && !href.contains("greenmountmotors."),
+            }
+            let mirrors = item
+                .select(&SEL_LINK_HREF)
+                .filter_map(|link| {
+                    let href = link.value().attr("href")?;
+                    if !href.starts_with("https://") || href.contains("logout") {
+                        return None;
+                    }
+                    if href
+                        .to_ascii_lowercase()
+                        .split(['?', '#'])
+                        .next()
+                        .is_some_and(|path| path.ends_with(".zip"))
+                    {
+                        return None;
+                    }
+                    // Packs only on browsable folder hosts.
+                    if pack && !super::hubcloud::is_browsable_folder_host(href) {
+                        return None;
+                    }
+                    let label = text_of(Some(link)).unwrap_or_else(|| "Source".into());
+                    if is_zip(&label) {
+                        return None;
+                    }
+                    Some(SourceMirror {
+                        // Resolver must know this mirror is a pack
+                        // folder even when the link label is bare.
+                        label: if pack && !super::hubcloud::is_season_pack_label(&label) {
+                            format!("Complete Season {season} - {label}")
+                        } else {
+                            label
+                        },
+                        resolver_url: href.to_string(),
+                        headers: Vec::new(),
+                        // direct_file truth: only a media/manifest
+                        // URL or known CDN endpoint is direct;
+                        // host pages (gdflix/pixeldrain/telegram)
+                        // must go through the resolver, not the
+                        // player as an HTML "quality rung".
+                        direct_file: super::hubcloud::is_direct_media_url(href),
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
-        if mirrors.is_empty() {
-            continue;
-        }
-        let size_text = item
-            .select(size_selector)
-            .filter_map(|node| text_of(Some(node)))
-            .find(|text| crate::providers::models::parse_size_bytes(text).is_some());
-        let key = normalize_filename(&filename);
-        let release = grouped.entry(key).or_insert_with(|| Release {
-            provider: ProviderKind::FourKHdHub,
-            quality: detect_quality(&filename),
-            codec: detect_codec(&filename),
-            language: detect_language(&filename).or_else(|| page_language.clone()),
-            size_bytes: size_text
-                .as_deref()
-                .and_then(crate::providers::models::parse_size_bytes),
-            season: parsed_episode.map(|value| value.0),
-            episode: parsed_episode.map(|value| value.1),
-            filename: filename.clone(),
-            mirrors: Vec::new(),
-            resource_id: None,
-            file_idx: None,
-            seeders: None,
-        });
-        for mirror in mirrors {
-            if !release
-                .mirrors
-                .iter()
-                .any(|existing| existing.resolver_url == mirror.resolver_url)
-            {
-                release.mirrors.push(mirror);
+                .collect::<Vec<_>>();
+            if mirrors.is_empty() {
+                continue;
+            }
+            let size_text = item
+                .select(&SEL_BADGE_SIZE)
+                .filter_map(|node| text_of(Some(node)))
+                .find(|text| crate::providers::models::parse_size_bytes(text).is_some());
+            let key = normalize_filename(&filename);
+            let release = grouped.entry(key).or_insert_with(|| Release {
+                provider: ProviderKind::FourKHdHub,
+                quality: detect_quality(&filename),
+                codec: detect_codec(&filename),
+                language: detect_language(&filename),
+                // Pack size is the whole season, never episode size.
+                size_bytes: if pack {
+                    None
+                } else {
+                    size_text
+                        .as_deref()
+                        .and_then(crate::providers::models::parse_size_bytes)
+                },
+                season: if season > 0 {
+                    Some(season)
+                } else {
+                    parsed_episode.map(|value| value.0)
+                },
+                episode: if season > 0 {
+                    Some(episode)
+                } else {
+                    parsed_episode.map(|value| value.1)
+                },
+                filename: filename.clone(),
+                mirrors: Vec::new(),
+                resource_id: None,
+                file_idx: None,
+                seeders: None,
+            });
+            for mirror in mirrors {
+                if !release
+                    .mirrors
+                    .iter()
+                    .any(|existing| existing.resolver_url == mirror.resolver_url)
+                {
+                    release.mirrors.push(mirror);
+                }
             }
         }
     }
@@ -244,6 +297,18 @@ pub fn parse_releases(
             .then_with(|| right.size_bytes.cmp(&left.size_bytes))
     });
     Ok(releases)
+}
+
+fn parse_season_number(value: &str) -> Option<usize> {
+    let lower = value.to_ascii_lowercase();
+    let pos = lower.find("season")?;
+    lower[pos + 6..]
+        .trim_start_matches([' ', ':', '-'])
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()
 }
 
 fn parse_seasons(document: &Html) -> Result<Vec<Season>, FourKHdHubError> {
@@ -389,36 +454,72 @@ fn parse_season_episode(value: &str) -> Option<(usize, usize)> {
     None
 }
 
+fn has_token(lower: &str, token: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(token) {
+        let at = start + pos;
+        let prev_ok = at == 0
+            || lower[..at]
+                .chars()
+                .last()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let end = at + token.len();
+        let next_ok = end >= lower.len()
+            || lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = at + token.len().max(1);
+    }
+    false
+}
+
 fn detect_quality(value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
-    if lower.contains("2160p")
-        || lower.contains("2160")
-        || lower.contains("4k")
-        || lower.contains("uhd")
-    {
-        Some("2160p".to_string())
-    } else if lower.contains("1080p") || lower.contains("1080") || lower.contains("fhd") {
-        Some("1080p".to_string())
-    } else if lower.contains("720p") || lower.contains("720") || lower.contains("hd") {
-        Some("720p".to_string())
-    } else if lower.contains("480p") || lower.contains("480") || lower.contains("sd") {
-        Some("480p".to_string())
-    } else {
-        None
+    // Explicit pixel heights first: "1080p UHD ... (PSA-4kHDHub).mkv"
+    // must be 1080p, never falsely promoted to 2160p by "4k" in the
+    // release-group tag or "UHD" describing the master source.
+    for (tokens, label) in [
+        (&["4320p", "8k"][..], "4320p"),
+        (&["2160p"][..], "2160p"),
+        (&["1440p"][..], "1440p"),
+        (&["1080p", "fhd", "fullhd"][..], "1080p"),
+        (&["720p"][..], "720p"),
+        (&["576p"][..], "576p"),
+        (&["480p"][..], "480p"),
+        (&["360p"][..], "360p"),
+    ] {
+        if tokens.iter().any(|t| has_token(&lower, t)) {
+            return Some(label.to_string());
+        }
     }
+    for (tokens, label) in [
+        (&["2160", "4k", "uhd"][..], "2160p"),
+        (&["1080"][..], "1080p"),
+        (&["720", "hd"][..], "720p"),
+        (&["480", "sd"][..], "480p"),
+    ] {
+        if tokens.iter().any(|t| has_token(&lower, t)) {
+            return Some(label.to_string());
+        }
+    }
+    None
 }
 
 fn detect_codec(value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
-    if lower.contains("av1") {
+    if has_token(&lower, "av1") {
         Some("AV1".into())
-    } else if lower.contains("h.265") || lower.contains("h265") || lower.contains("x265") {
+    } else if has_token(&lower, "h.265") || has_token(&lower, "h265") || has_token(&lower, "x265") {
         Some("H.265".into())
-    } else if lower.contains("hevc") {
+    } else if has_token(&lower, "hevc") {
         Some("HEVC".into())
-    } else if lower.contains("h.264") || lower.contains("h264") || lower.contains("x264") {
+    } else if has_token(&lower, "h.264") || has_token(&lower, "h264") || has_token(&lower, "x264") {
         Some("H.264".into())
-    } else if lower.contains("remux") {
+    } else if has_token(&lower, "remux") {
         Some("REMUX".into())
     } else {
         None
@@ -426,92 +527,13 @@ fn detect_codec(value: &str) -> Option<String> {
 }
 
 fn detect_language(value: &str) -> Option<String> {
-    let lower = value.to_ascii_lowercase();
-
-    let lang_patterns: &[(&[&str], &str)] = &[
-        (&["hindi", "hin"], "Hindi"),
-        (&["english", "eng"], "English"),
-        (&["tamil", "tam"], "Tamil"),
-        (&["telugu", "tel"], "Telugu"),
-        (&["kannada", "kan"], "Kannada"),
-        (&["malayalam", "mal"], "Malayalam"),
-        (&["bengali", "ben", "bangla"], "Bengali"),
-        (&["marathi", "mar"], "Marathi"),
-        (&["punjabi", "pan", "pun"], "Punjabi"),
-        (&["gujarati", "guj"], "Gujarati"),
-        (&["urdu", "urd"], "Urdu"),
-        (&["japanese", "jap", "jpn"], "Japanese"),
-        (&["korean", "kor"], "Korean"),
-        (&["chinese", "chi", "mandarin", "cantonese"], "Chinese"),
-        (&["spanish", "spa", "esp", "castilian"], "Spanish"),
-        (&["french", "fre", "fra"], "French"),
-        (&["german", "ger", "deu"], "German"),
-        (&["italian", "ita"], "Italian"),
-        (&["portuguese", "por"], "Portuguese"),
-        (&["russian", "rus"], "Russian"),
-        (&["arabic", "ara"], "Arabic"),
-        (&["turkish", "tur"], "Turkish"),
-        (&["thai"], "Thai"),
-        (&["indonesian", "ind"], "Indonesian"),
-        (&["vietnamese", "vie"], "Vietnamese"),
-        (&["polish", "pol"], "Polish"),
-        (&["dutch", "dut", "nld"], "Dutch"),
-        (&["swedish", "swe"], "Swedish"),
-        (&["danish", "dan"], "Danish"),
-        (&["norwegian", "nor"], "Norwegian"),
-        (&["finnish", "fin"], "Finnish"),
-    ];
-
-    let mut found_langs: Vec<(usize, &str)> = Vec::new();
-
-    for (patterns, lang_name) in lang_patterns {
-        for pattern in *patterns {
-            let mut search_idx = 0;
-            while let Some(pos) = lower[search_idx..].find(pattern) {
-                let actual_pos = search_idx + pos;
-                let end_pos = actual_pos + pattern.len();
-
-                let prev_ok = actual_pos == 0
-                    || lower
-                        .get(..actual_pos)
-                        .and_then(|s| s.chars().last())
-                        .is_none_or(|c| !c.is_alphabetic());
-                let next_ok = end_pos >= lower.len()
-                    || lower
-                        .get(end_pos..)
-                        .and_then(|s| s.chars().next())
-                        .is_none_or(|c| !c.is_alphabetic());
-
-                if prev_ok && next_ok {
-                    if !found_langs.iter().any(|(_, name)| *name == *lang_name) {
-                        found_langs.push((actual_pos, lang_name));
-                    }
-                    break;
-                }
-                search_idx = actual_pos + 1;
-            }
-        }
-    }
-
-    if !found_langs.is_empty() {
-        found_langs.sort_by_key(|(pos, _)| *pos);
-        let joined = found_langs
-            .into_iter()
-            .map(|(_, name)| name)
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Some(joined);
-    }
-
-    if lower.contains("multi audio") || lower.contains("multi-audio") {
-        Some("Multi Audio".into())
-    } else if lower.contains("dual audio") || lower.contains("dual-audio") {
-        Some("Dual Audio".into())
-    } else {
-        None
-    }
+    // Shared signal precision (phase 1): ENG/Hindi SUB scrubbed
+    // before matching, [HI]/Hinglish/JAP named, no multi/dual
+    // labels, no bare flags on page titles (origin decoration).
+    crate::providers::language::detect_language_label(value, false, ", ")
 }
 
+#[cfg(test)]
 fn normalize_language_label(value: &str) -> Option<String> {
     if let Some(detected) = detect_language(value) {
         return Some(detected);
@@ -522,12 +544,27 @@ fn normalize_language_label(value: &str) -> Option<String> {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(", ");
+    // A subtitle phrase or vague multi/dual claim that survived
+    // detection must not fall through as a raw audio label.
+    let lower = value.to_ascii_lowercase();
     if value.is_empty()
         || value.len() > 80
-        || matches!(
-            value.to_ascii_lowercase().as_str(),
-            "n/a" | "na" | "unknown"
-        )
+        || matches!(lower.as_str(), "n/a" | "na" | "unknown")
+        || [
+            "sub",
+            "subs",
+            "subtitle",
+            "subtitles",
+            "subbed",
+            "multi",
+            "dual",
+        ]
+        .iter()
+        .any(|w| {
+            lower
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .any(|t| t == *w)
+        })
     {
         None
     } else {
@@ -535,9 +572,9 @@ fn normalize_language_label(value: &str) -> Option<String> {
     }
 }
 
-fn is_archive(value: &str) -> bool {
+fn is_zip(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    lower.ends_with(".zip") || lower.contains("complete season") || lower.contains("season pack")
+    lower.ends_with(".zip") || lower.contains(" zip") || lower.contains("[zip]")
 }
 
 fn normalize_filename(value: &str) -> String {
@@ -550,7 +587,30 @@ fn normalize_filename(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_trailing_year;
+    use super::{detect_language, normalize_language_label, strip_trailing_year};
+
+    #[test]
+    fn language_subtitle_scrub_and_named_tags() {
+        assert_eq!(detect_language("Show ENG SUB 1080p"), None);
+        assert_eq!(detect_language("Show Hindi Sub 1080p"), None);
+        assert_eq!(
+            detect_language("Show Hindi Audio ENG SUB").as_deref(),
+            Some("Hindi")
+        );
+        assert_eq!(detect_language("Show [HI] 1080p").as_deref(), Some("Hindi"));
+        assert_eq!(
+            detect_language("Show Hinglish 1080p").as_deref(),
+            Some("Hindi")
+        );
+        assert_eq!(
+            detect_language("Show JAP 1080p").as_deref(),
+            Some("Japanese")
+        );
+        assert_eq!(detect_language("Show 🇮🇳 1080p"), None);
+        // Raw-label fallback must not resurrect a subtitle phrase.
+        assert_eq!(normalize_language_label("English Subtitles"), None);
+        assert_eq!(normalize_language_label("Dual Audio"), None);
+    }
 
     #[test]
     fn strips_parenthesized_year() {
@@ -587,6 +647,52 @@ mod tests {
         assert_eq!(strip_trailing_year("123456"), "123456");
     }
     #[test]
+    fn season_pack_folder_kept_browsable_only_exact_episode_elsewhere() {
+        let html = r#"<html><body>
+        <div class="metadata-item"><span class="metadata-label">Audios:</span><span class="metadata-value">Hindi</span></div>
+        <div id="episodes">
+          <div class="episode-download-item">
+            <div class="episode-file-title">Show S01E03 1080p Hindi.mkv</div>
+            <span class="badge-size">1.2 GB</span>
+            <a href="https://hubcloud.ist/drive/e3">HubCloud</a>
+          </div>
+          <div class="episode-download-item">
+            <div class="episode-file-title">Show S01E04 1080p Hindi.mkv</div>
+            <a href="https://hubcloud.ist/drive/e4">HubCloud</a>
+          </div>
+        </div>
+        <div class="download-item">
+          <div class="file-title">Show Complete Season 1 1080p Hindi [12GB]</div>
+          <span class="badge-size">12 GB</span>
+          <a href="https://hubcloud.ist/drive/pack1">HubCloud</a>
+          <a href="https://pixeldrain.com/u/pack1">PixelDrain</a>
+          <a href="https://hubcloud.ist/drive/pack.zip">Zip</a>
+        </div>
+        <div class="download-item">
+          <div class="file-title">Show Complete Season 2 1080p Hindi [12GB]</div>
+          <a href="https://gdflix.io/folder/pack2">GDFlix</a>
+        </div>
+        </body></html>"#;
+        let rels = super::parse_releases(html, 1, 3).unwrap();
+        assert_eq!(rels.len(), 2, "{rels:?}");
+        let pack = rels
+            .iter()
+            .find(|r| r.filename.contains("Complete Season"))
+            .expect("pack kept");
+        assert_eq!(pack.mirrors.len(), 1, "browsable hubcloud only, no zip");
+        assert_eq!(pack.size_bytes, None, "pack size is not episode size");
+        assert_eq!((pack.season, pack.episode), (Some(1), Some(3)));
+        assert!(pack.mirrors[0].label.contains("Complete Season"));
+        // Movie request drops packs; exact episode still gated.
+        assert!(
+            super::parse_releases(html, 0, 0)
+                .unwrap()
+                .iter()
+                .all(|r| !r.filename.contains("Complete"))
+        );
+    }
+
+    #[test]
     fn test_detect_quality_tokens() {
         use super::detect_quality;
         assert_eq!(
@@ -608,5 +714,13 @@ mod tests {
         assert_eq!(detect_quality("Film.720p.HD.x264").as_deref(), Some("720p"));
         assert_eq!(detect_quality("Old.Show.480p.SD").as_deref(), Some("480p"));
         assert_eq!(detect_quality("Unknown.Release.Title"), None);
+    }
+    #[test]
+    fn page_audio_is_not_a_track_on_every_file() {
+        let html = r#"<div class="metadata-item"><span class="metadata-label">Audios:</span><span class="metadata-value">Hindi, Japanese</span></div>
+        <div class="download-item"><div class="file-title">Show 1080p WEB-DL.mkv</div><a href="https://example.com/file">Direct</a></div>"#;
+        let releases = super::parse_releases(html, 0, 0).unwrap();
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].language, None);
     }
 }

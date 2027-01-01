@@ -16,15 +16,27 @@ pub enum ProviderKind {
     Addons,
     #[serde(rename = "dramachi")]
     Dramachi,
+    #[serde(rename = "moviesdrive")]
+    MoviesDrive,
+    #[serde(rename = "hdhub4u")]
+    HdHub4u,
+    #[serde(rename = "uhdmovies")]
+    UhdMovies,
+    #[serde(rename = "bollyflix")]
+    BollyFlix,
 }
 
 impl ProviderKind {
-    pub const ENABLED: [Self; 5] = [
+    pub const ENABLED: [Self; 9] = [
         Self::MovieBox,
         Self::FourKHdHub,
         Self::Dramachi,
         Self::BdixCircleFtp,
         Self::BdixDhakaFlix,
+        Self::MoviesDrive,
+        Self::HdHub4u,
+        Self::BollyFlix,
+        Self::UhdMovies,
     ];
 
     pub const fn cache_key(self) -> &'static str {
@@ -35,6 +47,10 @@ impl ProviderKind {
             Self::BdixDhakaFlix => "bdix_dhakaflix",
             Self::Addons => "addons",
             Self::Dramachi => "dramachi",
+            Self::MoviesDrive => "moviesdrive",
+            Self::HdHub4u => "hdhub4u",
+            Self::UhdMovies => "uhdmovies",
+            Self::BollyFlix => "bollyflix",
         }
     }
 
@@ -46,6 +62,10 @@ impl ProviderKind {
             Self::BdixDhakaFlix => "DhakaFlix (BDIX)",
             Self::Addons => "Addons",
             Self::Dramachi => "Dramachi",
+            Self::MoviesDrive => "MoviesDrive",
+            Self::HdHub4u => "HDHub4U",
+            Self::UhdMovies => "UHDMovies",
+            Self::BollyFlix => "BollyFlix",
         }
     }
 
@@ -57,8 +77,21 @@ impl ProviderKind {
             "bdix_dhakaflix" | "dhakaflix (bdix)" => Some(Self::BdixDhakaFlix),
             "addons" | "addon" => Some(Self::Addons),
             "dramachi" => Some(Self::Dramachi),
+            "moviesdrive" => Some(Self::MoviesDrive),
+            "hdhub4u" => Some(Self::HdHub4u),
+            "uhdmovies" => Some(Self::UhdMovies),
+            "bollyflix" => Some(Self::BollyFlix),
             _ => None,
         }
+    }
+
+    /// WordPress download-index providers whose mirrors need
+    /// resolver extraction before playback/download.
+    pub const fn is_wp_index(self) -> bool {
+        matches!(
+            self,
+            Self::MoviesDrive | Self::HdHub4u | Self::UhdMovies | Self::BollyFlix
+        )
     }
 
     pub const fn is_bdix(self) -> bool {
@@ -106,7 +139,14 @@ pub struct CatalogItem {
     pub year: Option<String>,
     pub poster_url: Option<String>,
     pub season_count: Option<usize>,
-    #[serde(default, skip_serializing_if = "crate::crosswalk::CanonicalIds::is_empty")]
+    /// Alternate names (AniList synonyms / romaji) for cross-provider
+    /// matching; never displayed as the main title.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alt_titles: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::crosswalk::CanonicalIds::is_empty"
+    )]
     pub ids: crate::crosswalk::CanonicalIds,
 }
 
@@ -149,7 +189,12 @@ pub struct MediaDetails {
     pub genres: Vec<String>,
     pub seasons: Vec<Season>,
     pub dubs: Vec<AudioTrackOption>,
-    #[serde(default, skip_serializing_if = "crate::crosswalk::CanonicalIds::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alt_titles: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::crosswalk::CanonicalIds::is_empty"
+    )]
     pub ids: crate::crosswalk::CanonicalIds,
 }
 
@@ -221,6 +266,7 @@ impl MediaDetails {
                 genres: vec![],
                 seasons: vec![],
                 dubs: vec![],
+                alt_titles: Vec::new(),
                 ids: crate::crosswalk::CanonicalIds::default(),
             }
         }
@@ -306,6 +352,10 @@ impl Release {
                 ProviderKind::BdixDhakaFlix => "DhakaFlix",
                 ProviderKind::Addons => "Addon",
                 ProviderKind::Dramachi => "Dramachi",
+                ProviderKind::MoviesDrive => "MoviesDrive",
+                ProviderKind::HdHub4u => "HDHub4U",
+                ProviderKind::UhdMovies => "UHDMovies",
+                ProviderKind::BollyFlix => "BollyFlix",
                 ProviderKind::MovieBox => "Direct",
             })
     }
@@ -342,12 +392,8 @@ impl Release {
     /// quality-options loop, the frontend Play button and the TUI all use
     /// it, so a magnet can never again silently reach a player.
     pub fn is_torrent(&self) -> bool {
-        self.direct_url()
-            .is_some_and(|u| u.starts_with("magnet:"))
-            || self
-                .mirrors
-                .iter()
-                .any(|m| m.label.contains("[Torrent]"))
+        self.direct_url().is_some_and(|u| u.starts_with("magnet:"))
+            || self.mirrors.iter().any(|m| m.label.contains("[Torrent]"))
     }
 }
 
@@ -415,6 +461,22 @@ pub struct NoProviderInfo {
     pub unchecked: Vec<ProviderKind>,
 }
 
+/// Result of an all-providers alternatives walk. `unreachable` is
+/// providers that errored/timed out — the sheet shows those as
+/// "couldn't check", never as "no sources", and a title is only
+/// treated as dead when every checked provider answered and none
+/// had it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlternativesResult {
+    pub candidates: Vec<SwitchCandidate>,
+    pub checked: Vec<ProviderKind>,
+    pub unreachable: Vec<ProviderKind>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub provider_errors: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addon_errors: Vec<String>,
+}
+
 /// Outcome of `MovieBoxService::resolve_playable_source`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -450,7 +512,9 @@ impl SwitchOutcome {
             Self::Stayed { releases } => releases,
             Self::Switched { candidate, .. } => &candidate.releases,
             Self::NeedsConfirmation { .. } => &[],
-            Self::NotFound { preview_releases, .. } => preview_releases,
+            Self::NotFound {
+                preview_releases, ..
+            } => preview_releases,
         }
     }
 }
@@ -579,12 +643,24 @@ pub fn clean_stream_text(input: &str) -> String {
 }
 
 pub fn extract_4digit_year(raw: &str) -> String {
-    raw.as_bytes()
-        .windows(4)
-        .find(|window| window.iter().all(u8::is_ascii_digit) && matches!(window[0], b'1' | b'2'))
-        .and_then(|window| std::str::from_utf8(window).ok())
-        .map(str::to_string)
-        .unwrap_or_default()
+    let bytes = raw.as_bytes();
+    for i in 0..bytes.len().saturating_sub(3) {
+        let w = &bytes[i..i + 4];
+        if !w.iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        if !matches!((w[0], w[1]), (b'1', b'9') | (b'2', b'0')) {
+            continue;
+        }
+        let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let right_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            if let Ok(s) = std::str::from_utf8(w) {
+                return s.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 pub fn parse_size_bytes(text: &str) -> Option<u64> {
@@ -837,6 +913,7 @@ mod tests {
                     label: "Empty".to_string(),
                 },
             ],
+            alt_titles: Vec::new(),
             ids: crate::crosswalk::CanonicalIds::default(),
         };
         assert_eq!(

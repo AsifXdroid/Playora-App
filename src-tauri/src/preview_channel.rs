@@ -1,9 +1,12 @@
-//! Tester-only preview channel (muse branch).
+//! Tester-only preview channel (core-rebuild branch).
 //!
 //! How it works:
 //!   1. `check_preview_build` asks the GitHub Actions API for the latest
-//!      *successful* run of the `android-preview.yml` workflow on the `muse`
-//!      branch and lists that run's artifacts. The artifact is the preview
+//!      *successful* run of the `android-preview.yml` workflow on the
+//!      `core-rebuild` branch and lists that run's artifacts. The preview
+//!      APK is com.playora.app ("Playora Preview") and installs beside the
+//!      stable com.moviebox.gui app; installing a preview never touches
+//!      the stable install or its data. The artifact is the preview
 //!      APK — it is NEVER a Release (previews must not appear in Releases).
 //!   2. `download_preview_build` downloads the artifact zip (GitHub
 //!      requires auth for artifact downloads even on a public repo), extracts
@@ -37,6 +40,8 @@ pub const PREVIEW_OWNER: &str = "AsifXdroid";
 pub const PREVIEW_REPO: &str = "Playora-App";
 pub const PREVIEW_WORKFLOW: &str = "android-preview.yml";
 pub const PREVIEW_ARTIFACT_PREFIX: &str = "playora-muse-preview-";
+/// Branch whose preview builds the in-app updater follows.
+pub const PREVIEW_BRANCH: &str = "core-rebuild";
 
 /// File holding the tester's GitHub token, inside the app config dir.
 fn token_path() -> Result<PathBuf, String> {
@@ -170,7 +175,7 @@ fn github_status_error(resp: &reqwest::Response, had_token: bool) -> String {
     format!("GitHub request failed (HTTP {status}) — try again in a bit")
 }
 
-/// Latest successful muse preview build. With no token the run is still
+/// Latest successful core-rebuild preview build. With no token the run is still
 /// listed (public API) but the artifact id is left empty — the token is
 /// only needed to list/download artifacts.
 #[tauri::command]
@@ -195,7 +200,7 @@ pub async fn check_preview_build(token: Option<String>) -> Result<PreviewBuildIn
         .as_array()
         .and_then(|list| {
             list.iter().find(|r| {
-                r["head_branch"].as_str() == Some("muse")
+                r["head_branch"].as_str() == Some(PREVIEW_BRANCH)
                     && r["conclusion"].as_str() == Some("success")
             })
         })
@@ -385,6 +390,11 @@ pub async fn download_preview_build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_branch_is_core_rebuild() {
+        assert_eq!(PREVIEW_BRANCH, "core-rebuild");
+    }
 
     #[test]
     fn artifact_prefix_matches_preview_uploads() {

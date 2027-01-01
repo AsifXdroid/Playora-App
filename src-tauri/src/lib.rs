@@ -194,7 +194,7 @@ async fn persist_downloads(
     let persisted: Vec<PersistedDownload> = items
         .into_iter()
         .filter_map(|item| {
-            ctrls.get(&item.id).map(|c| PersistedDownload {
+            ctrls.get(item.id.as_str()).map(|c| PersistedDownload {
                 item,
                 req: c.req.clone(),
                 dest: c.dest.to_string_lossy().into_owned(),
@@ -486,6 +486,9 @@ pub struct UiSettings {
     pub last_update_check: u64,
     /// Automatic provider switching (design Part 3 §5). Default ON.
     pub auto_switch: bool,
+    /// Per-provider on/off for the WordPress index sources.
+    pub provider_toggles: std::collections::HashMap<String, bool>,
+    pub treat_5g_as_unlimited: bool,
 }
 
 #[derive(Deserialize)]
@@ -531,6 +534,8 @@ pub struct PlayRequest {
     pub aspect: Option<String>,
     #[serde(default)]
     pub all_releases: Option<Vec<Release>>,
+    #[serde(default)]
+    pub notice: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -590,10 +595,12 @@ async fn search_media(
             .await
             .map_err(|e| e.user_message(ProviderKind::MovieBox));
     }
+    // Source chip: same query cleaning/expansion, merging and
+    // dead-title filter as All, isolated to this one provider.
     let kind = parse_provider(provider.as_deref());
     state
         .service
-        .search_typed(kind, &q, 1)
+        .search_provider_query(kind, &q)
         .await
         .map_err(|e| e.user_message(kind))
 }
@@ -647,6 +654,18 @@ fn enabled_providers(cfg: &config::Config) -> Vec<ProviderKind> {
     if cfg.dramachi_enabled {
         out.push(ProviderKind::Dramachi);
     }
+    if cfg.moviesdrive_enabled {
+        out.push(ProviderKind::MoviesDrive);
+    }
+    if cfg.hdhub4u_enabled {
+        out.push(ProviderKind::HdHub4u);
+    }
+    if cfg.bollyflix_enabled {
+        out.push(ProviderKind::BollyFlix);
+    }
+    if cfg.uhdmovies_enabled {
+        out.push(ProviderKind::UhdMovies);
+    }
     if cfg.addons_enabled {
         out.push(ProviderKind::Addons);
     }
@@ -691,12 +710,14 @@ fn empty_streams_response(served_by: ProviderKind, served_id: String) -> Streams
     }
 }
 
-/// Turn a `SwitchOutcome` into the frontend's `StreamsResponse`, fetching
-/// MovieBox subtitles only when MovieBox is still the serving provider.
-/// A switched title gets no subtitles in v1 — the drawer discloses that
-/// instead of hiding it (design §7b).
-async fn streams_response_from_outcome(
-    state: &AppState,
+/// Turn a `SwitchOutcome` into the frontend's `StreamsResponse`.
+/// MovieBox external captions are fetched whenever the preferred
+/// subject is MovieBox — including after a provider switch, so
+/// subtitles survive the switch (signal-truth phase 1). Same
+/// title/season/episode; a different-cut risk is handled by the
+/// player's duration guard on swap, not by dropping captions.
+fn streams_response_from_outcome(
+    _state: &AppState,
     outcome: SwitchOutcome,
     preferred: ProviderKind,
     preferred_id: &str,
@@ -708,20 +729,7 @@ async fn streams_response_from_outcome(
         SwitchOutcome::Stayed { releases } => {
             let releases: Vec<Release> =
                 releases.into_iter().filter(|r| !r.is_preview()).collect();
-            let mut subtitles = Vec::new();
-            if preferred == ProviderKind::MovieBox {
-                let rid = releases
-                    .iter()
-                    .find_map(|r| r.resource_id.as_deref())
-                    .unwrap_or("");
-                if let Ok(caps) = state
-                    .service
-                    .get_ext_captions(preferred_id, rid, sibling_ids, season, episode)
-                    .await
-                {
-                    subtitles = caps;
-                }
-            }
+            let subtitles = Vec::new();
             StreamsResponse {
                 releases,
                 subtitles,
@@ -738,13 +746,15 @@ async fn streams_response_from_outcome(
             candidate,
             reason,
             alternatives,
-        } => StreamsResponse {
+        } => {
+            let subtitles = Vec::new();
+            StreamsResponse {
             releases: candidate
                 .releases
                 .into_iter()
                 .filter(|r| !r.is_preview())
                 .collect(),
-            subtitles: Vec::new(),
+            subtitles,
             served_by: candidate.provider.cache_key().to_string(),
             served_id: Some(candidate.details.id.value),
             switched_from: Some(preferred.cache_key().to_string()),
@@ -752,7 +762,8 @@ async fn streams_response_from_outcome(
             alternatives,
             pending_candidate: None,
             no_provider: None,
-        },
+            }
+        }
         SwitchOutcome::NeedsConfirmation {
             candidate,
             alternatives,
@@ -787,6 +798,7 @@ async fn get_episode_streams(
     episode: usize,
     sibling_ids: Vec<String>,
     title: Option<String>,
+    alt_titles: Option<Vec<String>>,
     year: Option<String>,
     media_type: Option<String>,
     auto_switch: Option<bool>,
@@ -801,7 +813,7 @@ async fn get_episode_streams(
             let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
             let pinned = cfg
                 .provider_pins
-                .get(&pin_key(title, year_num, media))
+                .get(pin_key(title, year_num, media).as_str())
                 .copied();
             let enabled = enabled_providers(&cfg);
             // Live progress for the inline status line (§4): the trigger
@@ -826,6 +838,7 @@ async fn get_episode_streams(
                 .service
                 .resolve_playable_source(
                     title,
+                    alt_titles.as_deref().unwrap_or(&[]),
                     year_num,
                     media,
                     season,
@@ -837,7 +850,7 @@ async fn get_episode_streams(
                     Some(progress),
                 )
                 .await;
-            let mut resp = streams_response_from_outcome(
+            let resp = streams_response_from_outcome(
                 &state,
                 outcome,
                 kind,
@@ -845,17 +858,7 @@ async fn get_episode_streams(
                 &sibling_ids,
                 season,
                 episode,
-            )
-            .await;
-            if resp.subtitles.is_empty() && !resp.releases.is_empty() {
-                let wyzie = state
-                    .service
-                    .fetch_wyzie_subtitles(title, year_num, media, season, episode, None)
-                    .await;
-                if !wyzie.is_empty() {
-                    resp.subtitles = wyzie;
-                }
-            }
+            );
             return Ok(resp);
         }
     }
@@ -868,41 +871,7 @@ async fn get_episode_streams(
         .await
         .map_err(|e| e.user_message(kind))?;
 
-    let mut subtitles = Vec::new();
-    if kind == ProviderKind::MovieBox {
-        let rid = releases
-            .iter()
-            .find_map(|r| r.resource_id.as_deref())
-            .unwrap_or("");
-        if let Ok(caps) = state
-            .service
-            .get_ext_captions(&id, rid, &sibling_ids, season, episode)
-            .await
-        {
-            subtitles = caps;
-        }
-    }
-
-    if subtitles.is_empty() {
-        if let Some(ref title_val) = title {
-            let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
-            let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
-            let wyzie = state
-                .service
-                .fetch_wyzie_subtitles(title_val, year_num, media, season, episode, None)
-                .await;
-            if !wyzie.is_empty() {
-                subtitles = wyzie
-                    .into_iter()
-                    .map(|w| playora_core::providers::models::SubtitleOption {
-                        name: w.name,
-                        url: w.url,
-                    })
-                    .collect();
-            }
-        }
-    }
-
+    let subtitles = Vec::new();
     Ok(StreamsResponse {
         releases,
         subtitles,
@@ -916,6 +885,45 @@ async fn get_episode_streams(
     })
 }
 
+
+/// Captions off the streams critical path: frontend fetches after
+/// releases paint and merges. MovieBox ext captions first, Wyzie fallback.
+#[tauri::command]
+async fn fetch_subtitles(
+    state: State<'_, AppState>,
+    provider: String,
+    id: String,
+    sibling_ids: Vec<String>,
+    season: usize,
+    episode: usize,
+    title: Option<String>,
+    year: Option<String>,
+    media_type: Option<String>,
+) -> Result<Vec<playora_core::providers::models::SubtitleOption>, String> {
+    let kind = parse_provider(Some(&provider));
+    let mut subtitles: Vec<playora_core::providers::models::SubtitleOption> = Vec::new();
+    if kind == ProviderKind::MovieBox {
+        if let Ok(caps) = state
+            .service
+            .get_ext_captions(&id, "", &sibling_ids, season, episode)
+            .await
+        {
+            subtitles = caps;
+        }
+    }
+    if subtitles.is_empty() {
+        if let Some(title_val) = title.as_deref() {
+            let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+            let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
+            subtitles = state
+                .service
+                .fetch_wyzie_subtitles(title_val, year_num, media, season, episode, None)
+                .await;
+        }
+    }
+    Ok(subtitles)
+}
+
 /// All matches for a title across the fallback providers, without
 /// auto-playing anything — the drawer's "Also available on" section and the
 /// manual "Try another provider" button (design §5, §8 step 2).
@@ -923,18 +931,37 @@ async fn get_episode_streams(
 async fn find_alternatives(
     state: State<'_, AppState>,
     title: String,
+    alt_titles: Option<Vec<String>>,
     year: Option<String>,
     media_type: Option<String>,
     season: usize,
     episode: usize,
-) -> Result<Vec<SwitchCandidate>, String> {
+    only_providers: Option<Vec<String>>,
+) -> Result<playora_core::providers::models::AlternativesResult, String> {
     let cfg = config::load();
     let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
     let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
-    let enabled = enabled_providers(&cfg);
+    // Retry-only-unchecked (§2): intersect with enabled so a
+    // retry never re-runs the whole walk or a disabled provider.
+    let enabled: Vec<ProviderKind> = enabled_providers(&cfg)
+        .into_iter()
+        .filter(|p| match &only_providers {
+            None => true,
+            Some(only) => only.iter().any(|o| ProviderKind::parse(o) == Some(*p)),
+        })
+        .collect();
     Ok(state
         .service
-        .find_alternatives(&title, year_num, media, season, episode, &enabled)
+        .find_alternatives(
+            &title,
+            alt_titles.as_deref().unwrap_or(&[]),
+            year_num,
+            media,
+            season,
+            episode,
+            &enabled,
+            only_providers.is_none(),
+        )
         .await)
 }
 
@@ -971,7 +998,7 @@ async fn clear_provider_pin(
         let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
         let key = pin_key(&title, year_num, media);
         config::update(|cfg| {
-            cfg.provider_pins.remove(&key);
+            cfg.provider_pins.remove(key.as_str());
         });
     })
     .await
@@ -989,7 +1016,7 @@ async fn get_provider_pin(
         let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
         let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
         cfg.provider_pins
-            .get(&pin_key(&title, year_num, media))
+            .get(pin_key(&title, year_num, media).as_str())
             .map(|k| k.cache_key().to_string())
     })
     .await
@@ -1184,10 +1211,29 @@ async fn play_media(
                 .map_err(|e| e.user_message())?;
             headers = resolved.headers;
             resolved.url
+        } else if release.provider.is_wp_index() {
+            let resolved = state
+                .service
+                .wp_client(release.provider)
+                .ok_or_else(|| "Source unavailable".to_string())?
+                .resolve_release(&release, ResolutionIntent::Playback)
+                .await
+                .map_err(|e| e.to_string())?;
+            headers = resolved.headers;
+            resolved.url
         } else {
+            // Mirror loop (signal-truth phase 1): merged alternate
+            // mirrors are tried in order — first playable http(s)/
+            // local mirror wins, magnets/empties skipped. A dead
+            // first mirror no longer dooms the release at launch;
+            // playback failure still falls back through the pool.
             let mirror = release
                 .mirrors
-                .first()
+                .iter()
+                .find(|m| {
+                    let u = m.resolver_url.trim();
+                    u.starts_with("https://") || u.starts_with("http://") || u.starts_with('/')
+                })
                 .ok_or_else(|| "No playable mirror found for release".to_string())?;
             headers = mirror.headers.clone();
             mirror.resolver_url.clone()
@@ -1239,21 +1285,129 @@ async fn play_media(
             flat_headers.push(v.clone());
         }
         let mut quality_opts: Vec<serde_json::Value> = Vec::new();
-        let mut seen_labels = std::collections::HashSet::new();
+        let mut seen_labels: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        // WP/4KHDHub quality rungs (signal-truth phase 1): these
+        // were skipped entirely, so most direct Hindi copies had
+        // no in-player quality menu. Direct-file mirrors enter
+        // as-is; resolver-page mirrors are resolved here, capped
+        // (max 3 missing labels, parallel, 2.5s each) so launch
+        // never waits on a dead host — failures just omit the rung.
+        let mut resolved_rungs: std::collections::HashMap<String, (String, Vec<(String, String)>)> =
+            std::collections::HashMap::new();
         if let Some(all_rels) = req.all_releases.as_ref() {
+            let label_of = |rel: &Release| -> String {
+                rel.quality
+                    .clone()
+                    .filter(|q| !q.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        let h = rel.resolution_u64();
+                        if h > 0 { format!("{h}p") } else { "Auto".to_string() }
+                    })
+            };
+            let direct_labels: std::collections::HashSet<String> = all_rels
+                .iter()
+                .filter(|r| {
+                    !r.is_torrent()
+                        && r.mirrors.iter().any(|m| {
+                            m.direct_file
+                                && (m.resolver_url.starts_with("https://")
+                                    || m.resolver_url.starts_with("http://"))
+                        })
+                })
+                .map(|r| label_of(r))
+                .collect();
+            let mut to_resolve: Vec<Release> = Vec::new();
+            let mut queued: std::collections::HashSet<String> = std::collections::HashSet::new();
             for rel in all_rels {
-                if rel.provider == ProviderKind::FourKHdHub {
+                if !(rel.provider == ProviderKind::FourKHdHub || rel.provider.is_wp_index())
+                    || rel.is_torrent()
+                    || rel.is_preview()
+                {
                     continue;
                 }
+                let label = label_of(rel);
+                if direct_labels.contains(&label) || !queued.insert(label) {
+                    continue;
+                }
+                to_resolve.push(rel.clone());
+                if to_resolve.len() >= 3 {
+                    break;
+                }
+            }
+            let futs = to_resolve.into_iter().map(|rel| {
+                let label = label_of(&rel);
+                let fourk = state.service.fourk_client.clone();
+                let wp = state.service.wp_client(rel.provider).cloned();
+                async move {
+                    let resolved = tokio::time::timeout(
+                        std::time::Duration::from_millis(2500),
+                        async {
+                            if rel.provider == ProviderKind::FourKHdHub {
+                                match fourk {
+                                    Some(c) => c
+                                        .resolve_release(&rel, ResolutionIntent::Playback)
+                                        .await
+                                        .ok(),
+                                    None => None,
+                                }
+                            } else {
+                                match wp {
+                                    Some(c) => c
+                                        .resolve_release(&rel, ResolutionIntent::Playback)
+                                        .await
+                                        .ok(),
+                                    None => None,
+                                }
+                            }
+                        },
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    resolved.map(|r| (label, r.url, r.headers))
+                }
+            });
+            for item in futures::future::join_all(futs).await.into_iter().flatten() {
+                resolved_rungs.insert(item.0, (item.1, item.2));
+            }
+        }
+        if let Some(all_rels) = req.all_releases.as_ref() {
+            for rel in all_rels {
                 // Magnets must never reach ExoPlayer — not as the played
                 // stream and not as a quality option either.
                 if rel.is_torrent() {
                     continue;
                 }
-                let Some(mirror) = rel.mirrors.first() else {
-                    continue;
-                };
-                let r_url = mirror.resolver_url.clone();
+                let needs_resolve =
+                    rel.provider == ProviderKind::FourKHdHub || rel.provider.is_wp_index();
+                let direct_mirror = rel.mirrors.iter().find(|m| {
+                    let u = m.resolver_url.trim();
+                    (u.starts_with("https://") || u.starts_with("http://") || u.starts_with('/'))
+                        && (!needs_resolve || m.direct_file)
+                });
+                let (r_url, r_headers_owned): (String, Vec<(String, String)>) =
+                    match direct_mirror {
+                        Some(mirror) => (mirror.resolver_url.clone(), mirror.headers.clone()),
+                        None => {
+                            let label = rel
+                                .quality
+                                .clone()
+                                .filter(|q| !q.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    let h = rel.resolution_u64();
+                                    if h > 0 {
+                                        format!("{h}p")
+                                    } else {
+                                        "Auto".to_string()
+                                    }
+                                });
+                            match resolved_rungs.get(&label) {
+                                Some((url, hdrs)) => (url.clone(), hdrs.clone()),
+                                None => continue,
+                            }
+                        }
+                    };
                 let base_label = rel
                     .quality
                     .clone()
@@ -1279,7 +1433,7 @@ async fn play_media(
                 if !seen_labels.insert(label.clone()) {
                     continue;
                 }
-                let r_headers = &mirror.headers;
+                let r_headers = &r_headers_owned;
                 let r_local = r_url.starts_with('/');
                 let r_proxy_url = if !r_local && !r_headers.is_empty() {
                     let proxy = {
@@ -1345,6 +1499,7 @@ async fn play_media(
             "quality": req.quality,
             "aspect": req.aspect,
             "qualityOptions": quality_options_json,
+            "notice": req.notice,
         });
         let resp: serde_json::Value = handle
             .0
@@ -1459,10 +1614,11 @@ async fn play_media(
             };
 
             let mut quality_opts: Vec<serde_json::Value> = Vec::new();
-            let mut seen_labels = std::collections::HashSet::new();
+            let mut seen_labels: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
             if let Some(all_rels) = req.all_releases.as_ref() {
                 for rel in all_rels {
-                    if rel.provider == ProviderKind::FourKHdHub || rel.is_torrent() {
+                    if rel.provider == ProviderKind::FourKHdHub || rel.provider.is_wp_index() || rel.is_torrent() {
                         continue;
                     }
                     let Some(mirror) = rel.mirrors.first() else {
@@ -2231,7 +2387,7 @@ async fn fresh_release(
     req: &DownloadRequest,
     release: &Release,
 ) -> Option<Release> {
-    if release.provider == ProviderKind::FourKHdHub || release.is_torrent() {
+    if release.provider == ProviderKind::FourKHdHub || release.provider.is_wp_index() || release.is_torrent() {
         return None; // 4K re-resolves mirrors; magnets don't expire
     }
     let subject = req.subject_id.as_deref().filter(|s| !s.is_empty())?;
@@ -2407,6 +2563,25 @@ async fn attempt_download_candidate(
             Err(_) => {
                 return AttemptOutcome::Failed(
                     "4KHDHub mirror search timed out. Retry to try again.".to_string(),
+                )
+            }
+        }
+    } else if release.provider.is_wp_index() {
+        set_download_status(downloads_ref, dl_id, "Preparing").await;
+        let Some(client) = service.wp_client(release.provider) else {
+            return AttemptOutcome::Failed("Source unavailable".to_string());
+        };
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            client.resolve_release(&release, ResolutionIntent::Download),
+        )
+        .await
+        {
+            Ok(Ok(src)) => urls.push((src.url, src.headers)),
+            Ok(Err(e)) => return AttemptOutcome::Failed(e.to_string()),
+            Err(_) => {
+                return AttemptOutcome::Failed(
+                    "Mirror search timed out. Retry to try again.".to_string(),
                 )
             }
         }
@@ -2851,7 +3026,7 @@ async fn start_download(
             .iter()
             .find(|d| {
                 d.path == dest_str
-                    || ctrls.get(&d.id).is_some_and(|c| {
+                    || ctrls.get(d.id.as_str()).is_some_and(|c| {
                         c.dest.to_string_lossy() == dest_str
                             || same_download_identity(
                                 &d.title, d.season, d.episode, Some(&c.req.release),
@@ -2933,7 +3108,7 @@ async fn start_download(
     // request (a fallback retry may be a different source for the same
     // file). The old worker must fully exit before its replacement
     // touches the same partial files — same rule as retry_download.
-    let old_control = state.download_controls.lock().await.get(&dl_id).cloned();
+    let old_control = state.download_controls.lock().await.get(dl_id.as_str()).cloned();
     if let Some(old) = old_control {
         old.await_exit().await;
     }
@@ -3174,6 +3349,91 @@ pub extern "system" fn Java_com_moviebox_gui_DownloadActionBridge_requestDownloa
     1
 }
 
+/// Every on-disk artifact belonging to one download, found by
+/// actual filename (phase 5): the staging dest is always
+/// `<stem>.mp4`, but a finished torrent lands as `<stem>.mkv`
+/// (real extension kept), direct partials are
+/// `<stem>.mp4.part` + `.part.json`, torrent pieces live in
+/// `.{stem}.torrent-part`, and a subtitle sidecar may sit beside
+/// the finished file as `<stem>.srt`. The old delete hardcoded
+/// `mp4.part` names and swallowed every error, so a failed
+/// staging delete was an invisible GB leak with no retry path.
+fn download_artifacts(dest: &std::path::Path, entry_path: Option<&str>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let push = |path: PathBuf, out: &mut Vec<PathBuf>| {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    };
+    push(dest.to_path_buf(), &mut out);
+    if let Some(entry) = entry_path {
+        push(PathBuf::from(entry), &mut out);
+    }
+    let scan = |anchor: &std::path::Path, out: &mut Vec<PathBuf>| {
+        let (Some(parent), Some(stem)) = (
+            anchor.parent(),
+            anchor.file_stem().map(|s| s.to_string_lossy().into_owned()),
+        ) else {
+            return;
+        };
+        if stem.is_empty() {
+            return;
+        }
+        // Torrent work folder.
+        push(parent.join(format!(".{stem}.torrent-part")), out);
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // Same stem, any extension/sidecar suffix:
+                // <stem>.mkv, <stem>.mp4.part, <stem>.srt, ...
+                if name == stem
+                    || name
+                        .strip_prefix(stem.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+                {
+                    push(entry.path(), out);
+                }
+            }
+        }
+    };
+    scan(dest, &mut out);
+    if let Some(entry) = entry_path {
+        scan(std::path::Path::new(entry), &mut out);
+    }
+    out
+}
+
+/// Tell Android MediaStore a published file is gone (phase 5),
+/// so no ghost row lingers until the scanner reconciles.
+/// Best-effort: the file itself is already deleted.
+async fn notify_media_deleted(app: &tauri::AppHandle, path: &PathBuf) {
+    #[cfg(target_os = "android")]
+    {
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let path_str = path.to_string_lossy().into_owned();
+        let app_clone = app.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            let handle = app_clone.state::<AndroidPlayerHandle<tauri::Wry>>();
+            let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin(
+                "notifyMediaDeleted",
+                serde_json::json!({ "path": path_str, "displayName": display_name }),
+            );
+            res.map(|_| ()).map_err(|e| e.to_string())
+        })
+        .await;
+        if let Ok(Err(e)) = joined {
+            eprintln!("MediaStore delete notify failed: {e}");
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, path);
+    }
+}
+
 #[tauri::command]
 async fn delete_download(
     app: tauri::AppHandle,
@@ -3181,41 +3441,78 @@ async fn delete_download(
     id: String,
     delete_file: bool,
 ) -> Result<(), String> {
-    if let Some(c) = state.download_controls.lock().await.remove(&id) {
+    // Restore-before-delete guard (phase 5): deleting before any
+    // get_downloads used to persist an empty list, orphaning
+    // every other download on disk.
+    restore_downloads(&state).await;
+    let entry_path = {
+        let list = state.downloads.lock().await;
+        list.iter().find(|d| d.id == id).map(|d| d.path.clone())
+    };
+    let control = state.download_controls.lock().await.remove(id.as_str());
+    if let Some(c) = &control {
         c.cancel.store(true, Ordering::SeqCst);
         c.await_exit().await;
+        #[cfg(not(target_os = "android"))]
         if let Some(pid) = *c.pid.lock().await {
             let _ = std::process::Command::new("kill")
                 .args(["-TERM", &pid.to_string()])
                 .status();
         }
-        if delete_file {
-            let _ = tokio::fs::remove_file(&c.dest).await;
-            let part = c.dest.with_extension("mp4.part");
-            let meta = c.dest.with_extension("mp4.part.json");
-            let _ = tokio::fs::remove_file(part).await;
-            let _ = tokio::fs::remove_file(meta).await;
-            // Torrent downloads keep pieces in .{stem}.torrent-part
-            // beside the dest — delete that too, or a deleted
-            // download leaves gigabytes behind.
-            if let (Some(parent), Some(stem)) = (
-                c.dest.parent(),
-                c.dest.file_stem().map(|s| s.to_string_lossy().into_owned()),
-            ) {
-                let work = parent.join(format!(".{stem}.torrent-part"));
-                let _ = tokio::fs::remove_dir_all(work).await;
+    }
+    if delete_file {
+        // After publishing, entry.path is the public
+        // Download/Playora file while the control still points
+        // at staging — clean both, by actual filename.
+        let dest = control
+            .as_ref()
+            .map(|c| c.dest.clone())
+            .unwrap_or_else(|| PathBuf::from(entry_path.clone().unwrap_or_default()));
+        let mut errors: Vec<String> = Vec::new();
+        let mut public_deleted: Option<PathBuf> = None;
+        for artifact in download_artifacts(&dest, entry_path.as_deref()) {
+            let is_dir = artifact.is_dir();
+            let res = if is_dir {
+                tokio::fs::remove_dir_all(&artifact).await
+            } else {
+                tokio::fs::remove_file(&artifact).await
+            };
+            match res {
+                Ok(()) => {
+                    let artifact_str = artifact.to_string_lossy();
+                    if entry_path.as_deref() == Some::<&str>(artifact_str.as_ref()) {
+                        public_deleted = Some(artifact);
+                    }
+                }
+                // Already gone is success; anything else is a
+                // real failure the user must see and can retry.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!(
+                    "Couldn't delete {}: {}",
+                    artifact
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    plain_failed_status(&format!("Failed: {e}")).trim_start_matches("Failed: ")
+                )),
             }
+        }
+        if !errors.is_empty() {
+            // Keep the entry + control so delete can be retried;
+            // removing them would orphan the leftover files.
+            if let Some(c) = control {
+                state.download_controls.lock().await.insert(id.clone(), c);
+            }
+            persist_downloads(&state.downloads, &state.download_controls).await;
+            refresh_download_service(&app, &state.downloads).await;
+            return Err(errors.join("; "));
+        }
+        if let Some(public) = public_deleted {
+            notify_media_deleted(&app, &public).await;
         }
     }
     {
         let mut list = state.downloads.lock().await;
-        // After publishing, entry.path is the public Download/Playora
-        // file while the control still points at staging — delete both.
-        if delete_file {
-            if let Some(entry) = list.iter().find(|d| d.id == id) {
-                let _ = tokio::fs::remove_file(&entry.path).await;
-            }
-        }
         list.retain(|d| d.id != id);
     }
     persist_downloads(&state.downloads, &state.download_controls).await;
@@ -3587,7 +3884,7 @@ async fn add_tv_playlist(url: String) -> Result<usize, String> {
     let count = channels.len();
 
     let mut playlists = load_tv_playlists();
-    if !playlists.contains(&trimmed) {
+    if !playlists.iter().any(|x: &String| x.as_str() == trimmed.as_str()) {
         playlists.push(trimmed);
         if let Some(path) = config::tv_path() {
             if let Some(parent) = path.parent() {
@@ -3712,6 +4009,19 @@ async fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
             auto_update: cfg.auto_update,
             last_update_check: cfg.last_update_check,
             auto_switch: cfg.auto_switch,
+            treat_5g_as_unlimited: cfg.treat_5g_as_unlimited,
+            provider_toggles: [
+                ("moviebox".to_string(), cfg.moviebox_enabled),
+                ("fourkhdhub".to_string(), cfg.fourkhdhub_enabled),
+                ("dramachi".to_string(), cfg.dramachi_enabled),
+                ("addons".to_string(), cfg.addons_enabled),
+                ("moviesdrive".to_string(), cfg.moviesdrive_enabled),
+                ("hdhub4u".to_string(), cfg.hdhub4u_enabled),
+                ("uhdmovies".to_string(), cfg.uhdmovies_enabled),
+                ("bollyflix".to_string(), cfg.bollyflix_enabled),
+            ]
+            .into_iter()
+            .collect(),
         }
     })
     .await
@@ -3724,6 +4034,8 @@ async fn save_settings(
     active_provider: String,
     download_dir: Option<String>,
     auto_switch: Option<bool>,
+    provider_toggles: Option<std::collections::HashMap<String, bool>>,
+    treat_5g_as_unlimited: Option<bool>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         config::update(|cfg| {
@@ -3741,6 +4053,27 @@ async fn save_settings(
             }
             if let Some(auto) = auto_switch {
                 cfg.auto_switch = auto;
+            }
+            if let Some(v) = treat_5g_as_unlimited {
+                cfg.treat_5g_as_unlimited = v;
+            }
+            if let Some(toggles) = provider_toggles {
+                if let Some(v) = toggles.get("moviebox") { cfg.moviebox_enabled = *v; }
+                if let Some(v) = toggles.get("fourkhdhub") { cfg.fourkhdhub_enabled = *v; }
+                if let Some(v) = toggles.get("dramachi") { cfg.dramachi_enabled = *v; }
+                if let Some(v) = toggles.get("addons") { cfg.addons_enabled = *v; }
+                if let Some(v) = toggles.get("moviesdrive") {
+                    cfg.moviesdrive_enabled = *v;
+                }
+                if let Some(v) = toggles.get("hdhub4u") {
+                    cfg.hdhub4u_enabled = *v;
+                }
+                if let Some(v) = toggles.get("uhdmovies") {
+                    cfg.uhdmovies_enabled = *v;
+                }
+                if let Some(v) = toggles.get("bollyflix") {
+                    cfg.bollyflix_enabled = *v;
+                }
             }
         });
     })
@@ -4554,6 +4887,7 @@ pub fn run() {
             get_merged_browse_catalog,
             get_media_details,
             get_episode_streams,
+            fetch_subtitles,
             get_source_health,
             find_alternatives,
             set_provider_pin,
@@ -4614,4 +4948,45 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod delete_contract_tests {
+    use super::download_artifacts;
+
+    #[test]
+    fn artifacts_found_by_actual_filename() {
+        let dir = std::env::temp_dir().join(format!("playora-delete-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".Show - S01E01.torrent-part")).unwrap();
+        for name in [
+            "Show - S01E01.mkv",
+            "Show - S01E01.mp4.part",
+            "Show - S01E01.mp4.part.json",
+            "Show - S01E01.srt",
+            "Other - S01E01.mkv",
+            "Show - S01E02.mkv",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let dest = dir.join("Show - S01E01.mp4");
+        let artifacts = download_artifacts(&dest, None);
+        let names: Vec<String> = artifacts
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        for expected in [
+            "Show - S01E01.mp4",
+            "Show - S01E01.mkv",
+            "Show - S01E01.mp4.part",
+            "Show - S01E01.mp4.part.json",
+            "Show - S01E01.srt",
+            ".Show - S01E01.torrent-part",
+        ] {
+            assert!(names.iter().any(|n| n == expected), "{names:?}");
+        }
+        assert!(!names.iter().any(|n| n.starts_with("Other")));
+        assert!(!names.iter().any(|n| n.contains("S01E02")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

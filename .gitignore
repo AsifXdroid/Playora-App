@@ -1,5 +1,6 @@
 # Dependencies & Frontend build
 node_modules/
+audit-results/
 dist/
 dist-ssr/
 *.local

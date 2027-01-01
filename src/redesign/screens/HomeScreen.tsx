@@ -270,6 +270,7 @@ export function HomeScreen({
             <div className="bc-surface rounded-2xl p-3 text-xs text-zinc-400">{notice}</div>
           )}
           <PosterGrid
+            variant="brick"
             items={exploreItems}
             onOpen={onOpenItem}
             onPrefetch={onPrefetchItem}

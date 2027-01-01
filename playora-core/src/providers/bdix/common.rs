@@ -8,10 +8,8 @@ pub fn detect_audio_language(text: &str) -> Option<String> {
         Some("Tamil".to_string())
     } else if lower.contains("telugu") {
         Some("Telugu".to_string())
-    } else if lower.contains("dual") {
-        Some("Dual Audio".to_string())
-    } else if lower.contains("multi") {
-        Some("Multi Audio".to_string())
+    // No multi/dual labels (user rule 2026-12-30): vague claims
+    // name no language; only named languages are shown.
     } else if lower.contains("english") {
         Some("English".to_string())
     } else {

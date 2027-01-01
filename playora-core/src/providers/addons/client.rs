@@ -206,7 +206,17 @@ impl AddonClient {
             .map_err(|e| format!("Streams request failed: {e}"))?;
 
         if !resp.status().is_success() {
-            return Err(format!("Streams returned HTTP {}", resp.status()));
+            let status = resp.status();
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(ra) = retry_after {
+                return Err(format!("Streams returned HTTP {status} (retry-after={ra})"));
+            }
+            return Err(format!("Streams returned HTTP {status}"));
         }
 
         let mut raw: serde_json::Value = resp
@@ -219,7 +229,9 @@ impl AddonClient {
         } else if raw.is_array() {
             parse_stream_items(raw)
         } else {
-            Ok(Vec::new())
+            // Missing streams key = gateway/error envelope,
+            // CouldntCheck — never proven-empty (§1).
+            Err("streams response missing streams key".to_string())
         }
     }
 }
@@ -253,7 +265,7 @@ fn parse_catalog_metas(mut raw: serde_json::Value) -> Result<Vec<MetaItem>, Stri
     } else if raw.is_array() {
         raw
     } else {
-        return Ok(Vec::new());
+        return Err("catalog response missing metas key".to_string());
     };
     let serde_json::Value::Array(items) = arr else {
         return Err("Failed to parse metas: expected an array".to_string());

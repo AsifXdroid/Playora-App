@@ -14,13 +14,15 @@
 import { Captions, Check, ChevronDown, Download, Loader2, Star, Users } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { formatBytes, type ProviderKind, type Release } from '../../api/moviebox'
-import { isHindi, rankReleases, type RankedRelease } from '../smartPick'
+import { dedupeReleaseList } from '../releaseIdentity'
+import { audioLanguages, preferredLanguageLabel, rankReleases, type RankedRelease, type ScoreOptions } from '../smartPick'
 import { providerLabel } from '../types'
 
 export interface ProviderGroup {
   provider: ProviderKind
   releases: Release[]
-  state: 'checking' | 'found' | 'none'
+  state: 'checking' | 'found' | 'none' | 'unreachable'
+  error?: string
 }
 
 const FOLD_AT = 6
@@ -38,66 +40,21 @@ function qualityLabel(rel: Release): string {
   return rel.quality?.trim() || 'Auto'
 }
 
-const LANGUAGE_NAMES: Record<string, string> = {
-  hin: 'Hindi',
-  eng: 'English',
-  tam: 'Tamil',
-  tel: 'Telugu',
-  mal: 'Malayalam',
-  kan: 'Kannada',
-  ben: 'Bengali',
-  mar: 'Marathi',
-  pan: 'Punjabi',
-  urd: 'Urdu',
-  spa: 'Spanish',
-  fra: 'French',
-  deu: 'German',
-  jpn: 'Japanese',
-  kor: 'Korean',
-  chi: 'Chinese',
-  zho: 'Chinese',
-  rus: 'Russian',
-  ara: 'Arabic',
+/** The one language shown (user rule, 2026-12-30): Hindi if
+ *  present, else English, else Original. No multi/dual labels. */
+function languagesOf(rel: Release, title?: string | null, pinned = false): string[] {
+  // Pinned/simple row: selected language only. Dropdown rows: both chips.
+  return pinned
+    ? [preferredLanguageLabel(rel, title)]
+    : audioLanguages(rel, title)
 }
 
-function languageName(raw: string): string {
-  const key = raw.trim().toLowerCase()
-  return LANGUAGE_NAMES[key] ?? raw.trim().replace(/\b\w/g, (c) => c.toUpperCase())
-}
-
-/** Languages on this release, Hindi always first. */
-function languagesOf(rel: Release): string[] {
-  const parts = (rel.language ?? '')
-    .split(/[,+/|]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map(languageName)
-  if (isHindi(rel) && !parts.some((p) => p.toLowerCase() === 'hindi')) {
-    parts.unshift('Hindi')
-  }
-  const seen = new Set<string>()
-  const unique = parts.filter((p) => {
-    const k = p.toLowerCase()
-    if (seen.has(k)) return false
-    seen.add(k)
-    return true
-  })
-  return unique.sort(
-    (a, b) =>
-      (b.toLowerCase() === 'hindi' ? 1 : 0) - (a.toLowerCase() === 'hindi' ? 1 : 0),
-  )
-}
-
-/** Every language in the group, Hindi first. */
-function groupLanguages(ranked: RankedRelease[]): string[] {
-  const seen = new Map<string, string>()
-  for (const r of ranked) {
-    for (const lang of languagesOf(r.release)) seen.set(lang.toLowerCase(), lang)
-  }
-  return [...seen.values()].sort(
-    (a, b) =>
-      (b.toLowerCase() === 'hindi' ? 1 : 0) - (a.toLowerCase() === 'hindi' ? 1 : 0),
-  )
+/** Best language present in the group, one chip only. */
+function groupLanguages(ranked: RankedRelease[], title?: string | null): string[] {
+  const labels = ranked.map((r) => preferredLanguageLabel(r.release, title))
+  if (labels.includes('Hindi')) return ['Hindi']
+  if (labels.includes('English')) return ['English']
+  return ['Original']
 }
 
 function sizeRange(ranked: RankedRelease[]): string | null {
@@ -137,6 +94,7 @@ export function SourceFolding({
   forDownload = false,
   captionsAvailable = false,
   preparingKey = null,
+  scoreOpts,
   onPick,
   onDownloadRelease,
 }: {
@@ -149,6 +107,7 @@ export function SourceFolding({
   /** Row key (`provider:filename:size`) currently preparing to play:
    *  that row spins and duplicate picks are ignored. */
   preparingKey?: string | null
+  scoreOpts?: Pick<ScoreOptions, 'runtimeMinutes' | 'isEpisode' | 'title'>
   onPick: (release: Release) => void
   onDownloadRelease?: (release: Release) => void
 }) {
@@ -156,14 +115,15 @@ export function SourceFolding({
     () =>
       groups.map((g) => ({
         ...g,
+        // Identity dedupe (phase 3): infohash/mirror+size, never
+        // filename alone — same name at another size/encode is a
+        // different option; duplicates merge mirrors/seeders in.
         ranked: rankReleases(
-          g.releases.filter(
-            (r, i, arr) => arr.findIndex((x) => x.filename === r.filename) === i,
-          ),
-          { forDownload, hasCaptions: captionsAvailable },
+          dedupeReleaseList(g.releases),
+          { forDownload, hasCaptions: captionsAvailable, ...scoreOpts },
         ),
       })),
-    [groups, forDownload, captionsAvailable],
+    [groups, forDownload, captionsAvailable, scoreOpts],
   )
   // Provider ranking (user, 2026-12-28): the selected/Best provider's
   // group first; other groups WITH sources ranked by their best
@@ -230,10 +190,14 @@ export function SourceFolding({
     const isPreparing =
       preparingKey !== null &&
       preparingKey === `${rel.provider}:${rel.filename}:${rel.size_bytes ?? 0}`
-    const isSel = selected === rel || (!selected && best === rel)
-    const isBestRow = pinned || (best !== null && rel === best)
+    const rowKey = (x: Release) => `${x.provider}:${x.filename}:${x.size_bytes ?? 0}`
+    const isSel =
+      selected !== null && selected !== undefined
+        ? rowKey(selected) === rowKey(rel)
+        : best !== null && rowKey(best) === rowKey(rel)
+    const isBestRow = pinned || (best !== null && rowKey(rel) === rowKey(best))
     const quality = qualityLabel(rel)
-    const languages = languagesOf(rel)
+    const languages = languagesOf(rel, scoreOpts?.title, pinned)
     const size = rel.size_bytes ? formatBytes(rel.size_bytes) : null
     // Inside an unfolded group the header already names the provider
     // (and Torrentio = torrent), so rows don't repeat it — the space
@@ -313,12 +277,6 @@ export function SourceFolding({
                   +{languages.length - 2}
                 </span>
               )}
-              {captionsAvailable && (
-                <span className="h-6 px-2 rounded-full border border-white/25 text-zinc-100 text-[11px] font-semibold flex items-center gap-1 shrink-0">
-                  <Captions className="w-3.5 h-3.5" />
-                  CC
-                </span>
-              )}
               {isSel && !isBestRow && (
                 <span className="h-6 px-2.5 rounded-full border border-white text-white text-[11px] font-bold flex items-center shrink-0">
                   Selected
@@ -383,19 +341,36 @@ export function SourceFolding({
   }
 
   const bestRanked = best
-    ? rankReleases([best], { forDownload, hasCaptions: captionsAvailable })[0]
+    ? rankReleases([best], { forDownload, hasCaptions: captionsAvailable, ...scoreOpts })[0]
     : null
 
   return (
     <div className="space-y-2.5">
       {bestRanked && row(bestRanked, true)}
       {orderedGroups.map((g) => {
+        // Settled empty providers collapse to one line at the bottom
+        // (2026-12-30): accounted for, not decorative full cards.
+        if (g.ranked.length === 0 && g.state !== 'checking') {
+          return (
+            <div
+              key={g.provider}
+              className="rounded-xl border border-white/[0.05] px-3.5 py-2 flex items-center gap-2 text-[12px]"
+            >
+              <span className="font-medium text-zinc-400">{providerLabel(g.provider)}</span>
+              <span className="text-zinc-500 truncate">
+                {g.state === 'unreachable'
+                  ? (g.error ? `Couldn't check · ${g.error}` : "Couldn't check")
+                  : 'No sources found'}
+              </span>
+            </div>
+          )
+        }
         const open = openProvider === g.provider
         const huge = g.ranked.filter((r) => (r.release.size_bytes ?? 0) > HUGE_BYTES)
         const normal = g.ranked.filter((r) => (r.release.size_bytes ?? 0) <= HUGE_BYTES)
         const pool = showHuge.has(g.provider) ? [...normal, ...huge] : normal
         const visible = showAll.has(g.provider) ? pool : pool.slice(0, FOLD_AT)
-        const languages = groupLanguages(g.ranked)
+        const languages = groupLanguages(g.ranked, scoreOpts?.title)
         const range = sizeRange(g.ranked)
         const bestQuality = g.ranked[0] ? qualityLabel(g.ranked[0].release) : null
         return (
@@ -411,7 +386,13 @@ export function SourceFolding({
                   {providerLabel(g.provider)}
                 </span>
                 {g.state === 'checking' && g.ranked.length === 0 ? (
-                  <span className="block text-[11px] text-zinc-400 mt-1">Checking…</span>
+                  <span className="flex items-center gap-1.5 text-[11px] text-zinc-400 mt-1">
+                    <Loader2 className="w-3 h-3 animate-spin" /> Checking…
+                  </span>
+                ) : g.state === 'unreachable' && g.ranked.length === 0 ? (
+                  <span className="block text-[11px] text-zinc-400 mt-1 truncate">
+                    {g.error ? `Couldn't check · ${g.error}` : "Couldn't check — try again"}
+                  </span>
                 ) : g.ranked.length === 0 ? (
                   <span className="block text-[11px] text-zinc-400 mt-1">
                     No sources found
@@ -451,7 +432,13 @@ export function SourceFolding({
                 {g.state === 'checking' && g.ranked.length === 0 && (
                   <p className="py-3 text-center text-xs text-zinc-500">Checking this provider…</p>
                 )}
-                {g.state !== 'checking' && g.ranked.length === 0 && (
+                {g.state === 'unreachable' && g.ranked.length === 0 && (
+                  <p className="py-3 text-center text-xs text-zinc-500">
+                    Couldn't reach {providerLabel(g.provider)} just now
+                    {g.error ? ` (${g.error})` : ''}. This doesn't mean it has no source — try again in a bit.
+                  </p>
+                )}
+                {g.state === 'none' && g.ranked.length === 0 && (
                   <p className="py-3 text-center text-xs text-zinc-500">
                     No working sources on {providerLabel(g.provider)} for this title.
                   </p>

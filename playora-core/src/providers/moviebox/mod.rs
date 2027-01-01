@@ -15,12 +15,17 @@ impl From<ScraperError> for ProviderError {
         match err {
             ScraperError::Reqwest(e) => ProviderError::Network(e.to_string()),
             ScraperError::ApiStatus(429) => ProviderError::RateLimited(None),
+            ScraperError::RateLimited(secs) => ProviderError::RateLimited(secs),
             ScraperError::ApiStatus(404) => ProviderError::NotFound,
             ScraperError::ApiStatus(s) => ProviderError::Unavailable(format!("HTTP status {s}")),
             ScraperError::HostsExhausted => {
                 ProviderError::Unavailable("All hosts exhausted".to_string())
             }
+            ScraperError::HostError(msg) => ProviderError::Network(msg),
             ScraperError::Json(e) => ProviderError::Parsing(e.to_string()),
+            ScraperError::RegionBlocked => ProviderError::Unavailable(
+                "Blocked (Service not available in current region)".to_string(),
+            ),
             ScraperError::MissingToken => ProviderError::Unavailable("Missing token".to_string()),
         }
     }
@@ -55,13 +60,100 @@ impl Provider for client::MovieBoxClient {
     }
 }
 
-impl crate::providers::ReleaseProvider for client::MovieBoxClient {
-    async fn episode_streams(
+/// Push unless the same base URL is already present; a duplicate
+/// copy's better language label (above all Hindi) merges into the
+/// kept copy instead of being dropped with it (phase 1).
+fn push_release_deduped(
+    releases: &mut Vec<crate::providers::models::Release>,
+    seen: &mut std::collections::HashMap<String, usize>,
+    rel: crate::providers::models::Release,
+) {
+    if let Some(url) = rel.direct_url() {
+        let base = url.split('?').next().unwrap_or(url).to_string();
+        if !base.is_empty() {
+            if let Some(&idx) = seen.get(&base) {
+                crate::providers::language::merge_language_label(
+                    &mut releases[idx].language,
+                    rel.language.clone(),
+                );
+                return;
+            }
+            seen.insert(base, releases.len());
+        }
+    }
+    releases.push(rel);
+}
+
+
+/// Sibling dubs worth stream-fetching (phase 2): Hindi first,
+/// then English, primary + siblings capped at 3 subjects total.
+/// Only fetched when the primary pool lacks that tier — a Hindi
+/// primary needs no fan-out, an English primary only Hindi.
+/// Generic "Dub"/Unknown/Original siblings are never fetched or
+/// stamped as Hindi/English.
+fn select_sibling_dubs(
+    dubs: &[crate::providers::models::AudioTrackOption],
+    primary_id: &str,
+    has_hindi: bool,
+    has_english: bool,
+) -> Vec<crate::providers::models::AudioTrackOption> {
+    let mut seen = std::collections::HashSet::new();
+    let mut hindi = None;
+    let mut english = None;
+    for dub in dubs {
+        if dub.subject_id.is_empty()
+            || dub.subject_id == primary_id
+            || !seen.insert(dub.subject_id.clone())
+        {
+            continue;
+        }
+        let named = crate::providers::language::detect_named_languages(&dub.language, false);
+        if named.contains(&"Hindi") && hindi.is_none() {
+            hindi = Some(dub.clone());
+        } else if named.contains(&"English") && english.is_none() {
+            english = Some(dub.clone());
+        }
+    }
+    let mut out = Vec::new();
+    if !has_hindi {
+        if let Some(d) = hindi {
+            out.push(d);
+        }
+    }
+    if !has_english {
+        if let Some(d) = english {
+            out.push(d);
+        }
+    }
+    out.truncate(2); // primary + at most 2 siblings = cap 3
+    out
+}
+
+fn pool_has_language(releases: &[crate::providers::models::Release], language: &str) -> bool {
+    releases.iter().any(|r| {
+        !r.mirrors.is_empty()
+            && !r.is_preview()
+            && crate::providers::language::detect_named_languages(
+                r.language.as_deref().unwrap_or_default(),
+                false,
+            )
+            .contains(&language)
+    })
+}
+
+impl client::MovieBoxClient {
+    /// One subject's streams + its dub siblings. No fan-out here:
+    /// siblings are fetched by the ReleaseProvider wrapper, so
+    /// fan-out can never recurse.
+    async fn episode_streams_inner(
         &self,
         id: &str,
         season: usize,
         episode: usize,
-    ) -> Result<Vec<crate::providers::models::Release>, ProviderError> {
+    ) -> (
+        Result<Vec<crate::providers::models::Release>, ProviderError>,
+        Vec<crate::providers::models::AudioTrackOption>,
+    ) {
         let resource_path = episode_resource_path(id, season, episode);
         let details_path = format!("/wefeed-mobile-bff/subject-api/get?subjectId={id}");
         let (details_res, play_info_res, resources_res) = tokio::join!(
@@ -71,25 +163,21 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         );
 
         let mut releases = Vec::new();
-        let mut seen_urls = std::collections::HashSet::new();
+        let mut seen_urls = std::collections::HashMap::new();
         let mut placeholders = 0;
         let mut play_info_error = None;
+        let mut dubs = Vec::new();
 
         match details_res {
             Ok(json) => {
+                dubs = adapt::moviebox_dubs_from_details_json(&json);
                 for rel in adapt::moviebox_detector_json_to_releases(
                     &json,
                     season,
                     episode,
                     self.user_agent(),
                 ) {
-                    if let Some(url) = rel.direct_url() {
-                        let base = url.split('?').next().unwrap_or(url).to_string();
-                        if !base.is_empty() && !seen_urls.insert(base) {
-                            continue;
-                        }
-                    }
-                    releases.push(rel);
+                    push_release_deduped(&mut releases, &mut seen_urls, rel);
                 }
             }
             Err(error) => log::warn!("moviebox subject details failed: {error}"),
@@ -104,13 +192,7 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
                     episode,
                     self.user_agent(),
                 ) {
-                    if let Some(url) = rel.direct_url() {
-                        let base = url.split('?').next().unwrap_or(url).to_string();
-                        if !base.is_empty() && !seen_urls.insert(base) {
-                            continue;
-                        }
-                    }
-                    releases.push(rel);
+                    push_release_deduped(&mut releases, &mut seen_urls, rel);
                 }
             }
             Err(error) => {
@@ -128,10 +210,10 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
             Err(error) if releases.is_empty() => {
                 log::warn!("moviebox resource listing failed: {error}");
                 let page = episode.saturating_sub(1) / 20 + 1;
-                self.fetch_resource_page(id, season, episode, 0, page)
-                    .await
-                    .map_err(ProviderError::from)?
-                    .0
+                match self.fetch_resource_page(id, season, episode, 0, page).await {
+                    Ok((items, _)) => items,
+                    Err(e) => return (Err(ProviderError::from(e)), dubs),
+                }
             }
             Err(error) => {
                 log::warn!("moviebox resource listing failed: {error}");
@@ -178,20 +260,14 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
                         .push(("User-Agent".to_string(), self.user_agent().to_string()));
                 }
             }
-            if let Some(url) = rel.direct_url() {
-                let base = url.split('?').next().unwrap_or(url).to_string();
-                if !base.is_empty() && !seen_urls.insert(base) {
-                    continue;
-                }
-            }
-            releases.push(rel);
+            push_release_deduped(&mut releases, &mut seen_urls, rel);
         }
 
         if releases.is_empty() {
             log::warn!(
                 "moviebox returned no playable files for {id} s{season}e{episode} ({placeholders} placeholder clips)"
             );
-            return Err(empty_streams_error(placeholders, play_info_error));
+            return (Err(empty_streams_error(placeholders, play_info_error)), dubs);
         }
 
         releases.sort_by(|left, right| {
@@ -201,6 +277,89 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
                 .then_with(|| right.size_bytes.cmp(&left.size_bytes))
         });
 
+        (Ok(releases), dubs)
+    }
+}
+
+impl crate::providers::ReleaseProvider for client::MovieBoxClient {
+    async fn episode_streams(
+        &self,
+        id: &str,
+        season: usize,
+        episode: usize,
+    ) -> Result<Vec<crate::providers::models::Release>, ProviderError> {
+        // Phase 2 sibling fan-out: known Hindi/English dub
+        // subject_ids are stream-fetched in parallel (primary +
+        // Hindi + English, cap 3 subjects), language stamped from
+        // the dub entry, exact season/episode only, deduped by
+        // base URL preserving Hindi. Siblings only fill tiers the
+        // primary pool lacks, so a Hindi primary costs no extra
+        // requests. Merging never swaps a manual pick — that is
+        // UI state over release identity, untouched here.
+        let (primary_res, dubs) = self.episode_streams_inner(id, season, episode).await;
+        let primary_releases: &[crate::providers::models::Release] =
+            primary_res.as_deref().unwrap_or(&[]);
+        let siblings = select_sibling_dubs(
+            &dubs,
+            id,
+            pool_has_language(primary_releases, "Hindi"),
+            pool_has_language(primary_releases, "English"),
+        );
+        if siblings.is_empty() {
+            return primary_res;
+        }
+        let sibling_futs = siblings.iter().map(|dub| async move {
+            let (res, _) = self
+                .episode_streams_inner(&dub.subject_id, season, episode)
+                .await;
+            (dub.clone(), res)
+        });
+        let sibling_results = futures::future::join_all(sibling_futs).await;
+
+        let mut releases = primary_res.as_ref().cloned().unwrap_or_default();
+        let mut seen_urls: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        // Seed dedupe with the primary pool (rebuild in place).
+        let primary_pool = std::mem::take(&mut releases);
+        for rel in primary_pool {
+            push_release_deduped(&mut releases, &mut seen_urls, rel);
+        }
+        for (dub, res) in sibling_results {
+            match res {
+                Ok(rels) => {
+                    for mut rel in rels {
+                        // Wrong-episode guard: sibling releases
+                        // must carry exact season/episode evidence.
+                        if (season != 0 || episode != 0)
+                            && (rel.season != Some(season) || rel.episode != Some(episode))
+                        {
+                            continue;
+                        }
+                        crate::providers::language::merge_language_label(
+                            &mut rel.language,
+                            Some(dub.language.clone()),
+                        );
+                        push_release_deduped(&mut releases, &mut seen_urls, rel);
+                    }
+                }
+                Err(error) => {
+                    log::warn!(
+                        "moviebox sibling {} ({}) streams failed: {error}",
+                        dub.subject_id,
+                        dub.language
+                    );
+                }
+            }
+        }
+        if releases.is_empty() {
+            return primary_res;
+        }
+        releases.sort_by(|left, right| {
+            left.is_preview()
+                .cmp(&right.is_preview())
+                .then_with(|| right.resolution_u64().cmp(&left.resolution_u64()))
+                .then_with(|| right.size_bytes.cmp(&left.size_bytes))
+        });
         Ok(releases)
     }
 }
@@ -406,7 +565,7 @@ fn empty_streams_error(
     } else if let Some(error) = play_info_error {
         ProviderError::from(error)
     } else {
-        ProviderError::Unavailable("No stream sources available".to_string())
+        ProviderError::NotFound
     }
 }
 
@@ -508,6 +667,70 @@ mod tests {
     }
 
     #[test]
+    fn dedupe_preserves_hindi_label() {
+        let mk = |language: Option<&str>| crate::providers::models::Release {
+            provider: ProviderKind::MovieBox,
+            filename: "Movie 720p".into(),
+            quality: Some("720p".into()),
+            codec: None,
+            language: language.map(str::to_string),
+            size_bytes: None,
+            season: None,
+            episode: None,
+            mirrors: vec![crate::providers::models::SourceMirror {
+                label: "720p".into(),
+                resolver_url: "https://cdn.example.com/m.mp4?sign=a".into(),
+                headers: vec![],
+                direct_file: true,
+            }],
+            resource_id: None,
+            file_idx: None,
+            seeders: None,
+        };
+        let mut releases = Vec::new();
+        let mut seen = std::collections::HashMap::new();
+        push_release_deduped(&mut releases, &mut seen, mk(None));
+        push_release_deduped(&mut releases, &mut seen, mk(Some("Hindi")));
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].language.as_deref(), Some("Hindi"));
+        // And Hindi is never overwritten by a later English copy.
+        push_release_deduped(&mut releases, &mut seen, mk(Some("English")));
+        assert_eq!(releases[0].language.as_deref(), Some("Hindi"));
+    }
+
+    #[test]
+    fn sibling_selection_caps_and_fills_missing_tiers() {
+        let dub = |id: &str, language: &str| crate::providers::models::AudioTrackOption {
+            subject_id: id.into(),
+            language: language.into(),
+            label: language.into(),
+        };
+        let dubs = vec![
+            dub("500", "Original"),
+            dub("502", "English"),
+            dub("501", "Hindi"),
+            dub("503", "Hindi"),
+            dub("504", "Dub"),
+            dub("501", "Hindi"),
+        ];
+        // Original primary: Hindi + English, cap 3 subjects total,
+        // generic Dub never fetched, duplicates deduped.
+        let picked = select_sibling_dubs(&dubs, "500", false, false);
+        assert_eq!(
+            picked.iter().map(|d| d.subject_id.as_str()).collect::<Vec<_>>(),
+            vec!["501", "502"]
+        );
+        // English primary pool: Hindi sibling only.
+        let picked = select_sibling_dubs(&dubs, "502", false, true);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].language, "Hindi");
+        // Hindi primary pool: English sibling still fetched (show both).
+        let picked = select_sibling_dubs(&dubs, "501", true, false);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].language, "English");
+    }
+
+    #[test]
     fn test_placeholder_stream_count_detects_upgrade_clip() {
         let payload = json!({"data": {"streams": [
             {"url": "https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4"},
@@ -534,7 +757,7 @@ mod tests {
             err.to_string(),
             "Provider is temporarily unavailable: HTTP status 503"
         );
-        let err = empty_streams_error(0, None);
-        assert!(err.to_string().contains("No stream sources"));
+        // Answered empty = NotFound: never trips breaker.
+        assert!(matches!(empty_streams_error(0, None), ProviderError::NotFound));
     }
 }

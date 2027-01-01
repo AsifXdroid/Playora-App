@@ -6,8 +6,10 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.telephony.TelephonyManager
 import android.content.ContentValues
 import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -49,6 +51,7 @@ class LaunchPlayerArgs {
   var quality: String? = null
   var aspect: String? = null
   var qualityOptions: String? = null
+  var notice: String? = null
 }
 
 @InvokeArg
@@ -88,6 +91,12 @@ class NotifyDownloadDoneArgs {
 
 @InvokeArg
 class PublishDownloadArgs {
+  var path: String = ""
+  var displayName: String = ""
+}
+
+@InvokeArg
+class NotifyMediaDeletedArgs {
   var path: String = ""
   var displayName: String = ""
 }
@@ -203,6 +212,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       putExtra(PlayerActivity.EXTRA_QUALITY, args.quality ?: "auto")
       putExtra(PlayerActivity.EXTRA_ASPECT, args.aspect ?: "fit")
       putExtra(PlayerActivity.EXTRA_QUALITY_OPTIONS, args.qualityOptions)
+      putExtra(PlayerActivity.EXTRA_NOTICE, args.notice)
     }
     activity.startActivity(intent)
   }
@@ -518,9 +528,13 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     invoke.resolve(ret)
   }
 
-  // Network type for the large-file mobile-data warning: "wifi"
-  // (Wi-Fi or Ethernet — unmetered), "cellular" (mobile data), or
-  // "unknown" (no network / can't tell — the UI must not block).
+  // Network type: "wifi" (Wi-Fi/Ethernet — unmetered), "5g"
+  // (NR cellular — unlimited per user rule 2026-12-31, treated
+  // like Wi-Fi; speed is the only gate), "cellular" (4G/other
+  // mobile data — metered), or "unknown" (UI must not block).
+  // NR detection needs no new permission prompt: dataNetworkType
+  // may throw/be unknown on some OEMs, then it stays "cellular"
+  // (safe metered default).
   @Command
   fun getNetworkType(invoke: Invoke) {
     val ret = JSObject()
@@ -532,7 +546,17 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
         caps == null -> "unknown"
         caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
           caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "wifi"
-        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
+          var cellular = "cellular"
+          try {
+            val tm = activity.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            @Suppress("DEPRECATION")
+            if (tm?.dataNetworkType == TelephonyManager.NETWORK_TYPE_NR) cellular = "5g"
+          } catch (_: Exception) {
+            cellular = "cellular"
+          }
+          cellular
+        }
         else -> "unknown"
       }
     } catch (_: Exception) {
@@ -737,6 +761,35 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(res)
       } catch (e: Exception) {
         invoke.reject("Could not save to Download/Playora: ${e.message}")
+      }
+    }.start()
+  }
+
+  // A published download was deleted from disk: drop its
+  // MediaStore row so no ghost entry lingers in other apps
+  // until the scanner reconciles (phase 5).
+  @Command
+  fun notifyMediaDeleted(invoke: Invoke) {
+    val args = invoke.parseArgs(NotifyMediaDeletedArgs::class.java)
+    Thread {
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && args.displayName.isNotBlank()) {
+          val resolver = activity.contentResolver
+          for (folder in listOf("Playora", "MovieBox")) {
+            resolver.delete(
+              MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+              "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND " +
+                "${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+              arrayOf(args.displayName, "${Environment.DIRECTORY_DOWNLOADS}/$folder/"),
+            )
+          }
+        }
+        if (args.path.isNotBlank()) {
+          MediaScannerConnection.scanFile(activity, arrayOf(args.path), null, null)
+        }
+        invoke.resolve(JSObject())
+      } catch (e: Exception) {
+        invoke.reject("Could not update media library: ${e.message}")
       }
     }.start()
   }

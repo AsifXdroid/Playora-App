@@ -5,7 +5,12 @@ use crate::providers::models::{
 use reqwest::Url;
 
 // Domain moved: 4khdhub.one 302-redirects to 4khdhub.lol (verified 2026-12-28).
-const DEFAULT_BASE_URL: &str = "https://4khdhub.lol/";
+// Phase 5 domain rotation: try the working/last-good base first,
+// then the known alternates, validating that the page is really
+// the catalog (a gateway/parked 200 must not parse as "no
+// sources"). Env/config override goes first. Only verified
+// domains are listed — no guessed TLDs.
+const DEFAULT_BASES: &[&str] = &["https://4khdhub.lol/", "https://4khdhub.one/"];
 const BROWSER_UA: &str = crate::net::DEFAULT_BROWSER_USER_AGENT;
 
 #[derive(thiserror::Error, Debug)]
@@ -68,76 +73,213 @@ type PageCache = std::sync::Arc<std::sync::Mutex<Option<(String, std::time::Inst
 #[derive(Clone)]
 pub struct FourKHdHubClient {
     client: reqwest::Client,
-    base_url: Url,
+    bases: Vec<Url>,
+    working_base: std::sync::Arc<std::sync::Mutex<Option<Url>>>,
+    /// domains.json "4khdhub" rotation base, refreshed lazily.
+    remote_base: std::sync::Arc<std::sync::Mutex<Option<Url>>>,
     page_cache: PageCache,
 }
 
 impl FourKHdHubClient {
     pub fn new() -> Result<Self, FourKHdHubError> {
-        let base = std::env::var("MOVIEBOX_FOURKHDHUB_URL")
-            .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
-        Self::with_base_url(&base)
+        let override_url = std::env::var("MOVIEBOX_FOURKHDHUB_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                crate::config::load()
+                    .provider_endpoints
+                    .get("fourkhdhub")
+                    .cloned()
+            });
+        match override_url {
+            Some(base) => Self::with_base_url(&base),
+            None => Self::with_bases(DEFAULT_BASES),
+        }
     }
 
     pub fn with_base_url(base: &str) -> Result<Self, FourKHdHubError> {
-        let base_url =
-            Url::parse(base).map_err(|_| FourKHdHubError::InvalidUrl(base.to_string()))?;
-        if base_url.scheme() != "https" {
-            return Err(FourKHdHubError::InvalidUrl(base.to_string()));
+        // Override first, known alternates behind it for rotation.
+        let mut all: Vec<&str> = vec![base];
+        all.extend(DEFAULT_BASES.iter().copied());
+        Self::with_bases(&all)
+    }
+
+    fn with_bases(raw_bases: &[&str]) -> Result<Self, FourKHdHubError> {
+        let mut bases: Vec<Url> = Vec::new();
+        for raw in raw_bases {
+            let mut url =
+                Url::parse(raw).map_err(|_| FourKHdHubError::InvalidUrl(raw.to_string()))?;
+            if url.scheme() != "https" || url.host_str().is_none() {
+                return Err(FourKHdHubError::InvalidUrl(raw.to_string()));
+            }
+            if !url.path().ends_with('/') {
+                url.set_path(&format!("{}/", url.path()));
+            }
+            if !bases.iter().any(|b| b.as_str() == url.as_str()) {
+                bases.push(url);
+            }
+        }
+        if bases.is_empty() {
+            return Err(FourKHdHubError::InvalidUrl("no base".into()));
         }
         Ok(Self {
             client: build_client(),
-            base_url,
+            bases,
+            working_base: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            remote_base: std::sync::Arc::new(std::sync::Mutex::new(None)),
             page_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
+    fn candidate_bases(&self) -> Vec<Url> {
+        let mut out: Vec<Url> = Vec::new();
+        if let Ok(lock) = self.working_base.lock()
+            && let Some(base) = lock.as_ref()
+        {
+            out.push(base.clone());
+        }
+        if let Ok(lock) = self.remote_base.lock()
+            && let Some(base) = lock.as_ref()
+            && !out.iter().any(|b| b.as_str() == base.as_str())
+        {
+            out.push(base.clone());
+        }
+        for base in &self.bases {
+            if !out.iter().any(|b| b.as_str() == base.as_str()) {
+                out.push(base.clone());
+            }
+        }
+        out
+    }
+
+    async fn refresh_remote_base(&self) {
+        if let Some(json) = crate::providers::wordpress::domains_json(&self.client).await
+            && let Some(raw) = json.get("4khdhub").and_then(|v| v.as_str())
+            && let Ok(mut url) = Url::parse(raw)
+            && url.scheme() == "https"
+            && url.host_str().is_some_and(|h| h.contains("4khdhub"))
+        {
+            if !url.path().ends_with('/') {
+                url.set_path(&format!("{}/", url.path()));
+            }
+            if let Ok(mut lock) = self.remote_base.lock() {
+                *lock = Some(url);
+            }
+        }
+    }
+
+    fn referer(&self) -> String {
+        self.candidate_bases()[0]
+            .as_str()
+            .trim_end_matches('/')
+            .to_string()
+    }
+
+    /// Rotate bases until one returns a validated catalog/post
+    /// page; remember it as working. All failing = last error
+    /// (couldn't-check), never an empty "none".
+    async fn fetch_via_bases<F, V>(
+        &self,
+        make_url: F,
+        validate: V,
+    ) -> Result<String, FourKHdHubError>
+    where
+        F: Fn(&Url) -> Option<Url>,
+        V: Fn(&str) -> bool,
+    {
+        self.refresh_remote_base().await;
+        use futures::stream::{FuturesUnordered, StreamExt};
+        let mut futs = FuturesUnordered::new();
+        for base in self.candidate_bases() {
+            let Some(url) = make_url(&base) else { continue };
+            let client = self.clone();
+            futs.push(async move {
+                let res = client.fetch_text(url).await;
+                (base, res)
+            });
+        }
+        let mut last_err: Option<FourKHdHubError> = None;
+        while let Some((base, res)) = futs.next().await {
+            match res {
+                Ok(html) if validate(&html) => {
+                    if let Ok(mut lock) = self.working_base.lock() {
+                        *lock = Some(base);
+                    }
+                    return Ok(html);
+                }
+                Ok(_) => {
+                    last_err = Some(FourKHdHubError::Parse(format!(
+                        "non-catalog page from {}",
+                        base.host_str().unwrap_or_default()
+                    )));
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| FourKHdHubError::NoPlayableMirror("4KHDHub unreachable".into())))
+    }
+
     pub async fn search(&self, query: &str) -> Result<Vec<CatalogItem>, FourKHdHubError> {
-        let mut url = self.base_url.clone();
-        url.query_pairs_mut().append_pair("s", query);
-        let html = self.fetch_text(url).await?;
-        parser::parse_search(&self.base_url, &html)
+        let query = query.to_string();
+        let html = self
+            .fetch_via_bases(
+                |base| {
+                    let mut url = base.clone();
+                    url.query_pairs_mut().append_pair("s", &query);
+                    Some(url)
+                },
+                is_catalog_page,
+            )
+            .await?;
+        parser::parse_search(&self.candidate_bases()[0], &html)
     }
 
     /// Latest-releases listing page (empty search = front page; page 2+
     /// uses the site's own `pagex` pagination, verified live 2026-12-12).
-    pub async fn latest_catalog(
-        &self,
-        page: usize,
-    ) -> Result<Vec<CatalogItem>, FourKHdHubError> {
-        let mut url = self.base_url.clone();
-        url.query_pairs_mut().append_pair("s", "");
-        if page > 1 {
-            url.query_pairs_mut()
-                .append_pair("pagex", &page.to_string());
-        }
-        let html = self.fetch_text(url).await?;
-        parser::parse_search(&self.base_url, &html)
+    pub async fn latest_catalog(&self, page: usize) -> Result<Vec<CatalogItem>, FourKHdHubError> {
+        let html = self
+            .fetch_via_bases(
+                |base| {
+                    let mut url = base.clone();
+                    url.query_pairs_mut().append_pair("s", "");
+                    if page > 1 {
+                        url.query_pairs_mut()
+                            .append_pair("pagex", &page.to_string());
+                    }
+                    Some(url)
+                },
+                is_catalog_page,
+            )
+            .await?;
+        parser::parse_search(&self.candidate_bases()[0], &html)
     }
 
     /// The site's real ANIME category listing
     /// (`/category/anime/`, 18 cards/page, verified live 2026-12-12) —
     /// same card markup as search, so the search parser applies.
-    pub async fn anime_catalog(
-        &self,
-        page: usize,
-    ) -> Result<Vec<CatalogItem>, FourKHdHubError> {
-        let mut url = self
-            .base_url
-            .join("category/anime/")
-            .map_err(|_| FourKHdHubError::InvalidUrl(self.base_url.to_string()))?;
-        if page > 1 {
-            url.query_pairs_mut()
-                .append_pair("catx", "anime")
-                .append_pair("pagex", &page.to_string());
-        }
-        let html = self.fetch_text(url).await?;
-        parser::parse_search(&self.base_url, &html)
+    pub async fn anime_catalog(&self, page: usize) -> Result<Vec<CatalogItem>, FourKHdHubError> {
+        let html = self
+            .fetch_via_bases(
+                |base| {
+                    let mut url = base.join("category/anime/").ok()?;
+                    if page > 1 {
+                        url.query_pairs_mut()
+                            .append_pair("catx", "anime")
+                            .append_pair("pagex", &page.to_string());
+                    }
+                    Some(url)
+                },
+                is_catalog_page,
+            )
+            .await?;
+        parser::parse_search(&self.candidate_bases()[0], &html)
     }
 
     async fn fetch_cached_page(&self, id: &str) -> Result<String, FourKHdHubError> {
-        let url = self.provider_url(id)?;
-        let key = url.as_str().to_string();
+        // Validate the id shape/host once, then rotate bases.
+        let _ = self.provider_url(id)?;
+        let key = id.trim_start_matches('/').to_string();
         if let Ok(lock) = self.page_cache.lock()
             && let Some((cached_key, ts, html)) = lock.as_ref()
             && cached_key == &key
@@ -145,7 +287,10 @@ impl FourKHdHubClient {
         {
             return Ok(html.clone());
         }
-        let html = self.fetch_text(url).await?;
+        let path = key.clone();
+        let html = self
+            .fetch_via_bases(|base| base.join(&path).ok(), is_post_page)
+            .await?;
         if let Ok(mut lock) = self.page_cache.lock() {
             *lock = Some((key, std::time::Instant::now(), html.clone()));
         }
@@ -172,12 +317,36 @@ impl FourKHdHubClient {
         release: &Release,
         intent: ResolutionIntent,
     ) -> Result<PlaybackSource, FourKHdHubError> {
+        // Total deadline like WP (dead-Best fix): mirror resolve
+        // (12s each) + preflight waves (8s) + retry wave could
+        // stack far past the play budget in silent "preparing".
+        // Playback 12s total, then fallback switches source;
+        // downloads keep 60s.
+        let budget = match intent {
+            ResolutionIntent::Playback => std::time::Duration::from_secs(12),
+            ResolutionIntent::Download => std::time::Duration::from_secs(60),
+        };
+        tokio::time::timeout(budget, self.resolve_release_inner(release, intent))
+            .await
+            .map_err(|_| {
+                FourKHdHubError::NoPlayableMirror(format!(
+                    "4KHDHub resolve timed out after {}s",
+                    budget.as_secs()
+                ))
+            })?
+    }
+
+    async fn resolve_release_inner(
+        &self,
+        release: &Release,
+        intent: ResolutionIntent,
+    ) -> Result<PlaybackSource, FourKHdHubError> {
         if release.provider != ProviderKind::FourKHdHub {
             return Err(FourKHdHubError::Parse(
                 "release belongs to another provider".into(),
             ));
         }
-        let referer = self.base_url.as_str().trim_end_matches('/').to_string();
+        let referer = self.referer();
         use futures::StreamExt;
         let mut resolve_tasks = futures::stream::FuturesUnordered::new();
         for mirror in &release.mirrors {
@@ -185,21 +354,18 @@ impl FourKHdHubClient {
             let mirror_url = mirror.resolver_url.clone();
             let mirror_label = mirror.label.clone();
             let mirror_headers = mirror.headers.clone();
+            let season = release.season;
+            let episode = release.episode;
             resolve_tasks.push(async move {
-                let fetch = async {
-                    if mirror_url.contains("hubcloud.") {
-                        hubcloud::resolve(&client, &mirror_url, intent).await
-                    } else if mirror_url.contains("hubdrive.") {
-                        hubcloud::resolve_hubdrive(&client, &mirror_url, intent).await
-                    } else if mirror_url.contains("greenmotors.")
-                        || mirror_url.contains("greenmountmotors.")
-                    {
-                        hubcloud::resolve_greenmotors(&client, &mirror_url, intent).await
-                    } else {
-                        hubcloud::validate_playback_url(&mirror_url)
-                            .map(|url| vec![(url, mirror_label, mirror_headers)])
-                    }
-                };
+                let fetch = resolve_mirror_url(
+                    &client,
+                    &mirror_url,
+                    &mirror_label,
+                    mirror_headers,
+                    intent,
+                    season,
+                    episode,
+                );
                 tokio::time::timeout(std::time::Duration::from_millis(12000), fetch)
                     .await
                     .map_err(|_| {
@@ -217,10 +383,23 @@ impl FourKHdHubClient {
         // mirror that fails once often works on the next try (user had
         // to tap Play 2-3 times). Never fail on the first probe round.
         let mut all_candidates: Vec<(String, String, Vec<(String, String)>)> = Vec::new();
+        // Mirror errors are surfaced in the final failure
+        // (phase 5): they were dropped, so every failure read
+        // the same and dead/expired/blocked were indistinguishable.
+        let mut mirror_errors: Vec<String> = Vec::new();
+        let note_error = |mirror_errors: &mut Vec<String>, e: &FourKHdHubError| {
+            let msg = e.to_string();
+            if mirror_errors.len() < 3 && !mirror_errors.contains(&msg) {
+                mirror_errors.push(msg);
+            }
+        };
 
         loop {
             tokio::select! {
                 Some(resolve_res) = resolve_tasks.next(), if !resolve_tasks.is_empty() => {
+                    if let Err(e) = &resolve_res {
+                        note_error(&mut mirror_errors, e);
+                    }
                     if let Ok(mut cand_list) = resolve_res {
                         cand_list.sort_by_key(|(url, label, _)| hubcloud::score(url, label, intent));
                         for (url, label, headers) in cand_list {
@@ -264,6 +443,9 @@ impl FourKHdHubClient {
                     }
                 }
                 Some(preflight_res) = preflight_tasks.next(), if !preflight_tasks.is_empty() => {
+                    if let Err(e) = &preflight_res {
+                        note_error(&mut mirror_errors, e);
+                    }
                     if let Ok((is_seekable, resolved_score, playable_url, label, headers)) =
                         preflight_res
                     {
@@ -289,32 +471,65 @@ impl FourKHdHubClient {
         }
 
         if spawned_preflights == 0 {
-            return Err(FourKHdHubError::NoPlayableMirror(
-                "no working mirror links extracted".into(),
-            ));
+            return Err(FourKHdHubError::NoPlayableMirror(format!(
+                "no working mirror links extracted{}",
+                if mirror_errors.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (mirror errors: {})", mirror_errors.join("; "))
+                }
+            )));
         }
         if fallbacks.is_empty() && !all_candidates.is_empty() {
-            // Retry wave: re-probe candidates sequentially (transient
-            // failures are common); first playable wins.
-            for (url, label, headers) in all_candidates.iter().take(8) {
+            // Retry wave: candidates beyond the preflight cap
+            // first (never probed), else re-probe the best few
+            // (transient failures are common); first playable wins.
+            let retry_set: Vec<&(String, String, Vec<(String, String)>)> =
+                if all_candidates.len() > spawned_preflights {
+                    all_candidates
+                        .iter()
+                        .skip(spawned_preflights)
+                        .take(8)
+                        .collect()
+                } else {
+                    all_candidates.iter().take(3).collect()
+                };
+            // Parallel, capped at 6: sequential retry was up to
+            // 8 probes x 8s stacked (dead-Best fix).
+            let retry_futs = retry_set.into_iter().take(6).map(|(url, label, headers)| {
                 let mut merged = headers.clone();
-                if !merged.iter().any(|(n, _)| n.eq_ignore_ascii_case("referer")) {
+                if !merged
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case("referer"))
+                {
                     merged.push(("Referer".to_string(), referer.clone()));
                 }
-                if !merged.iter().any(|(n, _)| n.eq_ignore_ascii_case("user-agent")) {
+                if !merged
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case("user-agent"))
+                {
                     merged.push(("User-Agent".to_string(), BROWSER_UA.to_string()));
                 }
-                if let Ok((playable_url, is_seekable)) =
-                    self.preflight_with_seekable(url, &merged).await
-                {
-                    fallbacks.push((
-                        is_seekable,
-                        hubcloud::score(&playable_url, label, intent),
-                        playable_url,
-                        label.clone(),
-                        merged,
-                    ));
-                    break;
+                let this = self.clone();
+                let url = url.clone();
+                let label = label.clone();
+                async move {
+                    let res = this.preflight_with_seekable(&url, &merged).await;
+                    (label, merged, res)
+                }
+            });
+            for (label, merged, res) in futures::future::join_all(retry_futs).await {
+                match res {
+                    Ok((playable_url, is_seekable)) => {
+                        fallbacks.push((
+                            is_seekable,
+                            hubcloud::score(&playable_url, &label, intent),
+                            playable_url,
+                            label,
+                            merged,
+                        ));
+                    }
+                    Err(e) => note_error(&mut mirror_errors, &e),
                 }
             }
         }
@@ -336,9 +551,14 @@ impl FourKHdHubClient {
             "4KHDHub: no playable mirror for release {:?}",
             release.filename
         );
-        Err(FourKHdHubError::NoPlayableMirror(
-            "all candidate mirrors failed preflight".into(),
-        ))
+        Err(FourKHdHubError::NoPlayableMirror(format!(
+            "all candidate mirrors failed preflight{}",
+            if mirror_errors.is_empty() {
+                String::new()
+            } else {
+                format!(" (mirror errors: {})", mirror_errors.join("; "))
+            }
+        )))
     }
 
     pub async fn preflight(
@@ -482,14 +702,102 @@ impl FourKHdHubClient {
     }
 
     fn provider_url(&self, id: &str) -> Result<Url, FourKHdHubError> {
-        let url = self
-            .base_url
+        let base = self.candidate_bases()[0].clone();
+        let url = base
             .join(id.trim_start_matches('/'))
             .map_err(|_| FourKHdHubError::InvalidUrl(id.to_string()))?;
-        if url.host_str() != self.base_url.host_str() {
+        // Absolute ids must point at a known rotation host (including working/remote base).
+        if !self
+            .candidate_bases()
+            .iter()
+            .any(|b| b.host_str() == url.host_str())
+        {
             return Err(FourKHdHubError::InvalidUrl(id.to_string()));
         }
         Ok(url)
+    }
+}
+
+fn is_catalog_page(html: &str) -> bool {
+    html.contains("movie-card") || html.contains("wp-content") || html.contains("4khdhub")
+}
+
+fn is_post_page(html: &str) -> bool {
+    html.contains("download-item")
+        || html.contains("episode-download-item")
+        || html.contains("metadata-item")
+        || html.contains("movie-card")
+}
+
+/// Resolve one mirror, with the exact-episode folder gate
+/// (phase 5): hubcloud/gdflix/driveseed folders must contain
+/// the requested SxxExx or this mirror fails — never first file.
+async fn resolve_mirror_url(
+    client: &reqwest::Client,
+    mirror_url: &str,
+    mirror_label: &str,
+    mirror_headers: Vec<(String, String)>,
+    intent: ResolutionIntent,
+    season: Option<usize>,
+    episode: Option<usize>,
+) -> Result<Vec<(String, String, Vec<(String, String)>)>, FourKHdHubError> {
+    let pack = hubcloud::is_season_pack_label(mirror_label);
+    if pack && !hubcloud::is_browsable_folder_host(mirror_url) {
+        return Err(FourKHdHubError::NoPlayableMirror(
+            "season pack on a non-browsable host".into(),
+        ));
+    }
+    let host = Url::parse(mirror_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+    if host.contains("hubcloud.") && hubcloud::is_search_recover_url(mirror_url) {
+        return hubcloud::resolve_search_recover(client, mirror_url, intent, season, episode).await;
+    }
+    if host.contains("hubcloud.") || host.contains("gdflix.") || host.contains("driveseed.") {
+        if let (Some(season), Some(episode)) = (season, episode) {
+            let html = client
+                .get(mirror_url)
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await?;
+            match hubcloud::pick_episode_from_folder(&html, mirror_url, season, episode) {
+                hubcloud::EpisodeFolderPick::Exact(file_url) => {
+                    if file_url.contains("hubcloud.") {
+                        return hubcloud::resolve(client, &file_url, intent).await;
+                    }
+                    return hubcloud::validate_playback_url(&file_url)
+                        .map(|url| vec![(url, mirror_label.to_string(), mirror_headers)]);
+                }
+                hubcloud::EpisodeFolderPick::FolderWithoutEpisode => {
+                    return Err(FourKHdHubError::NoPlayableMirror(format!(
+                        "episode S{season:02}E{episode:02} not in folder"
+                    )));
+                }
+                hubcloud::EpisodeFolderPick::NotAFolder if pack => {
+                    return Err(FourKHdHubError::NoPlayableMirror(format!(
+                        "episode S{season:02}E{episode:02} not in season pack"
+                    )));
+                }
+                hubcloud::EpisodeFolderPick::NotAFolder => {}
+            }
+        } else if pack {
+            return Err(FourKHdHubError::NoPlayableMirror(
+                "season pack without a requested episode".into(),
+            ));
+        }
+    }
+    if host.contains("hubcloud.") {
+        hubcloud::resolve(client, mirror_url, intent).await
+    } else if host.contains("hubdrive.") {
+        hubcloud::resolve_hubdrive(client, mirror_url, intent).await
+    } else if host.contains("greenmotors.") || host.contains("greenmountmotors.") {
+        hubcloud::resolve_greenmotors(client, mirror_url, intent).await
+    } else {
+        hubcloud::validate_playback_url(mirror_url)
+            .map(|url| vec![(url, mirror_label.to_string(), mirror_headers)])
     }
 }
 
@@ -514,7 +822,7 @@ async fn read_limited_text(
 
 fn build_client() -> reqwest::Client {
     crate::net::http_client_builder()
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(9))
         .connect_timeout(std::time::Duration::from_secs(5))
         .user_agent(BROWSER_UA)
         .redirect(reqwest::redirect::Policy::limited(5))
@@ -549,6 +857,26 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn domain_rotation_bases_and_page_validation() {
+        let client = FourKHdHubClient::with_base_url("https://4khdhub.example/").unwrap();
+        let bases: Vec<String> = client
+            .candidate_bases()
+            .iter()
+            .map(|b| b.as_str().to_string())
+            .collect();
+        assert_eq!(bases[0], "https://4khdhub.example/");
+        assert!(bases.iter().any(|b| b == "https://4khdhub.lol/"));
+        assert!(bases.iter().any(|b| b == "https://4khdhub.one/"));
+        // Absolute id on a rotation host is accepted, foreign rejected.
+        assert!(client.provider_url("https://4khdhub.one/movie/x").is_ok());
+        assert!(client.provider_url("https://evil.com/movie").is_err());
+        assert!(is_catalog_page("<a class=\"movie-card\">x</a>"));
+        assert!(!is_catalog_page("<html>parked domain for sale</html>"));
+        assert!(is_post_page("<div class=\"download-item\"></div>"));
+        assert!(!is_post_page("<html>gateway error</html>"));
     }
 
     #[test]

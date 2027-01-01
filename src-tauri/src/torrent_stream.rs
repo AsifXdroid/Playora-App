@@ -365,40 +365,146 @@ fn is_archive_file(name: &str) -> bool {
         .any(|ext| lower.ends_with(&format!(".{ext}")))
 }
 
-/// Filename carries this episode: S01E02 / s1e2 / 1x02 shapes.
+/// Filename carries this episode: S01E02 / s1e2 / S01EP02 / 1x02
+/// shapes, token-boundary only — `s01e2` must not match S01E20,
+/// and a marker glued inside another word does not count.
 fn name_matches_episode(name: &str, season: usize, episode: usize) -> bool {
     let lower = name.to_ascii_lowercase();
     let pats = [
         format!("s{season:02}e{episode:02}"),
         format!("s{season}e{episode:02}"),
         format!("s{season:02}e{episode}"),
+        format!("s{season}e{episode}"),
+        format!("s{season:02}ep{episode:02}"),
+        format!("s{season}ep{episode:02}"),
         format!("{season}x{episode:02}"),
+        format!("{season}x{episode}"),
     ];
-    pats.iter().any(|p| lower.contains(p.as_str()))
+    pats.iter().any(|p| {
+        let mut start = 0;
+        while let Some(pos) = lower[start..].find(p.as_str()) {
+            let at = start + pos;
+            let prev_ok = at == 0
+                || !lower[..at]
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            let end = at + p.len();
+            let next_ok = end >= lower.len()
+                || !lower[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if prev_ok && next_ok {
+                return true;
+            }
+            start = at + 1;
+        }
+        false
+    })
 }
 
-/// Pick the file the user chose: explicit fileIdx first, then an
-/// SxxExx filename match, then largest video (movies/single-file).
+/// Any SxxExx marker in the name (for wrong-episode detection).
+fn name_episode_marker(name: &str) -> Option<(usize, usize)> {
+    let lower = name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] != b's' || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == i + 1 || j - i > 3 {
+            continue;
+        }
+        let mut k = j;
+        if k < bytes.len() && bytes[k] == b'e' {
+            k += 1;
+            if k < bytes.len() && bytes[k] == b'p' {
+                k += 1;
+            }
+            let start = k;
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k > start && (k >= bytes.len() || !bytes[k].is_ascii_alphanumeric()) {
+                if let (Ok(s), Ok(e)) = (
+                    lower[i + 1..j].parse::<usize>(),
+                    lower[start..k].parse::<usize>(),
+                ) {
+                    return Some((s, e));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_sample_file(name: &str) -> bool {
+    name.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| matches!(t, "sample" | "trailer" | "teaser" | "preview"))
+}
+
+/// Pick the file the user chose: validated fileIdx first, then an
+/// SxxExx filename match. Episode requested with no match is an
+/// error (None), never the largest-file guess — that played the
+/// wrong episode silently. The one exception: a torrent with a
+/// single non-sample video file and no contradicting marker is
+/// not a guess, it is the only file there is.
 fn pick_file_for(
     files: &[(usize, String, u64)],
     choice: FileChoice,
 ) -> Option<(usize, String, u64)> {
     if let Some(idx) = choice.file_idx {
         if let Some(f) = files.iter().find(|(id, _, _)| *id == idx) {
+        let name = &f.1;
+        let ep_ok = match (choice.season, choice.episode) {
+            (Some(season), Some(episode)) => {
+                name_episode_marker(name).is_none_or(|m| m == (season, episode))
+            }
+            _ => true,
+        };
+        // fileIdx is addon-supplied and can point at a sample,
+        // subtitle, archive, or the wrong episode in a pack.
+        if is_video_file(name) && !is_sample_file(name) && ep_ok {
             return Some(f.clone());
+        }
         }
     }
     if let (Some(season), Some(episode)) = (choice.season, choice.episode) {
         let mut matches: Vec<_> = files
             .iter()
             .filter(|(_, name, _)| {
-                is_video_file(name) && name_matches_episode(name, season, episode)
+                is_video_file(name)
+                    && !is_sample_file(name)
+                    && name_matches_episode(name, season, episode)
             })
             .collect();
         matches.sort_by_key(|(_, _, len)| *len);
         if let Some(f) = matches.last() {
             return Some((*f).clone());
         }
+        let videos: Vec<_> = files
+            .iter()
+            .filter(|(_, name, _)| is_video_file(name) && !is_sample_file(name))
+            .collect();
+        if videos.len() == 1 && name_episode_marker(&videos[0].1).is_none() {
+            return Some(videos[0].clone());
+        }
+        return None;
+    }
+    // Movie: largest non-sample video; pick_file's any-file
+    // fallback stays for extensionless single files.
+    let mut videos: Vec<_> = files
+        .iter()
+        .filter(|(_, name, _)| is_video_file(name) && !is_sample_file(name))
+        .collect();
+    videos.sort_by_key(|(_, _, len)| *len);
+    if let Some(f) = videos.last() {
+        return Some((*f).clone());
     }
     pick_file(files)
 }
@@ -857,11 +963,7 @@ impl TorrentStreamSession {
             return None;
         }
         let path = self.cache_dir.join(&cur.file_name);
-        if path.exists() {
-            Some(path)
-        } else {
-            None
-        }
+        if path.exists() { Some(path) } else { None }
     }
 
     /// Stop the stream and delete everything it downloaded. Consumes the
@@ -1488,6 +1590,82 @@ mod tests {
         );
         assert!(ensure_playable_file("pack.rar").is_err());
         assert!(ensure_playable_file("movie.mkv").is_ok());
+        // Token boundary: E2 must not match E20.
+        assert!(!name_matches_episode("Show.S01E20.mkv", 1, 2));
+        assert!(name_matches_episode("Show.S01E02.mkv", 1, 2));
+        assert!(name_matches_episode("Show S1E2 1080p.mkv", 1, 2));
+        // fileIdx pointing at sample/wrong-episode is not trusted.
+        let pack = vec![
+            (0, "sample.mkv".to_string(), 100),
+            (1, "Show.S01E01.mkv".to_string(), 900),
+            (2, "Show.S01E02.mkv".to_string(), 800),
+        ];
+        assert_eq!(
+            pick_file_for(
+                &pack,
+                FileChoice {
+                    file_idx: Some(0),
+                    season: Some(1),
+                    episode: Some(2)
+                }
+            )
+            .map(|f| f.0),
+            Some(2)
+        );
+        assert_eq!(
+            pick_file_for(
+                &pack,
+                FileChoice {
+                    file_idx: Some(1),
+                    season: Some(1),
+                    episode: Some(2)
+                }
+            )
+            .map(|f| f.0),
+            Some(2)
+        );
+        // Episode requested, no match in a pack: error, not largest.
+        assert!(
+            pick_file_for(
+                &pack,
+                FileChoice {
+                    file_idx: None,
+                    season: Some(1),
+                    episode: Some(9)
+                }
+            )
+            .is_none()
+        );
+        // Single unmarked video file is not a guess.
+        let single = vec![
+            (0, "Show 1080p.mkv".to_string(), 900),
+            (1, "subs.srt".to_string(), 10),
+        ];
+        assert_eq!(
+            pick_file_for(
+                &single,
+                FileChoice {
+                    file_idx: None,
+                    season: Some(1),
+                    episode: Some(5)
+                }
+            )
+            .map(|f| f.0),
+            Some(0)
+        );
+        // Single wrong-episode file: error.
+        let wrong = vec![(0, "Show.S01E01.mkv".to_string(), 900)];
+        assert!(
+            pick_file_for(
+                &wrong,
+                FileChoice {
+                    file_idx: None,
+                    season: Some(1),
+                    episode: Some(5)
+                }
+            )
+            .is_none()
+        );
     }
 
     #[test]
